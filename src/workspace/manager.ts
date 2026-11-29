@@ -1,10 +1,13 @@
 import { spawn } from 'node:child_process'
 import crypto from 'node:crypto'
+import { constants } from 'node:fs'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { isRepoAllowed, type ServerConfig } from '../config.js'
 import { StateStore, type WorkspaceRecord } from './store.js'
+import { GitBroker } from './git-broker.js'
+import { runSandbox } from '../runtime/sandbox-runner.js'
 
 const PROTECTED_BRANCHES = new Set(['main', 'master', 'production', 'prod'])
 
@@ -92,13 +95,55 @@ async function runControlGit(
 }
 
 export class WorkspaceManager {
+  private readonly broker?: GitBroker
+  private readonly isolatedBusy = new Set<string>()
+
   constructor(
     private readonly config: ServerConfig,
     private readonly store: StateStore,
-  ) {}
+    testLocalRemotes?: ReadonlyMap<string, string>,
+  ) {
+    if (config.deploymentProfile === 'isolated') {
+      this.broker = new GitBroker({
+        rootDir: path.join(config.dataDir, 'git-broker'), allowedRepos: config.allowedRepos, token: config.githubToken,
+        workerGit: (checkoutDir, args, stdin, maxOutputBytes, mode = 'rw') => runSandbox({
+          workspaceDir: checkoutDir, workspaceMode: mode, command: '/usr/bin/git', args, stdin, maxOutputBytes,
+        }),
+        testLocalRemotes,
+      })
+    }
+  }
 
   async init(): Promise<void> {
-    await fs.mkdir(path.join(this.config.dataDir, 'workspaces'), { recursive: true })
+    await fs.mkdir(this.config.workspaceDir, { recursive: true, mode: 0o700 })
+    if (this.broker) {
+      const staging = path.join(this.config.dataDir, 'git-broker')
+      await fs.mkdir(staging, { recursive: true, mode: 0o700 })
+      await fs.access(this.config.workspaceDir, constants.R_OK | constants.W_OK)
+      const probe = await fs.mkdtemp(path.join(this.config.workspaceDir, '.probe-'))
+      try {
+        const result = await runSandbox({ workspaceDir: probe, workspaceMode: 'ro', command: '/usr/bin/true', maxOutputBytes: 1024 })
+        if (result.code !== 0) throw new Error('Workspace sandbox launcher failed its startup check.')
+      } finally {
+        await fs.rmdir(probe)
+      }
+    }
+  }
+
+  reserveWorkspace(id: string): () => void {
+    if (!this.broker) return () => {}
+    if (this.isolatedBusy.has(id)) throw new Error('Workspace has an active operation; retry after it completes.')
+    this.isolatedBusy.add(id)
+    return () => { this.isolatedBusy.delete(id) }
+  }
+
+  async withWorkspaceLock<T>(id: string, fn: () => Promise<T>): Promise<T> {
+    const release = this.reserveWorkspace(id)
+    try {
+      return await this.store.withWorkspaceLock(id, fn)
+    } finally {
+      release()
+    }
   }
 
   private assertRepoAllowed(repo: string): void {
@@ -123,17 +168,44 @@ export class WorkspaceManager {
     baseRef?: string
     branch?: string
     remoteUrlOverride?: string
+    principal?: string
   }): Promise<WorkspaceRecord> {
     const repo = input.repository.trim()
     this.assertRepoAllowed(repo)
 
-    const id = `ws_${crypto.randomBytes(5).toString('hex')}`
-    const branch = this.sanitizeBranchName(input.branch ?? `task/${id}`)
-    const wsRoot = path.join(this.config.dataDir, 'workspaces', id)
+    const id = `ws_${crypto.randomBytes(12).toString('hex')}`
+    const defaultBranch = `task/${id}`
+    let branch = this.sanitizeBranchName(input.branch ?? defaultBranch)
+    if (this.broker) {
+      if (!input.principal || input.remoteUrlOverride) throw new Error('Isolated workspaces require an OAuth owner.')
+      const slug = input.branch?.replace(/^task\//, '')
+      if (slug !== undefined && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,78}$/.test(slug)) {
+        throw new Error('The optional branch name must be a task slug.')
+      }
+      branch = slug ? `${defaultBranch}/${slug}` : defaultBranch
+    }
+    const wsRoot = path.join(this.config.workspaceDir, id)
     const checkoutDir = path.join(wsRoot, 'checkout')
-    await fs.mkdir(wsRoot, { recursive: true })
+    await fs.mkdir(wsRoot, { mode: 0o700 })
+    if (this.broker) {
+      await fs.mkdir(checkoutDir, { mode: 0o700 })
+      try {
+        const { baseCommit, baseRef } = await this.broker.clone({ repository: repo, checkoutDir, branch, baseRef: input.baseRef })
+        const now = Date.now()
+        const record: WorkspaceRecord = {
+          id, repository: repo, principal: input.principal, assignedBranch: branch, baseCommit, baseRef, branch,
+          task: input.task.trim(), checkoutDir, createdAt: now, updatedAt: now,
+        }
+        await this.store.saveWorkspace(record)
+        return record
+      } catch (err) {
+        // Only the newly created parent is trusted; never follow aliases inside the checkout.
+        await fs.rm(wsRoot, { recursive: true, force: true }).catch(() => {})
+        throw err
+      }
+    }
 
-    // Remote URL never contains embedded credentials
+    // Development/trusted local mode only. Remote URL never contains embedded credentials
     const cloneUrl = input.remoteUrlOverride ?? `https://github.com/${repo}.git`
     const useToken = cloneUrl.startsWith('https://') ? this.config.githubToken : ''
 
@@ -183,13 +255,15 @@ export class WorkspaceManager {
     return record
   }
 
-  async listWorkspaces(): Promise<WorkspaceRecord[]> {
-    return this.store.listWorkspaces()
+  async listWorkspaces(principal?: string): Promise<WorkspaceRecord[]> {
+    const workspaces = await this.store.listWorkspaces()
+    return !this.broker ? workspaces : workspaces.filter(ws => Boolean(principal && ws.principal === principal))
   }
 
-  async requireWorkspace(workspaceId: string): Promise<WorkspaceRecord> {
+  async requireWorkspace(workspaceId: string, principal?: string): Promise<WorkspaceRecord> {
     const ws = await this.store.getWorkspace(workspaceId)
-    if (!ws) {
+    if (!ws || (this.broker && (!principal || ws.principal !== principal ||
+        !/^ws_[a-f0-9]{24}$/.test(workspaceId) || ws.checkoutDir !== path.join(this.config.workspaceDir, workspaceId, 'checkout')))) {
       throw new Error(
         `Workspace "${workspaceId}" not found. Call list_workspaces to inspect available workspaces or open_workspace to create one.`,
       )
@@ -198,7 +272,7 @@ export class WorkspaceManager {
     return ws
   }
 
-  async getWorkspaceStatus(workspaceId: string): Promise<{
+  async getWorkspaceStatus(workspaceId: string, principal?: string): Promise<{
     workspace: WorkspaceRecord
     currentBranch: string
     headCommit: string
@@ -207,20 +281,27 @@ export class WorkspaceManager {
     shortStatus: string
     recentCommits: string
   }> {
-    const ws = await this.requireWorkspace(workspaceId)
-    return this.store.withWorkspaceLock(ws.id, async () => {
-      const [branchRes, headRes, statusRes, logRes] = await Promise.all([
-        runControlGit(['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: ws.checkoutDir }),
-        runControlGit(['rev-parse', '--short', 'HEAD'], { cwd: ws.checkoutDir }),
-        runControlGit(['status', '--porcelain=v1'], { cwd: ws.checkoutDir }),
-        runControlGit(['log', '--oneline', '-n', '5'], { cwd: ws.checkoutDir }),
-      ])
+    const ws = await this.requireWorkspace(workspaceId, principal)
+    const git = async (args: string[]): Promise<GitResult> => {
+      if (!this.broker) return runControlGit(args, { cwd: ws.checkoutDir })
+      const { code, stdout, stderr } = await runSandbox({
+        workspaceDir: ws.checkoutDir, workspaceMode: 'ro', command: '/usr/bin/git',
+        args: ['--no-optional-locks', '--no-pager', '-c', 'core.hooksPath=/dev/null', ...args],
+        maxOutputBytes: 64 * 1024, timeoutMs: 10_000,
+      })
+      return { code, stdout: stdout.toString('utf8'), stderr: stderr.toString('utf8') }
+    }
+    return this.withWorkspaceLock(ws.id, async () => {
+      const branchRes = await git(['rev-parse', '--abbrev-ref', 'HEAD'])
+      const headRes = await git(['rev-parse', '--short', 'HEAD'])
+      const statusRes = await git(['status', '--porcelain=v1'])
+      const logRes = await git(['log', '--oneline', '-n', '5'])
+      if (this.broker && [branchRes, headRes, statusRes, logRes].some(result => result.code !== 0)) {
+        throw new Error('Cannot read Git status from this workspace')
+      }
       const currentBranch = branchRes.stdout.trim()
       const shortStatus = statusRes.stdout.trim()
-      const aheadRes = await runControlGit(
-        ['rev-list', '--left-right', '--count', `${ws.baseCommit}...HEAD`],
-        { cwd: ws.checkoutDir },
-      )
+      const aheadRes = await git(['rev-list', '--left-right', '--count', `${ws.baseCommit}...HEAD`])
       const aheadBehind = aheadRes.code === 0 ? aheadRes.stdout.trim().replace(/\s+/, ' behind / ') + ' ahead (vs baseCommit)' : 'unknown'
 
       return {
@@ -237,10 +318,18 @@ export class WorkspaceManager {
 
   async pushBranch(
     workspaceId: string,
-    opts: { branch?: string; setUpstream?: boolean } = {},
+    opts: { branch?: string; setUpstream?: boolean; principal?: string } = {},
   ): Promise<{ branch: string; headCommit: string; output: string }> {
-    const ws = await this.requireWorkspace(workspaceId)
-    return this.store.withWorkspaceLock(ws.id, async () => {
+    const ws = await this.requireWorkspace(workspaceId, opts.principal)
+    return this.withWorkspaceLock(ws.id, async () => {
+      if (this.broker) {
+        if (!ws.assignedBranch) throw new Error('Workspace has no trusted branch assignment')
+        if (opts.branch && opts.branch !== ws.assignedBranch) throw new Error('Only the assigned task branch can be pushed')
+        const result = await this.broker.publish({ repository: ws.repository, checkoutDir: ws.checkoutDir,
+          assignedBranch: ws.assignedBranch, branch: opts.branch, setUpstream: opts.setUpstream, baseCommit: ws.baseCommit })
+        await this.store.saveWorkspace({ ...ws, updatedAt: Date.now() })
+        return result
+      }
       const curBranchRes = await runControlGit(['rev-parse', '--abbrev-ref', 'HEAD'], {
         cwd: ws.checkoutDir,
       })

@@ -1,28 +1,46 @@
 {
   "name": "remote-coding-mcp",
-  "version": "0.1.0",
-  "description": "Persistent remote coding MCP backend for Gemini App / Tasks (GitHub API + isolated local Git workspaces + Pareto toolset).",
+  "version": "0.1.2",
+  "description": "Self-hosted MCP server providing persistent, sandboxed remote coding workspaces backed by GitHub, with a manual OAuth client registry.",
   "type": "module",
   "private": true,
   "engines": {
-    "node": ">=18.18.0"
+    "node": ">=20.19.0"
   },
   "bin": {
-    "remote-coding-mcp": "./dist/index.js"
+    "remote-coding-mcp": "./dist/src/index.js"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "start": "node dist/index.js",
+    "start": "node dist/src/index.js",
     "test": "npm run build && node --test dist/tests/*.test.js",
     "verify:mcp": "npm run build && node dist/tests/verify-mcp-compat.js"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.2",
-    "zod": "3.24.2"
+    "zod": "4.6.7"
   },
   "devDependencies": {
     "@types/node": "22.10.2",
     "typescript": "5.7.3"
   },
-  "license": "MIT"
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/shioochicqwq/remote-coding-mcp.git"
+  },
+  "bugs": {
+    "url": "https://github.com/shioochicqwq/remote-coding-mcp/issues"
+  },
+  "homepage": "https://github.com/shioochicqwq/remote-coding-mcp#readme",
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "oauth",
+    "remote-coding",
+    "sandbox",
+    "bubblewrap",
+    "github",
+    "coding-agent"
+  ]
 }

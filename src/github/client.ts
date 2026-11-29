@@ -29,6 +29,8 @@ export class GitHubClient {
       method,
       headers,
       body: body !== undefined ? JSON.stringify(body) : undefined,
+      redirect: 'error',
+      signal: AbortSignal.timeout(15_000),
     })
     const text = await res.text()
     if (!res.ok) {

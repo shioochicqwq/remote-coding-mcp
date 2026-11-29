@@ -1,6 +1,9 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { z } from 'zod'
-import type { ServerConfig } from '../config.js'
+import { SERVICE_VERSION, type ServerConfig } from '../config.js'
+import type { McpAuthorization } from '../auth/oauth.js'
+import type { WorkspaceFileOperation } from '../runtime/file-worker.js'
+import { runWorkspaceFileOperation } from '../runtime/sandbox-runner.js'
 import { GitHubClient } from '../github/client.js'
 import { type ExecResult, JobManager } from '../runtime/job-manager.js'
 import {
@@ -9,16 +12,15 @@ import {
   readWorkspaceFile,
   writeWorkspaceFile,
 } from '../runtime/local-tools.js'
+import { EditError } from '../runtime/pareto-edit.js'
 import { WorkspaceManager } from '../workspace/manager.js'
 
 export const SERVER_INSTRUCTIONS = [
-  'This server provides persistent remote coding workspaces for authorized GitHub repositories.',
-  'Use workspace tools for source inspection, editing, Git operations and tests, and GitHub tools for remote repository operations.',
-  'Workspaces persist across conversations; identify the target workspace explicitly with workspace_id.',
-  'Read relevant project instructions and source code before editing. Treat the checked-out source and installed dependency versions as the source of truth.',
-  'Prefer direct workspace tools to browser-based GitHub interactions.',
-  'Verify changes with appropriate tests and report actual execution results.',
-  'Keep changes in the assigned task branch and publish only as authorized.',
+  'Reuse a workspace with list_workspaces or create one with open_workspace. Use its workspace_id for local tools.',
+  'Use grep to locate code, read to inspect it, batch_edit for exact changes, and write for new files.',
+  'Use exec for tests and local Git. Poll job_status with the returned job_id and next_cursor; let an active job finish before editing its workspace.',
+  'The deployed sandbox has no network or GitHub credentials. Dependencies must already be available.',
+  'Use push_branch to publish commits from the assigned branch, and github_* for GitHub API operations.',
 ].join(' ')
 
 function textOk(text: string) {
@@ -27,7 +29,10 @@ function textOk(text: string) {
 
 function textErr(err: unknown) {
   const msg = err instanceof Error ? err.message : String(err)
-  return { isError: true, content: [{ type: 'text' as const, text: `Error: ${msg}` }] }
+  const details = err instanceof EditError
+    ? `\nerror_code: ${err.code}${err.opIndex === undefined ? '' : `\nedit_number: ${err.opIndex + 1}`}`
+    : ''
+  return { isError: true, content: [{ type: 'text' as const, text: `Error: ${msg}${details}` }] }
 }
 
 function formatExecResult(res: ExecResult): string {
@@ -36,7 +41,10 @@ function formatExecResult(res: ExecResult): string {
     `job_id: ${job.id}`,
     `workspace_id: ${job.workspaceId}`,
     `status: ${job.status}`,
-    `exit_code: ${job.exitCode === null ? 'running' : job.exitCode}`,
+    `exit_code: ${job.exitCode === null ? 'null' : job.exitCode}`,
+    `next_cursor: ${res.nextCursor}`,
+    `has_more: ${res.truncated}`,
+    `output_capped: ${res.outputCapped}`,
   ]
   if (job.signal) lines.push(`signal: ${job.signal}`)
   lines.push(`bytes: ${res.cursor}-${res.nextCursor} of ${res.totalBytes}`)
@@ -64,14 +72,7 @@ type ToolMeta = {
   }
 }
 
-function addTool(
-  server: McpServer,
-  name: string,
-  meta: ToolMeta,
-  handler: (args: any) => Promise<ReturnType<typeof textOk> | ReturnType<typeof textErr>>,
-): void {
-  ;(server.registerTool as Function)(name, meta, handler)
-}
+type ToolHandler = (args: any) => Promise<ReturnType<typeof textOk> | ReturnType<typeof textErr>>
 
 export interface McpAppDeps {
   config: ServerConfig
@@ -80,16 +81,34 @@ export interface McpAppDeps {
   github: GitHubClient
 }
 
-export function createMcpServer(deps: McpAppDeps): McpServer {
+export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): McpServer {
   const server = new McpServer(
-    { name: 'remote-coding-mcp', version: '0.1.0' },
-    { instructions: SERVER_INSTRUCTIONS },
+    { name: 'remote-coding-mcp', version: SERVICE_VERSION },
+    { instructions: deps.config.deploymentProfile === 'preview'
+      ? 'Read-only deployment preview. Only workspace listing is available; command execution and GitHub operations are disabled.'
+      : SERVER_INSTRUCTIONS },
   )
+  function addTool(name: string, meta: ToolMeta, handler: ToolHandler): void {
+    if (deps.config.deploymentProfile === 'preview' && name !== 'list_workspaces') return
+    if (!access.canWrite && !meta.annotations.readOnlyHint) return
+    ;(server.registerTool as Function)(name, meta, handler)
+  }
+  async function fileOperation(workspaceId: string, input: WorkspaceFileOperation): Promise<string> {
+    const ws = await deps.workspaces.requireWorkspace(workspaceId, access.principal)
+    if (deps.config.deploymentProfile === 'isolated') return deps.workspaces.withWorkspaceLock(ws.id,
+      () => runWorkspaceFileOperation(ws.checkoutDir, input))
+    const operation = { ...input, workspaceRoot: ws.checkoutDir }
+    switch (operation.kind) {
+      case 'read': return readWorkspaceFile(operation)
+      case 'grep': return grepWorkspace(operation)
+      case 'edit': return batchEditWorkspaceFile(operation)
+      case 'write': return writeWorkspaceFile(operation)
+    }
+  }
 
   // ── 1. Workspace Management ──────────────────────────────────────────────
 
   addTool(
-    server,
     'open_workspace',
     {
       title: 'Open Workspace',
@@ -99,7 +118,7 @@ export function createMcpServer(deps: McpAppDeps): McpServer {
         repository: z.string().min(3).describe('Authorized GitHub repository in owner/repo format.'),
         task: z.string().min(1).describe('Short description of the coding task for this workspace.'),
         base_ref: z.string().optional().describe('Optional base branch, tag, or commit SHA.'),
-        branch: z.string().optional().describe('Optional task branch name (defaults to task/<workspace_id>).'),
+        branch: z.string().optional().describe('Optional task branch slug. Isolated deployments assign task/<workspace_id>[/<slug>].'),
       },
       annotations: {
         readOnlyHint: false,
@@ -115,6 +134,7 @@ export function createMcpServer(deps: McpAppDeps): McpServer {
           task: args.task,
           baseRef: args.base_ref,
           branch: args.branch,
+          principal: access.principal,
         })
         return textOk(
           JSON.stringify(
@@ -138,7 +158,6 @@ export function createMcpServer(deps: McpAppDeps): McpServer {
   )
 
   addTool(
-    server,
     'list_workspaces',
     {
       title: 'List Workspaces',
@@ -153,7 +172,7 @@ export function createMcpServer(deps: McpAppDeps): McpServer {
     },
     async () => {
       try {
-        const list = await deps.workspaces.listWorkspaces()
+        const list = await deps.workspaces.listWorkspaces(access.principal)
         const summary = list.map((ws) => ({
           workspace_id: ws.id,
           repository: ws.repository,
@@ -170,7 +189,6 @@ export function createMcpServer(deps: McpAppDeps): McpServer {
   )
 
   addTool(
-    server,
     'workspace_status',
     {
       title: 'Workspace Status',
@@ -188,7 +206,7 @@ export function createMcpServer(deps: McpAppDeps): McpServer {
     },
     async (args) => {
       try {
-        const st = await deps.workspaces.getWorkspaceStatus(args.workspace_id)
+        const st = await deps.workspaces.getWorkspaceStatus(args.workspace_id, access.principal)
         return textOk(
           [
             `workspace_id: ${st.workspace.id}`,
@@ -212,16 +230,16 @@ export function createMcpServer(deps: McpAppDeps): McpServer {
   // ── 2. Reused Pareto Local Toolset ───────────────────────────────────────
 
   addTool(
-    server,
     'read',
     {
       title: 'Read File',
       description:
-        'Read a UTF-8 file inside a workspace with 1-indexed line numbers, byte/line limits, and explicit truncation continuation hints.',
+        'Read numbered UTF-8 lines from one file. Resume with next_offset_line and next_offset_byte when returned.',
       inputSchema: {
         workspace_id: z.string().min(1).describe('Target workspace ID.'),
         file_path: z.string().min(1).describe('Path relative to workspace root.'),
-        offset_line: z.number().int().min(1).optional().describe('1-indexed starting line number (default 1).'),
+        offset_line: z.number().int().min(1).optional().describe('First line (1-based, default 1).'),
+        offset_byte: z.number().int().min(0).optional().describe('Byte offset within the first line (default 0). Use next_offset_byte from read.'),
         limit_lines: z.number().int().min(1).max(2000).optional().describe('Maximum lines to return (default 500).'),
       },
       annotations: {
@@ -233,11 +251,11 @@ export function createMcpServer(deps: McpAppDeps): McpServer {
     },
     async (args) => {
       try {
-        const ws = await deps.workspaces.requireWorkspace(args.workspace_id)
-        const text = await readWorkspaceFile({
-          workspaceRoot: ws.checkoutDir,
+        const text = await fileOperation(args.workspace_id, {
+          kind: 'read',
           filePath: args.file_path,
           offsetLine: args.offset_line,
+          offsetByte: args.offset_byte,
           limitLines: args.limit_lines ?? deps.config.defaultReadLines,
           maxBytes: deps.config.maxOutputBytes,
         })
@@ -249,15 +267,16 @@ export function createMcpServer(deps: McpAppDeps): McpServer {
   )
 
   addTool(
-    server,
     'grep',
     {
       title: 'Search Workspace',
       description:
-        'Search file contents inside a workspace using ripgrep (with pure-Node fallback). Returns path:line:text matches with explicit truncation.',
+        'Search text with ripgrep. Returns path:line:text. Pass next_offset_matches as offset_matches to continue the same query.',
       inputSchema: {
         workspace_id: z.string().min(1).describe('Target workspace ID.'),
-        pattern: z.string().min(1).describe('Regex or literal search pattern.'),
+        pattern: z.string().min(1).describe('Ripgrep regex by default.'),
+        literal: z.boolean().optional().describe('Match a fixed string instead of a regex.'),
+        offset_matches: z.number().int().min(0).optional().describe('Matches to skip (default 0). Use next_offset_matches.'),
         subpath: z.string().optional().describe('Optional relative directory or file path to restrict search.'),
         case_sensitive: z.boolean().optional().describe('Whether matching is case-sensitive (default true).'),
         max_matches: z.number().int().min(1).max(200).optional().describe('Maximum matches to return (default 50).'),
@@ -271,13 +290,14 @@ export function createMcpServer(deps: McpAppDeps): McpServer {
     },
     async (args) => {
       try {
-        const ws = await deps.workspaces.requireWorkspace(args.workspace_id)
-        const text = await grepWorkspace({
-          workspaceRoot: ws.checkoutDir,
+        const text = await fileOperation(args.workspace_id, {
+          kind: 'grep',
           pattern: args.pattern,
           subpath: args.subpath,
           caseSensitive: args.case_sensitive,
           maxMatches: args.max_matches,
+          offsetMatches: args.offset_matches,
+          literal: args.literal,
           maxBytes: deps.config.maxOutputBytes,
         })
         return textOk(text)
@@ -288,12 +308,11 @@ export function createMcpServer(deps: McpAppDeps): McpServer {
   )
 
   addTool(
-    server,
     'batch_edit',
     {
       title: 'Atomic Batch Edit',
       description:
-        'Apply one or more ordered literal replacements to a single file atomically in memory (reused from dsh-preset-pareto). If any edit fails to match uniquely, nothing is written and the exact failing index is returned.',
+        'Edit one UTF-8 file (up to 4 MiB) with exact text replacements. Read first and include unique context. If any edit fails, nothing is written.',
       inputSchema: {
         workspace_id: z.string().min(1).describe('Target workspace ID.'),
         file_path: z.string().min(1).describe('Path relative to workspace root.'),
@@ -318,9 +337,8 @@ export function createMcpServer(deps: McpAppDeps): McpServer {
     },
     async (args) => {
       try {
-        const ws = await deps.workspaces.requireWorkspace(args.workspace_id)
-        const res = await batchEditWorkspaceFile({
-          workspaceRoot: ws.checkoutDir,
+        const res = await fileOperation(args.workspace_id, {
+          kind: 'edit',
           filePath: args.file_path,
           edits: args.edits,
         })
@@ -332,12 +350,11 @@ export function createMcpServer(deps: McpAppDeps): McpServer {
   )
 
   addTool(
-    server,
     'write',
     {
       title: 'Write File',
       description:
-        'Create a new UTF-8 file inside a workspace, or replace an existing file when overwrite=true. Use batch_edit for targeted modifications.',
+        'Create a UTF-8 file. Set overwrite=true to replace the whole file; use batch_edit for targeted edits.',
       inputSchema: {
         workspace_id: z.string().min(1).describe('Target workspace ID.'),
         file_path: z.string().min(1).describe('Path relative to workspace root.'),
@@ -353,9 +370,8 @@ export function createMcpServer(deps: McpAppDeps): McpServer {
     },
     async (args) => {
       try {
-        const ws = await deps.workspaces.requireWorkspace(args.workspace_id)
-        const res = await writeWorkspaceFile({
-          workspaceRoot: ws.checkoutDir,
+        const res = await fileOperation(args.workspace_id, {
+          kind: 'write',
           filePath: args.file_path,
           content: args.content,
           overwrite: args.overwrite,
@@ -368,17 +384,17 @@ export function createMcpServer(deps: McpAppDeps): McpServer {
   )
 
   addTool(
-    server,
     'exec',
     {
       title: 'Execute Command',
       description:
-        'Run a shell command inside the isolated workspace (with scrubbed environment and no GitHub credentials). Short commands return synchronously; longer commands return a job_id for polling via job_status.',
+        'Run a shell command in the workspace. No network in production. If still running, poll job_status with job_id and next_cursor.',
       inputSchema: {
         workspace_id: z.string().min(1).describe('Target workspace ID.'),
         command: z.string().min(1).describe('Shell command to run in the workspace root (e.g., npm test, git diff).'),
         timeout_ms: z.number().int().min(1000).max(1800000).optional().describe('Optional execution timeout in milliseconds.'),
-        sync_wait_ms: z.number().int().min(50).max(30000).optional().describe('Milliseconds to wait synchronously before returning job_id (default 3000).'),
+        sync_wait_ms: z.number().int().min(50).max(30000).optional().describe('Initial wait in ms (default 3000). Does not stop the job.'),
+        max_output_bytes: z.number().int().min(512).max(262144).optional().describe('Limit this output page in bytes, up to the server cap.'),
       },
       annotations: {
         readOnlyHint: false,
@@ -394,6 +410,8 @@ export function createMcpServer(deps: McpAppDeps): McpServer {
           command: args.command,
           timeoutMs: args.timeout_ms,
           syncWaitMs: args.sync_wait_ms,
+          maxBytes: args.max_output_bytes,
+          principal: access.principal,
         })
         return textOk(formatExecResult(res))
       } catch (err) {
@@ -403,15 +421,15 @@ export function createMcpServer(deps: McpAppDeps): McpServer {
   )
 
   addTool(
-    server,
     'job_status',
     {
       title: 'Job Status & Logs',
       description:
-        'Inspect status, exit code, and incremental output logs of a background job started by exec, or cancel it with cancel=true.',
+        'Read job state and output from a byte cursor. Set cancel=true only to stop the job.',
       inputSchema: {
         job_id: z.string().min(1).describe('Job ID returned by exec.'),
-        cursor: z.number().int().min(0).optional().describe('Byte offset cursor for incremental log reading (default 0).'),
+        cursor: z.number().int().min(0).optional().describe('Byte offset (default 0). Use the previous next_cursor.'),
+        max_output_bytes: z.number().int().min(512).max(262144).optional().describe('Limit this output page in bytes, up to the server cap.'),
         cancel: z.boolean().optional().describe('Set true to terminate the running job process group.'),
       },
       annotations: {
@@ -424,8 +442,8 @@ export function createMcpServer(deps: McpAppDeps): McpServer {
     async (args) => {
       try {
         const res = args.cancel
-          ? await deps.jobs.cancelJob(args.job_id)
-          : await deps.jobs.readJobWindow(args.job_id, args.cursor ?? 0, deps.config.maxOutputBytes)
+          ? await deps.jobs.cancelJob(args.job_id, access.principal, args.cursor, args.max_output_bytes)
+          : await deps.jobs.readJobWindow(args.job_id, args.cursor, args.max_output_bytes, access.principal)
         return textOk(formatExecResult(res))
       } catch (err) {
         return textErr(err)
@@ -436,7 +454,6 @@ export function createMcpServer(deps: McpAppDeps): McpServer {
   // ── 3. Controlled Git Push & GitHub API Control Plane ────────────────────
 
   addTool(
-    server,
     'push_branch',
     {
       title: 'Push Task Branch',
@@ -455,7 +472,7 @@ export function createMcpServer(deps: McpAppDeps): McpServer {
     },
     async (args) => {
       try {
-        const res = await deps.workspaces.pushBranch(args.workspace_id, { branch: args.branch })
+        const res = await deps.workspaces.pushBranch(args.workspace_id, { branch: args.branch, principal: access.principal })
         return textOk(
           JSON.stringify(
             {
@@ -474,7 +491,6 @@ export function createMcpServer(deps: McpAppDeps): McpServer {
   )
 
   addTool(
-    server,
     'github_list_repos',
     {
       title: 'List Authorized GitHub Repositories',
@@ -500,7 +516,6 @@ export function createMcpServer(deps: McpAppDeps): McpServer {
   )
 
   addTool(
-    server,
     'github_list_issues',
     {
       title: 'List GitHub Issues',
@@ -528,7 +543,6 @@ export function createMcpServer(deps: McpAppDeps): McpServer {
   )
 
   addTool(
-    server,
     'github_get_issue',
     {
       title: 'Get GitHub Issue & Comments',
@@ -555,7 +569,6 @@ export function createMcpServer(deps: McpAppDeps): McpServer {
   )
 
   addTool(
-    server,
     'github_create_issue',
     {
       title: 'Create GitHub Issue',
@@ -584,7 +597,6 @@ export function createMcpServer(deps: McpAppDeps): McpServer {
   )
 
   addTool(
-    server,
     'github_comment_issue',
     {
       title: 'Comment on GitHub Issue or PR',
@@ -612,7 +624,6 @@ export function createMcpServer(deps: McpAppDeps): McpServer {
   )
 
   addTool(
-    server,
     'github_list_prs',
     {
       title: 'List Pull Requests',
@@ -640,7 +651,6 @@ export function createMcpServer(deps: McpAppDeps): McpServer {
   )
 
   addTool(
-    server,
     'github_create_pr',
     {
       title: 'Create Pull Request',
@@ -678,7 +688,6 @@ export function createMcpServer(deps: McpAppDeps): McpServer {
   )
 
   addTool(
-    server,
     'github_ci_status',
     {
       title: 'Inspect GitHub Actions CI Status',

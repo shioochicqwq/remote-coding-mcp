@@ -1,0 +1,102 @@
+import crypto from 'node:crypto'
+import fs from 'node:fs/promises'
+import path from 'node:path'
+
+export const CLIENT_ID = /^rcm_[a-f0-9]{24}$/
+const CLIENT_HASH = /^[A-Za-z0-9_-]{43}$/
+const CLIENT_LIMIT = 128
+const CALLBACK_FIELDS = new Set(['code', 'state', 'error', 'error_description', 'error_uri', 'iss'])
+
+export interface ManualClient {
+  clientId: string
+  clientSecretHash: string
+  clientName: string
+  redirectUris: string[]
+  createdAt: number
+}
+
+export function validManualRedirect(uri: string): boolean {
+  if (uri.length > 2048 || /[\u0000-\u0020\u007f\\#]/u.test(uri)) return false
+  const authority = /^https?:\/\/([A-Za-z0-9.-]+|\[[a-fA-F0-9:]+\])(?::[0-9]+)?(?=[/?]|$)/.exec(uri)?.[1]
+  if (!authority) return false
+  try {
+    const url = new URL(uri)
+    if (url.hostname !== authority.toLowerCase() || url.username || url.password ||
+        [...url.searchParams.keys()].some(key => CALLBACK_FIELDS.has(key))) return false
+    const loopback = url.hostname === '127.0.0.1' || url.hostname === '[::1]' || url.hostname === 'localhost'
+    return url.protocol === 'https:' || (url.protocol === 'http:' && loopback && Boolean(url.port))
+  } catch {
+    return false
+  }
+}
+
+function validName(name: string): boolean {
+  return name.length > 0 && name.length <= 128 && !/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/u.test(name)
+}
+
+const fileFor = (dir: string, id: string) => path.join(dir, `${id}.json`)
+
+export async function listManualClients(dir: string): Promise<ManualClient[]> {
+  const directory = await fs.lstat(dir)
+  if (!directory.isDirectory() || (directory.mode & 0o027) !== 0) throw new Error('Unsafe OAuth client registry permissions')
+  const entries = (await fs.readdir(dir)).filter(name => CLIENT_ID.test(name.slice(0, -5)) && name.endsWith('.json'))
+  if (entries.length > CLIENT_LIMIT) throw new Error('OAuth client registry is full')
+  const results: ManualClient[] = []
+  for (const name of entries.sort()) {
+    const filename = path.join(dir, name)
+    try {
+      const stat = await fs.lstat(filename)
+      if (!stat.isFile() || stat.uid !== directory.uid || (stat.mode & 0o027) !== 0 || stat.size > 16_384) {
+        throw new Error('Unsafe OAuth client registry file')
+      }
+      const data = JSON.parse(await fs.readFile(filename, 'utf8')) as ManualClient
+      if (data.clientId !== name.slice(0, -5) || !CLIENT_HASH.test(data.clientSecretHash) ||
+          typeof data.clientName !== 'string' || !validName(data.clientName) || !Array.isArray(data.redirectUris) ||
+          data.redirectUris.length !== 1 || typeof data.redirectUris[0] !== 'string' || !validManualRedirect(data.redirectUris[0]) ||
+          !Number.isSafeInteger(data.createdAt)) throw new Error('Invalid OAuth client registry record')
+      results.push(data)
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err
+    }
+  }
+  return results
+}
+
+export async function createManualClient(dir: string, name: string, uri: string, output: string): Promise<string> {
+  const clientName = name.trim()
+  if (!validName(clientName)) throw new Error('Client name must contain 1–128 visible characters')
+  if (!validManualRedirect(uri)) throw new Error('Use an exact HTTPS callback or an explicit-port HTTP loopback callback, without user info or fragment')
+  if (!path.isAbsolute(output)) throw new Error('The credential output must be an absolute path')
+  const location = await fs.realpath(path.dirname(output))
+  const registry = await fs.realpath(dir)
+  if (location === registry || location.startsWith(`${registry}${path.sep}`)) throw new Error('Never store the secret inside the client registry')
+  const outputDir = await fs.stat(location)
+  if (outputDir.uid !== process.getuid?.() || (outputDir.mode & 0o077) !== 0) throw new Error('Use a private credential output directory owned by the operator')
+  if ((await listManualClients(registry)).length >= CLIENT_LIMIT) throw new Error('OAuth client registry is full')
+  const clientId = `rcm_${crypto.randomBytes(12).toString('hex')}`
+  const secret = crypto.randomBytes(24).toString('base64url')
+  const record: ManualClient = {
+    clientId, clientSecretHash: crypto.createHash('sha256').update(secret).digest('base64url'),
+    clientName, redirectUris: [uri], createdAt: Date.now(),
+  }
+  await fs.writeFile(output, JSON.stringify({ name: clientName, redirect_uri: uri, client_id: clientId, client_secret: secret }, null, 2) + '\n',
+    { mode: 0o600, flag: 'wx' })
+  const temp = path.join(registry, `.${clientId}.tmp`)
+  try {
+    await fs.writeFile(temp, JSON.stringify(record) + '\n', { mode: 0o640, flag: 'wx' })
+    await fs.chmod(temp, 0o640)
+    await fs.link(temp, fileFor(registry, clientId))
+  } catch (err) {
+    await fs.unlink(output).catch(() => {})
+    throw err
+  } finally {
+    await fs.unlink(temp).catch(() => {})
+  }
+  return clientId
+}
+
+export async function revokeManualClient(dir: string, id: string): Promise<void> {
+  if (!CLIENT_ID.test(id)) throw new Error('Invalid OAuth client ID')
+  await listManualClients(dir)
+  await fs.unlink(fileFor(dir, id))
+}

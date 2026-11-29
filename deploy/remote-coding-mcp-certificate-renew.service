@@ -1,0 +1,12 @@
+[Unit]
+Description=Renew the Remote Coding MCP HTTPS certificate
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+UMask=0077
+PrivateTmp=yes
+# Set RCM_DOMAIN=<hostname> in this file (root-owned, mode 0600).
+EnvironmentFile=-/etc/remote-coding-mcp/acme.env
+ExecStart=/opt/remote-coding-mcp/renew-mcp-certificate.sh ${RCM_DOMAIN}

@@ -1,0 +1,50 @@
+[Unit]
+Description=Remote Coding MCP (isolated full service)
+After=network-online.target
+Wants=network-online.target
+RequiresMountsFor=/var/lib/remote-coding-mcp-isolated
+AssertPathIsMountPoint=/var/lib/remote-coding-mcp-isolated
+
+[Service]
+Type=simple
+User=remote-coding-mcp
+Group=remote-coding-mcp
+WorkingDirectory=/opt/remote-coding-mcp/isolated-current
+EnvironmentFile=/etc/remote-coding-mcp/isolated.env
+LoadCredential=oauth-owner-password:/etc/remote-coding-mcp/isolated-owner-password
+LoadCredential=github-token:/etc/remote-coding-mcp/github-token
+UnsetEnvironment=GITHUB_TOKEN MCP_BEARER_TOKEN OAUTH_ADMIN_PASSWORD NODE_OPTIONS
+ExecStart=/opt/remote-coding-mcp/isolated-current/bin/node /opt/remote-coding-mcp/isolated-current/dist/src/index.js --isolated
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+KillMode=control-group
+UMask=0077
+
+# Bubblewrap requires unprivileged user/mount/PID/IPC/network/UTS/cgroup namespaces.
+# Its child only receives its mounted checkout and fixed, read-only runtime; it has no network.
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectProc=invisible
+# Kernel tunables/log masking prevents the nested read-only proc mount on this host.
+# RestrictSUIDSGID also blocks the launcher's mount syscalls on this systemd build.
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+LockPersonality=true
+CapabilityBoundingSet=
+# bwrap uses NETLINK_ROUTE only to bring up its private loopback interface.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+ReadWritePaths=/var/lib/remote-coding-mcp-isolated
+MemoryMax=1200M
+MemorySwapMax=128M
+TasksMax=128
+CPUQuota=150%
+LimitNOFILE=1024
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

@@ -46,7 +46,18 @@ async function main() {
 
     const toolsRes = await rpc('tools/list', {})
     const tools = toolsRes.result.tools as Array<any>
-    assert.ok(tools.length >= 15)
+    assert.equal(tools.length, 18)
+    for (const [name, fields] of Object.entries({
+      read: ['offset_line', 'offset_byte'], grep: ['literal', 'offset_matches'],
+      exec: ['sync_wait_ms', 'max_output_bytes'], job_status: ['cursor', 'cancel', 'max_output_bytes'],
+    })) {
+      const tool = tools.find(t => t.name === name)
+      assert.ok(tool, `missing ${name}`)
+      for (const field of fields) {
+        assert.ok(tool.inputSchema.properties[field], `missing ${name}.${field}`)
+        assert.ok(!tool.inputSchema.required?.includes(field), `${name}.${field} must remain optional`)
+      }
+    }
     for (const t of tools) {
       assert.ok(t.annotations && typeof t.annotations.readOnlyHint === 'boolean', `Tool ${t.name} missing readOnlyHint`)
       assert.ok(typeof t.annotations.destructiveHint === 'boolean', `Tool ${t.name} missing destructiveHint`)

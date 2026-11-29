@@ -1,26 +1,43 @@
 [Unit]
-Description=Remote Coding MCP Server (v0.1)
-After=network-online.target
-Wants=network-online.target
+Description=Remote Coding MCP (read-only preview)
+After=network.target
 
 [Service]
 Type=simple
-User=remote-coding-mcp
-Group=remote-coding-mcp
-WorkingDirectory=/opt/remote-coding-mcp
-EnvironmentFile=/etc/remote-coding-mcp/env
-ExecStart=/usr/bin/node /opt/remote-coding-mcp/dist/index.js
+DynamicUser=yes
+WorkingDirectory=/opt/remote-coding-mcp/current
+StateDirectory=remote-coding-mcp-preview
+StateDirectoryMode=0700
+EnvironmentFile=/etc/remote-coding-mcp/preview.env
+Environment=DEPLOYMENT_PROFILE=preview AUTH_MODE=oauth21 HOST=127.0.0.1 DATA_DIR=/var/lib/remote-coding-mcp-preview
+LoadCredential=oauth-owner-password:/etc/remote-coding-mcp/oauth-owner-password
+UnsetEnvironment=GITHUB_TOKEN MCP_BEARER_TOKEN OAUTH_ADMIN_PASSWORD NODE_OPTIONS
+ExecStart=/opt/remote-coding-mcp/current/bin/node /opt/remote-coding-mcp/current/dist/src/index.js --preview
 Restart=on-failure
 RestartSec=3
+UMask=0077
 
-# Hardening (dedicated user, isolated from other services on dev-sg)
 NoNewPrivileges=true
 PrivateTmp=true
+PrivateDevices=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/var/lib/remote-coding-mcp
+ProtectProc=invisible
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+LockPersonality=true
 CapabilityBoundingSet=
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
+MemoryMax=256M
+TasksMax=32
+LimitNOFILE=512
 
 [Install]
 WantedBy=multi-user.target

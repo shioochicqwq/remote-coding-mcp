@@ -71,14 +71,17 @@ export function withFileMutationQueue<T>(filePath: string, fn: () => Promise<T>)
   return next
 }
 
-export async function atomicWriteText(filePath: string, content: string): Promise<void> {
+export async function atomicWriteText(filePath: string, content: string, opts: { mode?: number; exclusive?: boolean } = {}): Promise<void> {
   const dir = path.dirname(filePath)
   await fs.mkdir(dir, { recursive: true })
   const tmpName = `.tmp-${process.pid}-${crypto.randomBytes(6).toString('hex')}`
   const tmpPath = path.join(dir, tmpName)
   try {
-    await fs.writeFile(tmpPath, content, 'utf8')
-    await fs.rename(tmpPath, filePath)
+    await fs.writeFile(tmpPath, content, { encoding: 'utf8', flag: 'wx', mode: opts.mode ?? 0o666 })
+    if (opts.mode !== undefined) await fs.chmod(tmpPath, opts.mode)
+    if (opts.exclusive) await fs.link(tmpPath, filePath)
+    else await fs.rename(tmpPath, filePath)
+    if (opts.exclusive) await fs.unlink(tmpPath).catch(() => {})
   } catch (err) {
     await fs.unlink(tmpPath).catch(() => {})
     throw err
@@ -89,6 +92,7 @@ export function applyAtomicEdits(
   originalText: string,
   edits: EditOperation[],
   maxBatchSize = 32,
+  maxBytes = Number.POSITIVE_INFINITY,
 ): AtomicEditResult {
   if (!Array.isArray(edits) || edits.length === 0) {
     throw new EditError('batch_edit requires a non-empty edits[] array.', 'EDIT_ARGS_EMPTY')
@@ -133,8 +137,13 @@ export function applyAtomicEdits(
       )
     }
 
+    const copies = replaceAll ? matches : 1
+    const nextBytes = Buffer.byteLength(bom) + Buffer.byteLength(current)
+      + copies * (Buffer.byteLength(newStr) - Buffer.byteLength(oldStr))
+    if (nextBytes > maxBytes) throw new EditError(`Edit #${i + 1} exceeds the output size limit. Nothing was written.`, 'EDIT_OUTPUT_TOO_LARGE', i)
+
     if (replaceAll) {
-      current = current.split(oldStr).join(newStr)
+      current = current.replaceAll(oldStr, () => newStr)
       totalReplacements += matches
     } else {
       const idx = current.indexOf(oldStr)

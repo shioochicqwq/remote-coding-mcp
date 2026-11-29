@@ -1,0 +1,127 @@
+import { lstatSync, realpathSync, statSync } from 'node:fs'
+import path from 'node:path'
+
+export const BWRAP = '/usr/bin/bwrap'
+export const SANDBOX_WORKSPACE = '/workspace'
+export const SANDBOX_NODE = '/runtime/node'
+export const SANDBOX_MODULES = '/runtime/modules'
+
+export interface SandboxOptions {
+  /** Exact checkout directory selected by the broker under a trusted, non-worker-writable parent. */
+  workspaceDir: string
+  workspaceMode?: 'ro' | 'rw'
+  /** Trusted absolute executable path inside the sandbox, not a command line. */
+  command: string
+  args?: readonly string[]
+  /** These optional sources must be broker-configured, trusted deployment artifacts. */
+  nodeExecutable?: string
+  modulesDir?: string
+  npmDir?: string
+}
+
+export interface SandboxLaunch {
+  file: string
+  args: string[]
+  env: NodeJS.ProcessEnv
+}
+
+function absolutePath(value: string, label: string): string {
+  if (!value.startsWith('/') || value === '/' || path.posix.normalize(value) !== value ||
+      value.endsWith('/') || /[\x00-\x1f\x7f]/u.test(value)) {
+    throw new Error(`${label} must be a normalized absolute path.`)
+  }
+  return value
+}
+
+function hostSource(value: string, label: string, kind: 'file' | 'dir'): string {
+  const original = absolutePath(value, label)
+  const resolved = absolutePath(realpathSync(original), label)
+  const stat = statSync(resolved)
+  if (kind === 'dir' ? !stat.isDirectory() : !stat.isFile()) {
+    throw new Error(`${label} must be a ${kind === 'dir' ? 'directory' : 'regular file'}.`)
+  }
+  if (kind === 'file' && (stat.mode & 0o111) === 0) throw new Error(`${label} is not executable.`)
+  return resolved
+}
+
+function within(root: string, target: string): boolean {
+  return target === root || target.startsWith(`${root}/`)
+}
+
+/**
+ * Fail closed: no namespace `*-try` fallback, no inherited environment, and no host working dir.
+ * Requires Linux bubblewrap with sized tmpfs and user-namespace lockdown support. The caller must
+ * run this under a dedicated credentialless host UID, place it in a bounded job cgroup, and set
+ * explicit stdio. Do not pass through broker socket, credential, or directory descriptors.
+ */
+export function buildSandboxLaunch(options: SandboxOptions): SandboxLaunch {
+  if (process.platform !== 'linux') throw new Error('The isolated sandbox requires Linux.')
+  const workspace = hostSource(options.workspaceDir, 'Workspace', 'dir')
+  // The broker owns every ancestor of this mountpoint so the check and the subsequent bind cannot
+  // race a worker replacing the directory entry. Do not treat this validation as a path jail.
+  if (workspace !== options.workspaceDir || lstatSync(options.workspaceDir).isSymbolicLink()) {
+    throw new Error('Workspace must be a canonical directory, not a symbolic link.')
+  }
+  const workspaceMode = options.workspaceMode ?? 'rw'
+  if (workspaceMode !== 'ro' && workspaceMode !== 'rw') throw new Error('Invalid workspace mount mode.')
+  const command = absolutePath(options.command, 'Sandbox command')
+  if (command !== SANDBOX_NODE && !/^\/(?:usr\/)?bin\/[A-Za-z0-9_.+-]+$/u.test(command)) {
+    throw new Error('Sandbox command must be a system executable or the trusted Node mount.')
+  }
+  if (options.args?.some((arg) => typeof arg !== 'string' || arg.includes('\0'))) {
+    throw new Error('Sandbox arguments must be strings without NUL bytes.')
+  }
+
+  const runtimeMount = (source: string | undefined, label: string, kind: 'file' | 'dir') => {
+    if (source === undefined) return undefined
+    const resolved = hostSource(source, label, kind)
+    if (within(workspace, resolved) || within(resolved, workspace)) {
+      throw new Error(`${label} must not overlap the workspace.`)
+    }
+    return resolved
+  }
+  const node = runtimeMount(options.nodeExecutable, 'Node executable', 'file')
+  const modules = runtimeMount(options.modulesDir, 'Worker modules', 'dir')
+  const npm = runtimeMount(options.npmDir, 'npm directory', 'dir')
+  if (npm && !node) throw new Error('The npm mount requires the trusted Node executable.')
+  if (command === SANDBOX_NODE && !node) throw new Error('The Node executable mount is not configured.')
+
+  const systemMounts: readonly string[] = ['/usr/bin', '/usr/lib', '/usr/lib64', '/usr/libexec', '/usr/share/git-core', '/usr/share/zoneinfo']
+  if (systemMounts.some((mount) => within(workspace, mount) || within(mount, workspace))) {
+    throw new Error('Workspace must not overlap the sandbox system runtime.')
+  }
+  const argv = [
+    '--unshare-user', '--disable-userns', '--unshare-pid', '--unshare-ipc',
+    '--unshare-net', '--unshare-uts', '--unshare-cgroup',
+    '--cap-drop', 'ALL', '--die-with-parent', '--new-session', '--clearenv',
+    '--hostname', 'rcm-worker',
+    '--setenv', 'PATH', '/runtime/bin:/usr/bin:/bin',
+    '--setenv', 'HOME', '/tmp/home', '--setenv', 'TMPDIR', '/tmp',
+    '--setenv', 'USER', 'rcm-worker', '--setenv', 'LOGNAME', 'rcm-worker',
+    '--setenv', 'LANG', 'C.UTF-8', '--setenv', 'TZ', 'UTC',
+    '--setenv', 'TERM', 'dumb', '--setenv', 'NO_COLOR', '1', '--setenv', 'CI', 'true',
+    '--setenv', 'GIT_TERMINAL_PROMPT', '0', '--setenv', 'GIT_CONFIG_NOSYSTEM', '1',
+    '--ro-bind', '/usr/bin', '/usr/bin', '--ro-bind', '/usr/lib', '/usr/lib',
+    '--ro-bind-try', '/usr/lib64', '/usr/lib64', '--ro-bind-try', '/usr/libexec', '/usr/libexec',
+    '--ro-bind-try', '/usr/share/git-core', '/usr/share/git-core',
+    '--ro-bind-try', '/usr/share/zoneinfo', '/usr/share/zoneinfo',
+    '--symlink', 'usr/bin', '/bin', '--symlink', 'usr/lib', '/lib', '--symlink', 'usr/lib64', '/lib64',
+    '--proc', '/proc', '--remount-ro', '/proc',
+    '--dev', '/dev', '--size', String(16 * 1024 * 1024), '--tmpfs', '/dev/shm', '--remount-ro', '/dev',
+    '--size', String(64 * 1024 * 1024), '--tmpfs', '/tmp', '--dir', '/tmp/home',
+    '--dir', '/runtime/bin',
+    workspaceMode === 'ro' ? '--ro-bind' : '--bind', workspace, SANDBOX_WORKSPACE,
+  ]
+  if (node) argv.push('--ro-bind', node, SANDBOX_NODE, '--symlink', SANDBOX_NODE, '/runtime/bin/node')
+  if (modules) argv.push('--ro-bind', modules, SANDBOX_MODULES)
+  if (npm) argv.push(
+    '--ro-bind', npm, '/runtime/npm',
+    '--symlink', '/runtime/npm/bin/npm-cli.js', '/runtime/bin/npm',
+    '--symlink', '/runtime/npm/bin/npx-cli.js', '/runtime/bin/npx',
+  )
+  argv.push(
+    '--chdir', SANDBOX_WORKSPACE, '--remount-ro', '/', '--',
+    '/usr/bin/prlimit', '--core=0:0', '--nofile=256:256', '--', command, ...(options.args ?? []),
+  )
+  return { file: BWRAP, args: argv, env: {} }
+}

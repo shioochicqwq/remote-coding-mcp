@@ -79,7 +79,7 @@ test('Phase 0: OAuth 2.1 Discovery, DCR, PKCE S256, Persistent Refresh, Revoke &
       body: JSON.stringify({ client_name: 'Gemini Test', redirect_uris: [redirectUri] }),
     })
     assert.equal(dcrRes.status, 201)
-    const client = (await dcrRes.json()) as { client_id: string }
+    const client = (await dcrRes.json()) as { client_id: string; client_secret: string }
 
     // 4. PKCE S256 authorize + approve
     const verifier = crypto.randomBytes(32).toString('base64url')
@@ -114,6 +114,7 @@ test('Phase 0: OAuth 2.1 Discovery, DCR, PKCE S256, Persistent Refresh, Revoke &
         code,
         redirect_uri: redirectUri,
         client_id: client.client_id,
+        client_secret: client.client_secret,
         code_verifier: verifier,
       }).toString(),
     })
@@ -140,6 +141,8 @@ test('Phase 0: OAuth 2.1 Discovery, DCR, PKCE S256, Persistent Refresh, Revoke &
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({
         grant_type: 'refresh_token',
+        client_id: client.client_id,
+        client_secret: client.client_secret,
         refresh_token: tok.refresh_token,
       }).toString(),
     })
@@ -152,7 +155,7 @@ test('Phase 0: OAuth 2.1 Discovery, DCR, PKCE S256, Persistent Refresh, Revoke &
     await fetch(`${srv.baseUrl}/oauth/revoke`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({ token: refTok.access_token }).toString(),
+      body: new URLSearchParams({ token: refTok.access_token, client_id: client.client_id, client_secret: client.client_secret }).toString(),
     })
     const afterRevoke = await mcpCall(srv.baseUrl, 'tools/list', {}, refTok.access_token)
     assert.equal(afterRevoke.status, 401)

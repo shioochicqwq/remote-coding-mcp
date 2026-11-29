@@ -1,7 +1,10 @@
+import { readFileSync } from 'node:fs'
 import path from 'node:path'
 
+export const SERVICE_VERSION = '0.1.2'
+
 export type AuthMode = 'oauth21' | 'bearer' | 'none'
-export type ExecBackend = 'local' | 'podman'
+export type ExecBackend = 'local' | 'podman' | 'sandbox'
 
 export interface ServerConfig {
   host: string
@@ -14,6 +17,8 @@ export interface ServerConfig {
   authMode: AuthMode
   bearerToken: string
   oauthAdminPassword: string
+  oauthRedirectUri: string
+  oauthClientRegistry: string
   oauthAccessTtlSec: number
   oauthRefreshTtlSec: number
   syncWaitMs: number
@@ -23,6 +28,8 @@ export interface ServerConfig {
   maxConcurrentJobs: number
   allowProtectedBranchPush: boolean
   execBackend: ExecBackend
+  deploymentProfile: 'development' | 'preview' | 'isolated'
+  workspaceDir: string
   podmanImage: string
   podmanNetwork: string
 }
@@ -40,10 +47,47 @@ function parseBoolEnv(name: string, fallback: boolean): boolean {
   return raw === '1' || raw === 'true' || raw === 'yes'
 }
 
+const REPOSITORY_NAME = /^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/
+
+function isExactRepo(name: string): boolean {
+  return REPOSITORY_NAME.test(name) && !name.endsWith('/.') && !name.endsWith('/..')
+}
+
+export function isLoopbackHost(host: string): boolean {
+  return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]'
+}
+
+export function assertSafeStartup(config: ServerConfig): void {
+  if (!isLoopbackHost(config.host)) throw new Error('The service must listen on loopback.')
+  const publicUrl = new URL(config.publicBaseUrl)
+  if (publicUrl.origin !== config.publicBaseUrl ||
+      !(publicUrl.protocol === 'https:' || (publicUrl.protocol === 'http:' && isLoopbackHost(publicUrl.hostname)))) {
+    throw new Error('PUBLIC_BASE_URL must be a canonical HTTPS origin (or HTTP loopback for local use).')
+  }
+  if (config.deploymentProfile === 'development') {
+    if (!isLoopbackHost(publicUrl.hostname)) throw new Error('Development mode is local only.')
+    return
+  }
+  if (config.authMode !== 'oauth21' || (!config.oauthClientRegistry && config.oauthAdminPassword.length < 32) ||
+      config.allowProtectedBranchPush || !config.allowedRepos.every(repo => isExactRepo(repo) ||
+        (config.deploymentProfile === 'isolated' && repo === '*' && config.allowedRepos.length === 1))) {
+    throw new Error('Service profiles require OAuth with a strong owner password, valid repository policy and no protected pushes.')
+  }
+  if (config.deploymentProfile === 'preview' && config.githubToken) {
+    throw new Error('Preview requires no GitHub token.')
+  }
+  if (config.deploymentProfile === 'isolated' && (config.execBackend !== 'sandbox' ||
+      config.githubApiBaseUrl !== 'https://api.github.com' || config.allowedRepos.length === 0 ||
+      !config.githubToken || (!config.oauthClientRegistry && !config.oauthRedirectUri) || config.workspaceDir === config.dataDir || config.workspaceDir === '/')) {
+    throw new Error('Isolated mode requires the sandbox, separate workspace storage, a repository policy and a GitHub credential.')
+  }
+}
+
 export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig {
   const host = process.env.HOST ?? '127.0.0.1'
   const port = parseIntEnv('PORT', 3100, 1)
-  const publicBaseUrl = (process.env.PUBLIC_BASE_URL ?? `http://${host}:${port}`).replace(/\/+$/, '')
+  const authority = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host
+  const publicBaseUrl = (process.env.PUBLIC_BASE_URL ?? `http://${authority}:${port}`).replace(/\/+$/, '')
   const dataDir = path.resolve(process.env.DATA_DIR ?? '/var/lib/remote-coding-mcp')
   const allowedRepos = (process.env.ALLOWED_REPOS ?? '')
     .split(',')
@@ -57,7 +101,20 @@ export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig 
       : 'oauth21'
 
   const execBackendRaw = (process.env.EXEC_BACKEND ?? 'local').trim().toLowerCase()
-  const execBackend: ExecBackend = execBackendRaw === 'podman' ? 'podman' : 'local'
+  const execBackend: ExecBackend = execBackendRaw === 'podman' || execBackendRaw === 'sandbox' ? execBackendRaw : 'local'
+  const profile = process.env.DEPLOYMENT_PROFILE ?? 'development'
+  if (profile !== 'development' && profile !== 'preview' && profile !== 'isolated') throw new Error('Invalid DEPLOYMENT_PROFILE.')
+  const workspaceDir = path.resolve(process.env.WORKSPACE_DIR ?? path.join(overrides.dataDir ?? dataDir, 'workspaces'))
+  const credentials = process.env.CREDENTIALS_DIRECTORY
+  function credential(name: string, fallback: string): string {
+    if (!credentials) return fallback
+    try {
+      return readFileSync(path.join(credentials, name), 'utf8').trimEnd()
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err
+      return ''
+    }
+  }
 
   return {
     host,
@@ -65,11 +122,13 @@ export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig 
     publicBaseUrl,
     dataDir,
     allowedRepos,
-    githubToken: process.env.GITHUB_TOKEN ?? '',
+    githubToken: credential('github-token', process.env.GITHUB_TOKEN ?? ''),
     githubApiBaseUrl: (process.env.GITHUB_API_BASE_URL ?? 'https://api.github.com').replace(/\/+$/, ''),
     authMode,
     bearerToken: process.env.MCP_BEARER_TOKEN ?? '',
-    oauthAdminPassword: process.env.OAUTH_ADMIN_PASSWORD ?? '',
+    oauthAdminPassword: credential('oauth-owner-password', process.env.OAUTH_ADMIN_PASSWORD ?? ''),
+    oauthRedirectUri: process.env.OAUTH_REDIRECT_URI ?? '',
+    oauthClientRegistry: process.env.OAUTH_CLIENT_REGISTRY ? path.resolve(process.env.OAUTH_CLIENT_REGISTRY) : '',
     oauthAccessTtlSec: parseIntEnv('OAUTH_ACCESS_TTL_SEC', 3600, 60),
     oauthRefreshTtlSec: parseIntEnv('OAUTH_REFRESH_TTL_SEC', 30 * 24 * 3600, 300),
     syncWaitMs: parseIntEnv('SYNC_WAIT_MS', 3000, 50),
@@ -79,6 +138,8 @@ export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig 
     maxConcurrentJobs: parseIntEnv('MAX_CONCURRENT_JOBS', 2, 1),
     allowProtectedBranchPush: parseBoolEnv('ALLOW_PROTECTED_BRANCH_PUSH', false),
     execBackend,
+    deploymentProfile: profile,
+    workspaceDir,
     podmanImage: process.env.PODMAN_IMAGE ?? 'docker.io/library/node:22-bookworm',
     podmanNetwork: process.env.PODMAN_NETWORK ?? 'slirp4netns',
     ...overrides,
@@ -86,8 +147,8 @@ export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig 
 }
 
 export function isRepoAllowed(repo: string, allowedRepos: string[]): boolean {
-  const normalized = repo.trim().toLowerCase()
-  if (!normalized || !normalized.includes('/')) return false
+  if (!isExactRepo(repo)) return false
+  const normalized = repo.toLowerCase()
   if (allowedRepos.length === 0) return false
   for (const pattern of allowedRepos) {
     const p = pattern.trim().toLowerCase()

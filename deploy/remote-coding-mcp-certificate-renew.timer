@@ -1,0 +1,10 @@
+[Unit]
+Description=Check for Remote Coding MCP TLS renewal daily
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+RandomizedDelaySec=45m
+
+[Install]
+WantedBy=timers.target

@@ -3,9 +3,10 @@ if (typeof globalThis.crypto === 'undefined') {
   Object.defineProperty(globalThis, 'crypto', { value: webcrypto })
 }
 import http, { type IncomingMessage, type ServerResponse } from 'node:http'
+import { isIP } from 'node:net'
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
 import { OAuthService } from './auth/oauth.js'
-import type { ServerConfig } from './config.js'
+import { assertSafeStartup, SERVICE_VERSION, type ServerConfig } from './config.js'
 import { GitHubClient } from './github/client.js'
 import { createMcpServer } from './protocol/server.js'
 import { JobManager } from './runtime/job-manager.js'
@@ -23,37 +24,33 @@ export interface RunningServer {
   close: () => Promise<void>
 }
 
-function readJsonBody(req: IncomingMessage, maxBytes = 2 * 1024 * 1024): Promise<unknown> {
-  return new Promise((resolve, reject) => {
-    const chunks: Buffer[] = []
-    let size = 0
-    req.on('data', (c: Buffer) => {
-      size += c.length
-      if (size > maxBytes) {
-        reject(new Error('Request payload exceeds limit'))
-        req.destroy()
-        return
-      }
-      chunks.push(c)
-    })
-    req.on('end', () => {
-      const raw = Buffer.concat(chunks).toString('utf8').trim()
-      if (!raw) return resolve(undefined)
-      try {
-        resolve(JSON.parse(raw))
-      } catch (err) {
-        reject(err)
-      }
-    })
-    req.on('error', reject)
-  })
+class PayloadTooLarge extends Error {}
+
+async function readJsonBody(req: IncomingMessage, maxBytes: number): Promise<unknown> {
+  if (Number(req.headers['content-length']) > maxBytes) throw new PayloadTooLarge()
+  const chunks: Buffer[] = []
+  let size = 0
+  for await (const c of req.iterator({ destroyOnReturn: false })) {
+    const chunk = Buffer.isBuffer(c) ? c : Buffer.from(c)
+    size += chunk.length
+    if (size > maxBytes) throw new PayloadTooLarge()
+    chunks.push(chunk)
+  }
+  const raw = Buffer.concat(chunks).toString('utf8').trim()
+  if (!raw) throw new SyntaxError('Missing JSON request body')
+  return JSON.parse(raw)
 }
 
-export async function startRemoteCodingServer(config: ServerConfig): Promise<RunningServer> {
+export async function startRemoteCodingServer(config: ServerConfig, options: {
+  // Trusted dependency injection for tests; neither env configuration nor MCP can set this.
+  testLocalRemotes?: ReadonlyMap<string, string>
+} = {}): Promise<RunningServer> {
+  assertSafeStartup(config)
+  const publicUrl = new URL(config.publicBaseUrl)
   const store = new StateStore(config.dataDir)
   await store.init()
 
-  const workspaces = new WorkspaceManager(config, store)
+  const workspaces = new WorkspaceManager(config, store, options.testLocalRemotes)
   await workspaces.init()
 
   const jobs = new JobManager(config, store, workspaces)
@@ -61,10 +58,36 @@ export async function startRemoteCodingServer(config: ServerConfig): Promise<Run
 
   const github = new GitHubClient(config)
   const oauth = new OAuthService(config)
+  await oauth.validateConfiguration()
+  const enrollmentBuckets = new Map<string, { count: number; expires: number }>()
+  function permitEnrollment(req: IncomingMessage): boolean {
+    if (config.deploymentProfile !== 'isolated') return true
+    const forwarded = req.headers['x-real-ip']
+    const peer = req.socket.remoteAddress ?? ''
+    const ip = (peer === '127.0.0.1' || peer === '::1') && typeof forwarded === 'string' && isIP(forwarded)
+      ? forwarded : peer
+    const now = Date.now()
+    if (enrollmentBuckets.size >= 512) {
+      for (const [k, bucket] of enrollmentBuckets) if (bucket.expires <= now) enrollmentBuckets.delete(k)
+    }
+    const bucket = enrollmentBuckets.get(ip)
+    if (bucket && bucket.expires > now) return ++bucket.count <= 12
+    if (enrollmentBuckets.size >= 512) return false
+    enrollmentBuckets.set(ip, { count: 1, expires: now + 60_000 })
+    return true
+  }
 
   const handleHttp = async (req: IncomingMessage, res: ServerResponse) => {
     try {
-      const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`)
+      if (!req.url?.startsWith('/') || req.url.startsWith('//') || req.url.startsWith('/\\')) {
+        res.writeHead(400, { Connection: 'close' }).end()
+        return
+      }
+      const url = new URL(req.url, publicUrl)
+      if (config.deploymentProfile !== 'development' && req.headers.origin && req.headers.origin !== publicUrl.origin) {
+        res.writeHead(403, { Connection: 'close' }).end()
+        return
+      }
 
       if (req.method === 'GET' && url.pathname === '/healthz') {
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' })
@@ -72,19 +95,24 @@ export async function startRemoteCodingServer(config: ServerConfig): Promise<Run
           JSON.stringify({
             ok: true,
             service: 'remote-coding-mcp',
-            version: '0.1.0',
+            version: SERVICE_VERSION,
             auth_mode: config.authMode,
-            exec_backend: config.execBackend,
+            deployment_profile: config.deploymentProfile,
+            exec_backend: config.deploymentProfile === 'preview' ? 'disabled' : config.execBackend,
             interrupted_recovered_on_boot: interruptedCount,
           }),
         )
         return
       }
 
-      // Start reading POST body for /mcp BEFORE any await so IncomingMessage events are never missed.
       const isMcpPath = url.pathname === '/mcp' || url.pathname === '/mcp/v1'
-      const bodyPromise = isMcpPath && req.method === 'POST' ? readJsonBody(req) : Promise.resolve(undefined)
 
+      if (((req.method === 'POST' && (url.pathname === '/oauth/register' || url.pathname === '/oauth/authorize')) ||
+           (req.method === 'GET' && config.oauthClientRegistry && url.pathname === '/oauth/authorize')) &&
+          !permitEnrollment(req)) {
+        res.writeHead(429, { 'Retry-After': '60', 'Cache-Control': 'no-store', Connection: 'close' }).end()
+        return
+      }
       // OAuth 2.1 Discovery, DCR, Authorize, Token, Revoke
       if (!isMcpPath && (await oauth.handleRequest(req, res, url))) {
         return
@@ -92,9 +120,11 @@ export async function startRemoteCodingServer(config: ServerConfig): Promise<Run
 
       // MCP Streamable HTTP endpoint (/mcp and versioned alias /mcp/v1)
       if (isMcpPath) {
-        const authorized = await oauth.verifyBearerHeader(req.headers.authorization)
-        if (!authorized) {
+        const access = await oauth.verifyBearerHeader(req.headers.authorization)
+        if (!access) {
           res.writeHead(401, {
+            Connection: 'close',
+            'Cache-Control': 'no-store',
             'Content-Type': 'application/json; charset=utf-8',
             'WWW-Authenticate': oauth.getUnauthorizedHeader(),
           })
@@ -117,9 +147,14 @@ export async function startRemoteCodingServer(config: ServerConfig): Promise<Run
 
         let body: unknown
         try {
-          body = await bodyPromise
-        } catch {
-          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' })
+          body = await readJsonBody(req, config.deploymentProfile === 'preview' ? 64 * 1024 : 2 * 1024 * 1024)
+        } catch (err) {
+          if (res.destroyed) return
+          if (err instanceof PayloadTooLarge) {
+            res.writeHead(413, { Connection: 'close' }).end()
+            return
+          }
+          res.writeHead(400, { Connection: 'close', 'Content-Type': 'application/json; charset=utf-8' })
           res.end(
             JSON.stringify({
               jsonrpc: '2.0',
@@ -132,7 +167,7 @@ export async function startRemoteCodingServer(config: ServerConfig): Promise<Run
 
         // Fresh stateless McpServer + StreamableHTTPServerTransport per request:
         // zero dependency on MCP transport session IDs; all state lives in durable workspaces.
-        const mcpServer = createMcpServer({ config, workspaces, jobs, github })
+        const mcpServer = createMcpServer({ config, workspaces, jobs, github }, access)
         const transport = new StreamableHTTPServerTransport({
           sessionIdGenerator: undefined,
           enableJsonResponse: true,
@@ -148,22 +183,23 @@ export async function startRemoteCodingServer(config: ServerConfig): Promise<Run
 
       res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' })
       res.end(JSON.stringify({ error: 'not_found' }))
-    } catch (err) {
-      if (!res.headersSent) {
+    } catch {
+      if (!res.destroyed && !res.headersSent) {
         res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' })
         res.end(
           JSON.stringify({
             error: 'internal_server_error',
-            message: err instanceof Error ? err.message : String(err),
           }),
         )
       }
     }
   }
 
-  const httpServer = http.createServer((req, res) => {
+  const httpServer = http.createServer({ requestTimeout: 30_000, connectionsCheckingInterval: 5_000 }, (req, res) => {
     void handleHttp(req, res)
   })
+  httpServer.headersTimeout = 10_000
+  if (config.deploymentProfile !== 'development') httpServer.maxConnections = 64
 
   await new Promise<void>((resolve, reject) => {
     httpServer.once('error', reject)
@@ -172,7 +208,8 @@ export async function startRemoteCodingServer(config: ServerConfig): Promise<Run
 
   const addr = httpServer.address()
   const actualPort = typeof addr === 'object' && addr ? addr.port : config.port
-  const baseUrl = `http://${config.host}:${actualPort}`
+  const localHost = config.host.includes(':') && !config.host.startsWith('[') ? `[${config.host}]` : config.host
+  const baseUrl = `http://${localHost}:${actualPort}`
 
   return {
     httpServer,

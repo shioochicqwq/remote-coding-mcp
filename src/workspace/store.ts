@@ -5,6 +5,8 @@ import { atomicWriteText, withFileMutationQueue } from '../runtime/pareto-edit.j
 export interface WorkspaceRecord {
   id: string
   repository: string
+  principal?: string
+  assignedBranch?: string
   baseCommit: string
   baseRef: string
   branch: string
@@ -30,6 +32,8 @@ export interface JobRecord {
   exitCode: number | null
   signal: string | null
   logPath: string
+  /** True only if the log byte cap discarded output; absent in older records. */
+  outputCapped?: boolean
   startedAt: number
   endedAt: number | null
   pid: number | null
@@ -95,7 +99,7 @@ export class StateStore {
 
   async getWorkspace(id: string): Promise<WorkspaceRecord | null> {
     const map = await this.readJsonMap<WorkspaceRecord>(this.workspacesFile)
-    return map[id] ?? null
+    return Object.hasOwn(map, id) ? map[id] : null
   }
 
   async saveWorkspace(record: WorkspaceRecord): Promise<void> {
@@ -114,13 +118,23 @@ export class StateStore {
 
   async getJob(id: string): Promise<JobRecord | null> {
     const map = await this.readJsonMap<JobRecord>(this.jobsFile)
-    return map[id] ?? null
+    return Object.hasOwn(map, id) ? map[id] : null
   }
 
   async saveJob(record: JobRecord): Promise<void> {
     await withFileMutationQueue(this.jobsFile, async () => {
       const map = await this.readJsonMap<JobRecord>(this.jobsFile)
-      map[record.id] = record
+      // A later status update from an older snapshot must not erase a cap event.
+      map[record.id] = map[record.id]?.outputCapped ? { ...record, outputCapped: true } : record
+      await atomicWriteText(this.jobsFile, JSON.stringify(map, null, 2) + '\n')
+    })
+  }
+
+  async markJobOutputCapped(id: string): Promise<void> {
+    await withFileMutationQueue(this.jobsFile, async () => {
+      const map = await this.readJsonMap<JobRecord>(this.jobsFile)
+      if (!Object.hasOwn(map, id) || map[id].outputCapped) return
+      map[id].outputCapped = true
       await atomicWriteText(this.jobsFile, JSON.stringify(map, null, 2) + '\n')
     })
   }

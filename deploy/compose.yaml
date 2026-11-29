@@ -5,18 +5,19 @@ services:
     build:
       context: ..
       dockerfile: deploy/Containerfile
-    image: remote-coding-mcp:0.1.0
+    image: remote-coding-mcp:0.1.1-preview.1
+    network_mode: none
     restart: unless-stopped
     env_file:
       - ../.env
     environment:
-      HOST: "0.0.0.0"
+      DEPLOYMENT_PROFILE: preview
+      AUTH_MODE: oauth21
+      HOST: "127.0.0.1"
       PORT: "3100"
       DATA_DIR: /var/lib/remote-coding-mcp
-    ports:
-      - "127.0.0.1:3100:3100"
     volumes:
-      - /var/lib/remote-coding-mcp:/var/lib/remote-coding-mcp:rw
+      - /var/lib/remote-coding-mcp-preview-container:/var/lib/remote-coding-mcp:rw
     read_only: true
     tmpfs:
       - /tmp:rw,nosuid,nodev,size=128m

@@ -1,16 +1,35 @@
-# Independent subdomain for Remote Coding MCP (do NOT modify existing production sites).
-# Note: Sharing a domain with an anonymous project (e.g., SchoolFree) exposes public DNS/CT-log
-# linkage. Use a separate personal infrastructure domain if anonymity separation is required.
-# Do NOT apply PoW / Anubis / JS challenge / 5-second shield to this subdomain.
-
+# Reverse-proxy example for a single MCP hostname.
+#
+# The backend listens on loopback only. Terminate TLS here with a certificate for
+# the hostname, keep the route scoped to that hostname, and do not add a browser
+# challenge (PoW, Anubis, JS challenge) in front of /mcp or the OAuth endpoints:
+# MCP clients are not browsers.
+#
+# With automatic HTTPS enabled (Caddy can obtain the certificate itself):
 mcp.example.com {
     encode zstd gzip
 
-    # Ensure Streamable HTTP & OAuth endpoints pass through without buffering or caching.
-    reverse_proxy 127.0.0.1:3100 {
+    header {
+        Strict-Transport-Security "max-age=31536000"
+        X-Content-Type-Options "nosniff"
+        Referrer-Policy "no-referrer"
+    }
+
+    reverse_proxy 127.0.0.1:3101 {
         flush_interval -1
-        header_up Host {host}
-        header_up X-Forwarded-Proto {scheme}
-        header_up X-Forwarded-For {remote_host}
+        # Overwrite any client-supplied value; the backend trusts one hop only.
+        header_up X-Real-IP {remote_host}
     }
 }
+
+# If the server disables automatic HTTPS or uses externally issued certificates,
+# replace the site line above with an explicit pair:
+#
+# mcp.example.com {
+#     tls /etc/caddy/remote-coding-mcp/fullchain.pem /etc/caddy/remote-coding-mcp/privkey.pem
+#     header { Strict-Transport-Security "max-age=31536000" }
+#     reverse_proxy 127.0.0.1:3101 {
+#         flush_interval -1
+#         header_up X-Real-IP {remote_host}
+#     }
+# }
