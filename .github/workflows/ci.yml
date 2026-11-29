@@ -63,9 +63,10 @@ jobs:
           version=$(node -p "require('./package.json').version")
           tarball="release-artifacts/remote-coding-mcp-$version-linux-x64.tar.gz"
           (cd release-artifacts && sha256sum --check SHA256SUMS)
-          tar -tzf "$tarball" | grep -qx './bin/rcm.mjs'
-          tar -tzf "$tarball" | grep -Eqx './(README\.md|LICENSE)'
-          if tar -tzf "$tarball" | grep -Eq '(^|/)\.env$|github-token|owner-password|(^|/)\.git/'; then
+          tar -tzf "$tarball" > /tmp/rcm-listing.txt
+          grep -qx './bin/rcm.mjs' /tmp/rcm-listing.txt
+          grep -Eqx './(README\.md|LICENSE)' /tmp/rcm-listing.txt
+          if grep -Eq '(^|/)\.env$|github-token|owner-password|(^|/)\.git/' /tmp/rcm-listing.txt; then
             echo "forbidden file in artifact" >&2; exit 1
           fi
           mkdir -p /tmp/rcm-package

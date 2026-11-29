@@ -210,10 +210,12 @@ class WorkspaceLeaseRegistry {
       if (timeoutMs === Infinity) {
         // Wait until a holder releases; the caller keeps the ability to cancel through `signal`.
       } else if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+        // Keep this timer referenced: a queued waiter is real pending work, and an unref'd
+        // timeout can let an embedding process exit with the promise still unsettled.
+        // It stays bounded by timeoutMs (60 s by default) and is cleared on grant/cancel.
         timer = setTimeout(() => {
           finish(new Error(`Timed out after ${timeoutMs} ms waiting for a ${kind} lease on workspace "${id}".`))
         }, timeoutMs)
-        timer.unref?.()
       } else {
         finish(new Error(`Timed out after ${timeoutMs} ms waiting for a ${kind} lease on workspace "${id}".`))
         return
