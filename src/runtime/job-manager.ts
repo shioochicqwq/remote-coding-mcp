@@ -6,7 +6,12 @@ import path from 'node:path'
 import type { ServerConfig } from '../config.js'
 import { type JobRecord, StateStore } from '../workspace/store.js'
 import type { WorkspaceManager } from '../workspace/manager.js'
-import { buildSandboxLaunch } from './sandbox.js'
+import {
+  type DependencyProxyHandle,
+  cleanupStaleEgressSockets,
+  startDependencyProxy,
+} from '../net/dependency-proxy.js'
+import { SANDBOX_WORKSPACE, buildSandboxLaunch } from './sandbox.js'
 import { sandboxRuntime } from './sandbox-runner.js'
 
 const SENSITIVE_ENV_RE =
@@ -14,12 +19,26 @@ const SENSITIVE_ENV_RE =
 const LOG_LIMIT_BYTES = 2 * 1024 * 1024
 const MIN_PAGE_BYTES = 512
 const MAX_PAGE_BYTES = 256 * 1024
+const MAX_CWD_LENGTH = 4096
+
+/** `network` modes accepted by `exec`. */
+export type ExecNetworkMode = 'off' | 'dependencies'
+
+interface ResolvedWorkingDir {
+  /** Canonical workspace checkout root; mounted at /workspace in the sandbox. */
+  root: string
+  /** Host path of the requested working directory, for the local backend. */
+  hostPath: string
+  /** In-sandbox path of the requested working directory. */
+  sandboxPath: string
+}
 
 interface ActiveProcess {
   proc: ChildProcess
   timer: NodeJS.Timeout
   containerName: string | null
   outputCapped: boolean
+  egress: DependencyProxyHandle | null
   markCancelled: () => void
   finished: Promise<JobRecord>
 }
@@ -64,6 +83,10 @@ async function waitForJob<T>(finished: Promise<T>, waitMs: number): Promise<T | 
   }
 }
 
+function withinRoot(root: string, target: string): boolean {
+  return target === root || target.startsWith(`${root}/`)
+}
+
 export class JobManager {
   private readonly logsDir: string
   private readonly active = new Map<string, ActiveProcess>()
@@ -79,6 +102,8 @@ export class JobManager {
 
   async init(): Promise<number> {
     await fs.mkdir(this.logsDir, { recursive: true })
+    // A crashed process leaves the per-job proxy socket behind; only socket files are removed.
+    await cleanupStaleEgressSockets(this.config.dataDir)
     // Any job still marked `running` after a restart must be marked `interrupted`, never `succeeded`.
     return this.store.markRunningJobsInterrupted()
   }
@@ -111,8 +136,30 @@ export class JobManager {
     syncWaitMs?: number
     maxBytes?: number
     principal?: string
+    /** Working directory relative to the workspace root. Defaults to the workspace root. */
+    cwd?: string
+    /** Defaults to 'off'. 'dependencies' is isolated-profile only and registry-allowlisted. */
+    network?: ExecNetworkMode
   }): Promise<ExecResult> {
     const ws = await this.workspaces.requireWorkspace(input.workspaceId, input.principal)
+    const workingDir = await this.resolveWorkingDir(ws.checkoutDir, input.cwd)
+    const network = input.network ?? 'off'
+    if (network !== 'off' && network !== 'dependencies') {
+      throw new Error(`Unsupported network mode "${String(input.network)}". Use "off" or "dependencies".`)
+    }
+    if (network === 'dependencies') {
+      if (this.config.deploymentProfile !== 'isolated') {
+        throw new Error("network: 'dependencies' is only available in the isolated deployment profile.")
+      }
+      if (this.config.execBackend !== 'sandbox') {
+        throw new Error("network: 'dependencies' requires the bubblewrap sandbox backend.")
+      }
+      if (this.config.dependencyAllowHosts.length === 0) {
+        throw new Error(
+          "network: 'dependencies' is disabled because DEPENDENCY_ALLOW_HOSTS is empty; the sandbox has no network.",
+        )
+      }
+    }
     if (this.active.size + this.pendingJobs >= this.config.maxConcurrentJobs) {
       throw new Error(
         `Concurrent job limit reached (${this.config.maxConcurrentJobs} running). Check job_status or cancel a running job first.`,
@@ -124,6 +171,7 @@ export class JobManager {
     const releaseWorkspace = this.workspaces.reserveWorkspace(ws.id)
     this.pendingJobs++
     let pending = true
+    let egress: DependencyProxyHandle | null = null
     try {
       await fs.writeFile(logPath, '', { mode: 0o600, flag: 'wx' })
 
@@ -133,7 +181,16 @@ export class JobManager {
       )
       const syncWaitMs = Math.min(30_000, Math.max(50, input.syncWaitMs ?? this.config.syncWaitMs))
       const containerName = this.config.execBackend === 'podman' ? `rcm-${jobId}` : null
-      const proc = this.spawnCommand(ws.checkoutDir, input.command, containerName)
+      if (network === 'dependencies') {
+        // The socket and its directory live in DATA_DIR, never in the workspace, and the host
+        // path is passed to no tool response and written to no log.
+        egress = await startDependencyProxy({
+          jobId,
+          dataDir: this.config.dataDir,
+          allowHosts: this.config.dependencyAllowHosts,
+        })
+      }
+      const proc = this.spawnCommand(workingDir, input.command, containerName, egress?.socketPath)
 
       const record: JobRecord = {
         id: jobId,
@@ -168,6 +225,10 @@ export class JobManager {
       const finished = new Promise<JobRecord>((resolve, reject) => {
         const finalize = async (code: number | null, sig: NodeJS.Signals | null) => {
           clearTimeout(timer)
+          // Tear down the proxy socket as soon as the job's process is gone.
+          const egressHandle = active.egress
+          active.egress = null
+          if (egressHandle) await egressHandle.close().catch(() => {})
           if (proc.pid === undefined && !logError) logStream.write('\n[exec failed to start]\n')
           if (!logStream.closed) {
             await new Promise<void>((closed) => {
@@ -203,7 +264,7 @@ export class JobManager {
       })
       void finished.catch(() => {})
       const active: ActiveProcess = {
-        proc, timer, containerName, outputCapped: false, finished,
+        proc, timer, containerName, outputCapped: false, egress, finished,
         markCancelled: () => { cancelled = true },
       }
       this.active.set(jobId, active)
@@ -241,14 +302,68 @@ export class JobManager {
       if (pending) {
         this.pendingJobs--
         releaseWorkspace()
+        const egressHandle = egress
+        egress = null
+        if (egressHandle) await egressHandle.close().catch(() => {})
       }
     }
   }
 
-  private spawnCommand(checkoutDir: string, command: string, containerName: string | null): ChildProcess {
+  /**
+   * Resolves `cwd` inside the checkout with realpath, so `..`, absolute paths, symlink escapes and
+   * non-directories are rejected before any process starts. Returns the host path for the local
+   * backend and the `/workspace/...` path for the sandbox and container backends.
+   */
+  private async resolveWorkingDir(checkoutDir: string, requested: string | undefined): Promise<ResolvedWorkingDir> {
+    let root: string
+    try {
+      root = await fs.realpath(checkoutDir)
+    } catch {
+      throw new Error('The workspace checkout is unavailable.')
+    }
+    if (requested === undefined || requested === '') return { root, hostPath: root, sandboxPath: SANDBOX_WORKSPACE }
+    if (typeof requested !== 'string') throw new Error('cwd must be a string.')
+    if (requested.length > MAX_CWD_LENGTH) throw new Error(`cwd must be at most ${MAX_CWD_LENGTH} characters.`)
+    if (requested.includes('\0')) throw new Error('cwd must not contain NUL bytes.')
+    if (requested.includes('\\')) throw new Error('cwd must use forward slashes.')
+    if (path.posix.isAbsolute(requested) || path.isAbsolute(requested)) {
+      throw new Error('cwd must be a relative path inside the workspace, not an absolute path.')
+    }
+    if (path.posix.normalize(requested) !== requested || requested.split('/').includes('..')) {
+      throw new Error('cwd must not contain "." or ".." segments or escape the workspace.')
+    }
+    const candidate = path.resolve(root, requested)
+    if (!withinRoot(root, candidate)) throw new Error('cwd must stay inside the workspace.')
+    let real: string
+    try {
+      real = await fs.realpath(candidate)
+    } catch {
+      throw new Error(`cwd "${requested}" does not exist inside the workspace.`)
+    }
+    if (!withinRoot(root, real)) throw new Error(`cwd "${requested}" resolves outside the workspace.`)
+    const stat = await fs.stat(real)
+    if (!stat.isDirectory()) throw new Error(`cwd "${requested}" is not a directory.`)
+    const relative = path.relative(root, real)
+    if (!relative) return { root, hostPath: real, sandboxPath: SANDBOX_WORKSPACE }
+    const segments = relative.split(path.sep).join('/')
+    return { root, hostPath: real, sandboxPath: `${SANDBOX_WORKSPACE}/${segments}` }
+  }
+
+  private spawnCommand(
+    workingDir: ResolvedWorkingDir,
+    command: string,
+    containerName: string | null,
+    egressSocket?: string,
+  ): ChildProcess {
     if (this.config.execBackend === 'sandbox') {
-      const launch = buildSandboxLaunch({ workspaceDir: checkoutDir, command: '/bin/bash',
-        args: ['--noprofile', '--norc', '-c', command], ...sandboxRuntime() })
+      const launch = buildSandboxLaunch({
+        workspaceDir: workingDir.root,
+        workingDir: workingDir.sandboxPath,
+        command: '/bin/bash',
+        args: ['--noprofile', '--norc', '-c', command],
+        ...sandboxRuntime(),
+        ...(egressSocket ? { egressSocket } : {}),
+      })
       return spawn(launch.file, launch.args, { env: launch.env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] })
     }
     if (containerName) {
@@ -265,9 +380,9 @@ export class JobManager {
         '--network',
         this.config.podmanNetwork,
         '-v',
-        `${checkoutDir}:/workspace:rw`,
+        `${workingDir.root}:/workspace:rw`,
         '-w',
-        '/workspace',
+        workingDir.sandboxPath,
         '-e',
         'CI=true',
         '-e',
@@ -280,8 +395,8 @@ export class JobManager {
       return spawn('podman', podmanArgs, { detached: true, stdio: ['ignore', 'pipe', 'pipe'] })
     }
     return spawn('bash', ['--noprofile', '--norc', '-c', command], {
-      cwd: checkoutDir,
-      env: this.buildScrubbedEnv(checkoutDir),
+      cwd: workingDir.hostPath,
+      env: this.buildScrubbedEnv(workingDir.root),
       detached: true,
       stdio: ['ignore', 'pipe', 'pipe'],
     })
@@ -338,6 +453,8 @@ export class JobManager {
       active.markCancelled()
       this.terminateProcess(active.proc, active.containerName)
       await waitForJob(active.finished, 3000)
+      // Cancellation must not leave the per-job egress socket behind even if teardown lags.
+      await active.egress?.close().catch(() => {})
     } else if (job.status === 'running') {
       job.status = 'cancelled'
       job.endedAt = Date.now()
@@ -399,6 +516,11 @@ export class JobManager {
     for (const [id, active] of this.active.entries()) {
       clearTimeout(active.timer)
       this.terminateProcess(active.proc, active.containerName)
+      const egressHandle = active.egress
+      active.egress = null
+      if (egressHandle) await egressHandle.close().catch(() => {})
+      // Wait for the finalizer so no state write or proxy teardown outlives shutdown.
+      await waitForJob(active.finished, 5000).catch(() => {})
       const job = await this.store.getJob(id)
       if (job && job.status === 'running') {
         job.status = 'interrupted'

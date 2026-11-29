@@ -1,7 +1,8 @@
 import { readFileSync } from 'node:fs'
 import path from 'node:path'
+import { parseDependencyAllowHosts } from './net/host-policy.js'
 
-export const SERVICE_VERSION = '0.1.3'
+export const SERVICE_VERSION = '0.2.0'
 
 export type AuthMode = 'oauth21' | 'bearer' | 'none'
 export type ExecBackend = 'local' | 'podman' | 'sandbox'
@@ -28,10 +29,13 @@ export interface ServerConfig {
   maxConcurrentJobs: number
   allowProtectedBranchPush: boolean
   execBackend: ExecBackend
+  allowUnsandboxedExec: boolean
   deploymentProfile: 'development' | 'preview' | 'isolated'
   workspaceDir: string
   podmanImage: string
   podmanNetwork: string
+  /** Package registry hosts reachable through `exec` with network: 'dependencies'. Empty disables it. */
+  dependencyAllowHosts: string[]
 }
 
 function parseIntEnv(name: string, fallback: number, min = 1): number {
@@ -76,10 +80,14 @@ export function assertSafeStartup(config: ServerConfig): void {
   if (config.deploymentProfile === 'preview' && config.githubToken) {
     throw new Error('Preview requires no GitHub token.')
   }
-  if (config.deploymentProfile === 'isolated' && (config.execBackend !== 'sandbox' ||
+  // Full-access mode keeps the isolated control plane (OAuth, ownership, trusted Git broker) but
+  // runs commands and file tools directly as the service user. It must be requested explicitly.
+  const sandboxed = config.execBackend === 'sandbox'
+  const fullAccess = config.execBackend === 'local' && config.allowUnsandboxedExec
+  if (config.deploymentProfile === 'isolated' && ((!sandboxed && !fullAccess) ||
       config.githubApiBaseUrl !== 'https://api.github.com' || config.allowedRepos.length === 0 ||
       !config.githubToken || (!config.oauthClientRegistry && !config.oauthRedirectUri) || config.workspaceDir === config.dataDir || config.workspaceDir === '/')) {
-    throw new Error('Isolated mode requires the sandbox, separate workspace storage, a repository policy and a GitHub credential.')
+    throw new Error('Isolated mode requires the sandbox (or ALLOW_UNSANDBOXED_EXEC=1 for full access), separate workspace storage, a repository policy and a GitHub credential.')
   }
 }
 
@@ -138,10 +146,12 @@ export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig 
     maxConcurrentJobs: parseIntEnv('MAX_CONCURRENT_JOBS', 2, 1),
     allowProtectedBranchPush: parseBoolEnv('ALLOW_PROTECTED_BRANCH_PUSH', false),
     execBackend,
+    allowUnsandboxedExec: parseBoolEnv('ALLOW_UNSANDBOXED_EXEC', false),
     deploymentProfile: profile,
     workspaceDir,
     podmanImage: process.env.PODMAN_IMAGE ?? 'docker.io/library/node:22-bookworm',
     podmanNetwork: process.env.PODMAN_NETWORK ?? 'slirp4netns',
+    dependencyAllowHosts: parseDependencyAllowHosts(process.env.DEPENDENCY_ALLOW_HOSTS),
     ...overrides,
   }
 }

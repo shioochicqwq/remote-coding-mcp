@@ -1,6 +1,6 @@
 {
   "name": "remote-coding-mcp",
-  "version": "0.1.3",
+  "version": "0.2.0",
   "description": "Self-hosted MCP server providing persistent, sandboxed remote coding workspaces backed by GitHub, with a manual OAuth client registry.",
   "type": "module",
   "private": true,
@@ -8,13 +8,16 @@
     "node": ">=20.19.0"
   },
   "bin": {
-    "remote-coding-mcp": "./dist/src/index.js"
+    "rcm": "bin/rcm.mjs",
+    "remote-coding-mcp": "dist/src/index.js"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "start": "node dist/src/index.js",
     "test": "npm run build && node --test dist/tests/*.test.js",
-    "verify:mcp": "npm run build && node dist/tests/verify-mcp-compat.js"
+    "verify:mcp": "npm run build && node dist/tests/verify-mcp-compat.js",
+    "build:release": "bash scripts/build-release.sh",
+    "measure:tools": "node scripts/measure-tools.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.2",
@@ -42,5 +45,16 @@
     "bubblewrap",
     "github",
     "coding-agent"
+  ],
+  "files": [
+    "dist/src",
+    "bin",
+    "deploy",
+    "docs",
+    "README.md",
+    "README.en.md",
+    "LICENSE",
+    "SECURITY.md",
+    "CONTRIBUTING.md"
   ]
 }

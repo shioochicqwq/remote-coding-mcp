@@ -10,6 +10,23 @@ export type WorkerGit = (
   mode?: 'ro' | 'rw',
 ) => Promise<{ stdout: Buffer; stderr: Buffer; code: number }>
 
+/** Trusted view of one assigned branch on the remote. */
+export interface RemoteBranchState {
+  /** Commit at the tip of the assigned branch, or `null` when the branch does not exist yet. */
+  tip: string | null
+  /** Whether the requested commit is reachable from `tip`; always false without a `commit`. */
+  contained: boolean
+}
+
+export interface FastForwardResult {
+  updated: boolean
+  /** True when the checkout already matched the published tip (not an error). */
+  upToDate: boolean
+  reason?: string
+  headCommit: string | null
+  remoteTip: string | null
+}
+
 interface GitBrokerOptions {
   // Must be private to the broker and not mounted (even read-only) in a worker.
   rootDir: string
@@ -184,20 +201,53 @@ export class GitBroker {
     if (this.active.has(workerPath) || this.active.size >= 2) throw new Error('Git broker is busy; try again later.')
     this.active.add(workerPath)
     try {
-      await fs.mkdir(this.root, { mode: 0o700, recursive: true })
-      const stat = await fs.lstat(this.root)
-      if (!stat.isDirectory() || (stat.mode & 0o077) !== 0 || stat.uid !== process.getuid?.()) {
-        throw new Error('Git broker root must be owner-only and owned by the broker.')
-      }
-      const dir = await fs.mkdtemp(path.join(this.root, 'transfer-'))
-      try {
-        return await callback(dir)
-      } finally {
-        await fs.rm(dir, { recursive: true, force: true })
-      }
+      return await this.staging(callback)
     } finally {
       this.active.delete(workerPath)
     }
+  }
+
+  private async staging<T>(callback: (dir: string) => Promise<T>): Promise<T> {
+    await fs.mkdir(this.root, { mode: 0o700, recursive: true })
+    const stat = await fs.lstat(this.root)
+    if (!stat.isDirectory() || (stat.mode & 0o077) !== 0 || stat.uid !== process.getuid?.()) {
+      throw new Error('Git broker root must be owner-only and owned by the broker.')
+    }
+    const dir = await fs.mkdtemp(path.join(this.root, 'transfer-'))
+    try {
+      return await callback(dir)
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true })
+    }
+  }
+
+  /** Clones the remote bare into the broker staging directory for trusted inspection. */
+  private async inspectRemote(
+    dir: string,
+    repository: string,
+  ): Promise<{
+    remote: Remote
+    repoDir: string
+    git: (args: readonly string[], opts?: Parameters<typeof trustedGit>[2]) => Promise<GitResult>
+  }> {
+    const remote = this.remote(repository)
+    const repoDir = path.join(dir, 'repository.git')
+    const result = await trustedGit(dir,
+      ['clone', '--bare', '--no-local', '--no-recurse-submodules', '--template=', '--', remote.url, repoDir],
+      { remote, token: this.token })
+    if (result.code !== 0) throw new Error(`Git source clone failed (exit ${result.code}).`)
+    const git = (args: readonly string[], opts?: Parameters<typeof trustedGit>[2]) =>
+      trustedGit(dir, [`--git-dir=${repoDir}`, ...args], opts)
+    return { remote, repoDir, git }
+  }
+
+  private async workerRaw(
+    checkoutDir: string,
+    args: readonly string[],
+    opts: { input?: Buffer; maxOutputBytes?: number; mode?: 'ro' | 'rw' } = {},
+  ): Promise<GitResult> {
+    const max = opts.maxOutputBytes ?? MAX_METADATA_BYTES
+    return this.workerGit(checkoutDir, ['--no-replace-objects', ...args], opts.input, max, opts.mode ?? 'rw')
   }
 
   private async worker(
@@ -205,8 +255,8 @@ export class GitBroker {
     args: readonly string[],
     opts: { input?: Buffer; maxOutputBytes?: number; mode?: 'ro' | 'rw' } = {},
   ): Promise<Buffer> {
+    const result = await this.workerRaw(checkoutDir, args, opts)
     const max = opts.maxOutputBytes ?? MAX_METADATA_BYTES
-    const result = await this.workerGit(checkoutDir, ['--no-replace-objects', ...args], opts.input, max, opts.mode ?? 'rw')
     if (result.code !== 0 || result.stdout.length > max || result.stderr.length > MAX_METADATA_BYTES) {
       throw new Error('Workspace Git could not prepare or receive the object handoff.')
     }
@@ -324,6 +374,104 @@ export class GitBroker {
         } catch { /* The remote ref update has already succeeded. */ }
       }
       return { branch, headCommit, output: `Published ${headCommit} to ${destination}.` }
+    })
+  }
+
+  /**
+   * Reads the assigned branch from the remote with trusted Git and, when `commit` is given,
+   * reports whether that commit is reachable from the branch tip. A worker repository can
+   * never influence this answer: only the broker's own clone is consulted.
+   */
+  async publishedState(input: { repository: string; branch: string; commit?: string }): Promise<RemoteBranchState> {
+    const destination = taskRef(input.branch)
+    if (input.commit !== undefined && !COMMIT_OID.test(input.commit)) {
+      throw new Error('Invalid commit ID for a published-state check.')
+    }
+    return this.staging(async (dir) => {
+      const { git } = await this.inspectRemote(dir, input.repository)
+      const tipResult = await git(['rev-parse', '--verify', '--end-of-options', `${destination}^{commit}`])
+      if (tipResult.code !== 0) return { tip: null, contained: false }
+      const tip = oidFrom(tipResult.stdout)
+      if (input.commit === undefined) return { tip, contained: false }
+      if (input.commit === tip) return { tip, contained: true }
+      const exists = await git(['cat-file', '-e', `${input.commit}^{commit}`])
+      if (exists.code !== 0) return { tip, contained: false }
+      const ancestor = await git(['merge-base', '--is-ancestor', input.commit, tip])
+      return { tip, contained: ancestor.code === 0 }
+    })
+  }
+
+  /**
+   * Fast-forwards the checkout to the published tip of the assigned branch.
+   * Preconditions are checked through the worker (attached HEAD on the assigned branch, clean
+   * working tree) and through trusted Git (tip and ancestry). Only the objects reachable from
+   * the trusted tip are handed to the worker, and the update is a plain `merge --ff-only`:
+   * no reset, rebase or force is ever issued.
+   */
+  async fastForward(input: {
+    repository: string
+    checkoutDir: string
+    assignedBranch: string
+  }): Promise<FastForwardResult> {
+    const destination = taskRef(input.assignedBranch)
+    return this.temporary(input.checkoutDir, async (dir) => {
+      const headResult = await this.workerRaw(input.checkoutDir,
+        ['rev-parse', '--verify', '--end-of-options', 'HEAD^{commit}'], { mode: 'ro' })
+      const headCommit = headResult.code === 0 ? oidFrom(headResult.stdout) : null
+
+      const currentRef = await this.workerRaw(input.checkoutDir,
+        ['symbolic-ref', '--quiet', '--no-recurse', 'HEAD'], { mode: 'ro' })
+      if (currentRef.code !== 0) {
+        return { updated: false, upToDate: false, headCommit, remoteTip: null,
+          reason: 'The checkout has a detached HEAD; no fast-forward was attempted.' }
+      }
+      if (currentRef.stdout.toString('utf8').trim() !== destination) {
+        return { updated: false, upToDate: false, headCommit, remoteTip: null,
+          reason: `The checkout is not attached to the assigned branch "${input.assignedBranch}".` }
+      }
+      const status = await this.workerRaw(input.checkoutDir,
+        ['status', '--porcelain=v1', '--untracked-files=normal'], { mode: 'ro' })
+      if (status.code !== 0) {
+        return { updated: false, upToDate: false, headCommit, remoteTip: null, reason: 'Git status could not be read from the workspace.' }
+      }
+      if (status.stdout.toString('utf8').trim().length > 0) {
+        return { updated: false, upToDate: false, headCommit, remoteTip: null,
+          reason: 'The working tree has uncommitted or untracked changes.' }
+      }
+      if (!headCommit) {
+        return { updated: false, upToDate: false, headCommit: null, remoteTip: null, reason: 'The checkout has no readable HEAD commit.' }
+      }
+
+      const { git } = await this.inspectRemote(dir, input.repository)
+      const tipResult = await git(['rev-parse', '--verify', '--end-of-options', `${destination}^{commit}`])
+      if (tipResult.code !== 0) {
+        return { updated: false, upToDate: false, headCommit, remoteTip: null,
+          reason: 'The assigned branch does not exist on the remote yet.' }
+      }
+      const remoteTip = oidFrom(tipResult.stdout)
+      if (remoteTip === headCommit) {
+        return { updated: false, upToDate: true, headCommit, remoteTip, reason: 'The checkout is already at the published tip.' }
+      }
+      const ancestor = await git(['merge-base', '--is-ancestor', headCommit, remoteTip])
+      if (ancestor.code !== 0) {
+        return { updated: false, upToDate: false, headCommit, remoteTip,
+          reason: 'The checkout has local commits that are not on the published branch; refusing to reset, rebase or force.' }
+      }
+
+      const pack = await git(['pack-objects', '--stdout', '--revs'], {
+        input: Buffer.from(`${remoteTip}\n`), maxOutputBytes: MAX_PACK_BYTES,
+      })
+      if (pack.code !== 0) throw new Error('Git could not package the published branch.')
+      validatePack(pack.stdout)
+      await this.worker(input.checkoutDir, ['index-pack', '--stdin', '--strict', '--max-input-size=' + MAX_PACK_BYTES],
+        { input: pack.stdout })
+      await this.worker(input.checkoutDir, ['update-ref', `refs/remotes/origin/${input.assignedBranch}`, remoteTip])
+      await this.worker(input.checkoutDir,
+        ['-c', 'core.hooksPath=/dev/null', 'merge', '--ff-only', '--no-edit', remoteTip])
+      const after = oidFrom(await this.worker(input.checkoutDir,
+        ['rev-parse', '--verify', '--end-of-options', 'HEAD^{commit}'], { mode: 'ro' }))
+      if (after !== remoteTip) throw new Error('Fast-forward did not reach the published tip.')
+      return { updated: true, upToDate: false, headCommit: after, remoteTip }
     })
   }
 }

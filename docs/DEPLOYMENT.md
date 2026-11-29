@@ -1,42 +1,111 @@
 # Deployment runbook
 
-Target: a single Debian/Ubuntu host with an unprivileged service user, `bubblewrap`, and a reverse proxy that already terminates TLS for other sites.
+Target: a single Debian/Ubuntu host with an unprivileged service user, `bubblewrap`, and a way to terminate TLS for one hostname.
 
-Paths below are conventions, not requirements; keep the layout if you want the shipped units to work unmodified.
+`rcm setup` automates most of this document. The manual procedure is below for hosts where the installer cannot run, for a different layout, and for auditing what the installer does. Paths are conventions: keep them and the shipped units work unmodified.
 
-## 1. Release
+## 0. Before you start
+
+| Requirement | Why |
+|---|---|
+| Debian/Ubuntu on x86-64 or arm64 | The sandbox launcher uses Linux namespaces. Windows and macOS hosts are not supported. |
+| Root or `sudo` | Creates a service user, a mount unit, and a systemd unit. |
+| `bubblewrap` ≥ 0.12 | The sandbox launcher. |
+| `git` ≥ 2.40, `ripgrep`, `ca-certificates` | Workspace Git, `grep`, and HTTPS to GitHub. |
+| Unprivileged user namespaces enabled | `bwrap` needs `clone(CLONE_NEWUSER)`. |
+| Node.js ≥ 20.19 | Runtime. A release carries its own `bin/node`. |
+| `curl`, `tar`, `sha256sum` | The installer downloads and verifies the release archive. |
+| A GitHub credential scoped to the repositories you will expose | The server holds it in the control plane. |
+| A hostname you control, or a Cloudflare Tunnel | MCP clients require HTTPS. |
+
+Python is not required, and pip is not validated inside the sandbox.
+
+## 1. Automated install
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/shioochicqwq/remote-coding-mcp/main/scripts/install.sh \
+  | sudo bash -s -- --version 0.2.0
+```
+
+The script verifies the arch, root, Node ≥ 20.19, downloads `remote-coding-mcp-<version>-linux-<arch>.tar.gz` and `SHA256SUMS` from the GitHub release, verifies the checksum, extracts into `<prefix>/releases/<version>`, and points `<prefix>/isolated-current` at it. It then runs `bin/rcm.mjs setup`:
+
+- From a terminal, the interactive wizard runs (the script reattaches `/dev/tty` when stdin is the pipe from `curl`).
+- Without a terminal, it stops after installing and prints the release path plus the `rcm setup` command to run.
+- With `--non-interactive`, `rcm setup` never prompts and requires `--port`, `--public-url`, and `--repos`.
+
+Unattended example:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/shioochicqwq/remote-coding-mcp/main/scripts/install.sh \
+  | sudo bash -s -- --version 0.2.0 --non-interactive \
+      --port 3101 --public-url https://mcp.example.com --repos 'owner/repo' \
+      --github-token-file /root/github-token
+```
+
+A non-interactive run installs the service, so a GitHub credential must resolve: `--github-token-file`, an existing `<etc>/github-token`, `GITHUB_TOKEN`, or `gh auth token`. Set up the token file as `0600` root before running.
+
+`install.sh` flags: `--version V`, `--prefix DIR`, `--non-interactive`, `--yes`, `--full-access`, `--sandboxed`, `--help`. It forwards `--etc`, `--var`, `--data`, `--port`, `--public-url`, `--repos`, `--github-token-file`, `--client-name`, `--client-redirect`, `--client-out`, `--no-service`, `--unit-dir`, and `--unit-name` to `rcm setup`. Unknown flags are rejected.
+
+`rcm setup` writes and secures:
+
+| Path | Mode / owner | Contents |
+|---|---|---|
+| `<prefix>` (`/opt/remote-coding-mcp`) | `0755 root` | release root |
+| `<prefix>/releases/<version>` | `0755 root` | extracted, verified release |
+| `<etc>` (`/etc/remote-coding-mcp`) | `0700 root` | configuration |
+| `<etc>/isolated.env` | `0600 root` | service configuration |
+| `<etc>/github-token` | `0600 root` | GitHub credential |
+| `<etc>/isolated-owner-password` | `0600 root` | legacy OAuth owner password |
+| `<etc>/clients` | `2750 root:remote-coding-mcp` | OAuth client registry |
+| `<etc>/client-secrets` | `0700 root` | one-time client secret output |
+| `<var>` (`/var/lib/remote-coding-mcp-isolated`) | `0700 remote-coding-mcp` | state root |
+| `<var>/control` | `0700 remote-coding-mcp` | `DATA_DIR` |
+| `<var>/workspaces` | `0700 remote-coding-mcp` | `WORKSPACE_DIR` |
+| `/usr/local/bin/rcm` (service installs only) | symlink | `<prefix>/isolated-current/bin/rcm.mjs` |
+
+It also installs and starts `remote-coding-mcp-isolated.service`, waits for `/healthz`, and finishes by running the full `rcm doctor` check list (see [`TROUBLESHOOTING.md`](TROUBLESHOOTING.md)). `--no-service` prepares files only: no service user, no unit, no `rcm` symlink.
+
+## 2. Release layout (manual)
 
 Build on a trusted machine or on the host:
 
 ```bash
 npm ci --ignore-scripts
 npm run build
+scripts/build-release.sh --version 0.2.0   # optional: verified tarball + SHA256SUMS
 ```
 
-Install into a root-owned, versioned directory:
+Install into a root-owned, versioned directory. The service never writes to it:
 
 ```
 /opt/remote-coding-mcp/releases/<version>/
-  bin/node            # verified Node >= 20.19 runtime
-  dist/src/           # compiled output
-  node_modules/       # production dependencies
+  bin/node              # verified Node >= 20.19 runtime
+  bin/rcm.mjs           # management CLI entry point
+  dist/src/             # compiled output
+  deploy/               # unit template used by rcm setup
+  node_modules/         # production dependencies
   lib/node_modules/npm  # optional, for offline npm inside the sandbox
 /opt/remote-coding-mcp/isolated-current -> releases/<version>
 ```
 
-The service never writes to its release directory.
+The release must contain `bin/rcm.mjs`, `dist/src/index.js`, and `package.json`; `rcm update` and `install.sh` both refuse an archive missing them. `lib/node_modules/npm` is optional: with it the launcher exposes read-only `/runtime/bin/npm` and `/runtime/bin/npx`; without it `exec` still works but `npm` is not on `PATH`.
 
-## 2. Host prerequisites
+## 3. Host prerequisites
 
 ```bash
+sudo apt-get install -y --no-install-recommends bubblewrap git ripgrep ca-certificates
 sudo useradd --system --no-create-home --shell /usr/sbin/nologin remote-coding-mcp
 ```
 
-Required packages: `bubblewrap`, `git`, `ripgrep`, `ca-certificates`. Unprivileged user namespaces must be enabled.
+Check that user namespaces are available:
 
-The sandbox launcher needs `AF_NETLINK` in the unit's address families (it brings up the private loopback). Kernel-tunable/log masking and `RestrictSUIDSGID` prevent `bubblewrap` from mounting inside the unit, so the shipped unit omits them; do not re-add without re-testing the launcher.
+```bash
+bwrap --unshare-user --unshare-net --ro-bind / / --dev /dev -- /usr/bin/true && echo ok
+```
 
-## 3. Bounded workspace volume
+If that fails, the host restricts unprivileged user namespaces (a common AppArmor default on Ubuntu 24.04). Enable them and re-test before continuing; `rcm doctor` runs the same probe as the service user.
+
+## 4. Bounded workspace volume
 
 Workspace data is attacker-writable, so put it on its own filesystem rather than the host root.
 
@@ -45,7 +114,7 @@ sudo install -d -m 0755 /var/lib/remote-coding-mcp-isolated
 sudo truncate -s 768M /var/lib/remote-coding-mcp-isolated.ext4
 sudo mkfs.ext4 -q -F -N 49152 -L rcm-isolated /var/lib/remote-coding-mcp-isolated.ext4
 
-# /etc/systemd/system/var-lib-remote\x2dcoding\x2dmcp\x2disolated.mount
+# /etc/systemd/system/var-lib-remote-coding\x2dcoding\x2dmcp\x2disolated.mount
 [Unit]
 Description=Bounded workspace volume for Remote Coding MCP
 [Mount]
@@ -54,15 +123,15 @@ Where=/var/lib/remote-coding-mcp-isolated
 Type=ext4
 Options=loop,nosuid,nodev,noatime
 
-sudo systemctl enable --now 'var-lib-remote\x2dcoding\x2dmcp\x2disolated.mount'
+sudo systemctl enable --now 'var-lib-remote-coding\x2dcoding\x2dmcp\x2disolated.mount'
 sudo install -d -o remote-coding-mcp -g remote-coding-mcp -m 0700 \
   /var/lib/remote-coding-mcp-isolated/control \
   /var/lib/remote-coding-mcp-isolated/workspaces
 ```
 
-The unit asserts the mount point, so a missing volume stops the service instead of silently using the root filesystem.
+Size the volume for the checkouts you intend to keep: every `open_workspace` clones a full repository. The shipped unit has `AssertPathIsMountPoint=`; `rcm setup` writes that assertion only when the state root is already a mount point. A missing volume then stops the service instead of silently using the root filesystem.
 
-## 4. Credentials and configuration
+## 5. Credentials and configuration
 
 ```bash
 sudo install -d -m 0700 /etc/remote-coding-mcp
@@ -83,16 +152,28 @@ HOST=127.0.0.1
 PORT=3101
 PUBLIC_BASE_URL=https://mcp.example.com
 OAUTH_CLIENT_REGISTRY=/etc/remote-coding-mcp/clients
-ALLOWED_REPOS=owner/repo,other-owner/*
+ALLOWED_REPOS=owner/repo
 DATA_DIR=/var/lib/remote-coding-mcp-isolated/control
 WORKSPACE_DIR=/var/lib/remote-coding-mcp-isolated/workspaces
+# DEPENDENCY_ALLOW_HOSTS=registry.npmjs.org,registry.yarnpkg.com,pypi.org,files.pythonhosted.org
 ```
 
-`ALLOWED_REPOS=*` delegates entirely to the GitHub credential's access. Exact names and `owner/*` patterns are narrower and preferred.
+Important constraints, enforced at startup:
 
-The unit loads `github-token` and `oauth-owner-password` as systemd credentials, so they are not inherited through the environment of any tool.
+- `HOST` must be loopback and `PUBLIC_BASE_URL` must be a canonical HTTPS origin (HTTP is accepted only for loopback).
+- `DATA_DIR` and `WORKSPACE_DIR` must differ, and neither may be `/`.
+- `ALLOWED_REPOS` must be non-empty: exact `owner/repo` entries, or the single wildcard `*`. `owner/*` patterns are rejected by the isolated startup check even though the repository matcher supports them.
+- `ALLOW_PROTECTED_BRANCH_PUSH` must stay `false`.
+- A GitHub token is required.
+- `OAUTH_CLIENT_REGISTRY` is the production shape; the legacy owner-password mode needs a password of at least 32 characters.
 
-## 5. Service
+`EXEC_BACKEND=sandbox` is the default. `EXEC_BACKEND=local` alone is rejected as ambiguous; it is accepted only together with `ALLOW_UNSANDBOXED_EXEC=1`, which is the opt-in full-access mode described in section 8.
+
+`DEPENDENCY_ALLOW_HOSTS` controls the optional package-registry egress used by `exec` with `network: 'dependencies'`. Unset keeps the four default registry hosts; an explicitly empty value disables the feature; invalid entries fail at startup. The sandbox itself still has no network and no route to the host.
+
+The unit loads `github-token` and `oauth-owner-password` as systemd credentials, so they are not inherited through the environment of any tool. If the credential files are missing, the service starts but the corresponding feature fails closed; keep them in place.
+
+## 6. Service
 
 ```bash
 sudo install -m 0644 deploy/remote-coding-mcp-isolated.service /etc/systemd/system/
@@ -101,15 +182,20 @@ sudo systemctl enable --now remote-coding-mcp-isolated.service
 curl -fsS http://127.0.0.1:3101/healthz
 ```
 
-The health response must report `deployment_profile: isolated` and `exec_backend: sandbox`. Startup fails if the sandbox probe cannot run.
+The health response must report `deployment_profile: isolated` and `exec_backend: sandbox`. Startup fails if the sandbox probe cannot run, so a healthy `/healthz` proves the launcher works before any client connects.
 
-## 6. Ingress
+```bash
+sudo journalctl -u remote-coding-mcp-isolated -f
+sudo rcm status
+```
 
-Two supported shapes. Keep the backend loopback-only in both.
+## 7. Ingress
+
+Two supported shapes. Keep the backend on loopback in both.
 
 ### Reverse proxy with your own certificate
 
-Terminate TLS for one hostname and proxy to `127.0.0.1:3101` with flushing enabled. See `deploy/Caddyfile.example`. Overwrite `X-Real-IP` at the proxy, and do not put a browser challenge in front of `/mcp` or the OAuth endpoints.
+Terminate TLS for one hostname and proxy to `127.0.0.1:3101` with flushing enabled. See `deploy/Caddyfile.example`. Overwrite `X-Real-IP` at the proxy, and do not put a browser challenge (PoW, JS challenge, Cloudflare Access) in front of `/mcp` or the OAuth endpoints — MCP clients are not browsers.
 
 Certificate renewal: `deploy/renew-mcp-certificate.sh` takes the hostname as its first argument or `RCM_DOMAIN`, renews with the DNS-01 hook, validates the new certificate, reloads the proxy, and restores the previous certificate if the reload or health check fails.
 
@@ -132,34 +218,122 @@ Notes:
 
 - `PUBLIC_BASE_URL` stays the public HTTPS origin; `Host` is passed through by `httpHostHeader`.
 - Cloudflare sets `CF-Connecting-IP`; the service trusts it (and `X-Real-IP`) only when the peer is loopback. No local proxy is needed.
-- Do **not** add Cloudflare Access or a browser challenge to `/mcp` or the OAuth endpoints.
 - Cloudflare caps proxied requests at 100 seconds. Keep individual MCP calls short and use `exec` + `job_status` for long work.
-- No certificate renewal timer is needed with a tunnel; skip section 6's certificate steps and the `remote-coding-mcp-certificate-renew.*` units.
+- No certificate renewal timer is needed with a tunnel.
 
-## 7. OAuth client
+## 8. Full access mode (opt-in, dangerous)
+
+This mode exists for a trusted, single-operator machine where the sandbox cannot run. It is never the default.
+
+```bash
+sudo rcm setup --full-access
+# restore isolation later
+sudo rcm setup --sandboxed
+```
+
+- It writes `EXEC_BACKEND=local` and `ALLOW_UNSANDBOXED_EXEC=1` into `isolated.env`. OAuth, per-client workspace ownership, the OAuth client registry, and the trusted Git broker all remain in force.
+- Commands and file tools run as the `remote-coding-mcp` service user with the host network and no namespace isolation. A compromised client can reach anything that user can reach; the workspace volume is no longer a kernel boundary.
+- Enabling it requires explicit confirmation. In non-interactive runs you must also pass `--yes`, otherwise setup refuses with `Enabling --full-access requires explicit confirmation.`
+- `rcm doctor` reports the sandbox check as `WARN` (`full access: the bubblewrap sandbox is disabled ...`) and the configuration check as `WARN`. Doctor exit status stays zero when nothing else fails, so **a green doctor does not mean the host is sandboxed**.
+- `rcm status` prints `isolation: none (full access)  (WARNING: no bubblewrap sandbox)`.
+- Re-running `rcm setup` without either flag preserves the recorded mode. `rcm update` never rewrites `isolated.env`, and it fails and rolls back if the restarted service reports a different `exec_backend`.
+
+Do not enable this on a shared or internet-facing host. It is not a supported substitute for the sandbox.
+
+## 9. OAuth client
+
+Provision a client before connecting anything:
+
+```bash
+sudo rcm client create "Gemini" "https://client.example.com/callback" --out /root/gemini-client.json
+```
+
+or directly:
 
 ```bash
 sudo node /opt/remote-coding-mcp/isolated-current/dist/src/index.js oauth-client create \
   /etc/remote-coding-mcp/clients "Gemini" "https://client.example.com/callback" \
   /root/gemini-client.json
-sudo chmod 600 /root/gemini-client.json
 ```
 
-Give the ID and secret to the client through a private channel. Revoke with `oauth-client revoke <dir> <client-id>`; no restart is required.
+The callback must be the exact redirect URI the client will use. The command writes the client ID and secret once to the private output file; the registry stores only a hash. Give the ID and secret to the client through a private channel, then delete the file when it is no longer needed.
 
-## 8. Acceptance
+Revoke with `sudo rcm client revoke <client-id>` (or `oauth-client revoke <dir> <client-id>`). No restart is required.
+
+## 10. Acceptance
 
 ```bash
 curl -fsS https://mcp.example.com/healthz
-curl -s -o /dev/null -w '%{http_code}\n' https://mcp.example.com/mcp        # 401
+curl -s -o /dev/null -w '%{http_code}\n' https://mcp.example.com/mcp        # 401 without a token
 curl -fsS https://mcp.example.com/.well-known/oauth-authorization-server
+sudo rcm doctor
 ```
 
-Then approve one connection from the real client and run one read-only tool call before allowing writes.
+Then connect one real client, approve it, and run one read-only tool call (`list_workspaces`) before allowing any write. Protocol-level compatibility is covered by `npm run verify:mcp`; a live Gemini app session is not part of this release's automated tests.
 
-## 9. Rollback
+## 11. Upgrade
 
-1. Restore the previous proxy configuration and reload the proxy.
-2. Point the release symlink back to the previous version and restart the unit.
+Automated:
+
+```bash
+sudo rcm update --version 0.2.0
+# unattended (no TTY):
+sudo rcm update --version 0.2.0 --yes
+```
+
+It downloads the release, verifies `SHA256SUMS`, extracts into `<prefix>/releases/<version>`, swaps `isolated-current`, restarts the unit, verifies `/healthz` reports the new version, and rolls back the symlink and restart if any step fails. It never rewrites `isolated.env`.
+
+Manual:
+
+1. Build the new release into `/opt/remote-coding-mcp/releases/<new-version>` and verify `dist/src/index.js` starts against a copy of the config.
+2. Stop the unit: `sudo systemctl stop remote-coding-mcp-isolated`.
+3. Repoint `isolated-current` to the new release.
+4. Start the unit and check `/healthz` reports the new `version`.
+5. Keep the previous release directory until the new one has served a real session.
+
+State under `DATA_DIR` and the workspace volume are not touched by an upgrade. Running jobs are marked `interrupted` on restart.
+
+## 12. Rollback
+
+1. Restore the previous proxy or tunnel configuration and reload it.
+2. Repoint `isolated-current` to the previous release and restart the unit (or let `rcm update` roll back automatically on a failed health check).
 3. If the deployment is being withdrawn, remove the DNS record and the proxy route, then stop and disable the unit.
 4. Keep the workspace volume and credentials unless you are deliberately destroying state.
+
+## 13. Uninstall
+
+```bash
+sudo rcm uninstall            # unit, releases and /usr/local/bin/rcm; keeps data and credentials
+sudo rcm uninstall --purge --yes   # also deletes <var> and the credential files
+```
+
+`rcm uninstall` removes the `rcm` symlink only when it resolves inside `<prefix>`. Without `--purge` it keeps `<var>` and `<etc>` and prints how to delete them.
+
+Manual equivalent:
+
+```bash
+sudo systemctl disable --now remote-coding-mcp-isolated.service
+sudo rm /etc/systemd/system/remote-coding-mcp-isolated.service
+sudo systemctl daemon-reload
+# keep or archive /etc/remote-coding-mcp and the workspace volume before removing them
+```
+
+Remove the mount unit and the ext4 image only after you have decided not to keep the workspaces.
+
+## 14. Workspace maintenance
+
+- `sudo rcm workspace list` lists the control-plane workspaces and their checkouts.
+- `sudo rcm workspace clean --yes` previews, then deletes checkouts; `--force` allows a dirty tree, `--all` also drops records whose checkout is already gone. Workspaces with running jobs are refused.
+- The control-plane lifecycle command is `workspace list|clean|purge|sync|prune-logs`. It excludes running jobs and unpublished or dirty trees from cleanup, prunes old job logs, and can fast-forward a workspace to its published assigned branch. Destructive subcommands preview unless `--yes` is passed. It reads `DATA_DIR` and `WORKSPACE_DIR` from the process environment (not from `isolated.env`), so run it as the service user with those two paths; running it as root would rewrite `state/*.json` as root and break the service's own writes:
+
+  ```bash
+  sudo -u remote-coding-mcp env \
+    DATA_DIR=/var/lib/remote-coding-mcp-isolated/control \
+    WORKSPACE_DIR=/var/lib/remote-coding-mcp-isolated/workspaces \
+    node /opt/remote-coding-mcp/isolated-current/dist/src/index.js workspace list
+  ```
+- Retention knobs for that path live in the environment (`WORKSPACE_MAX_AGE_DAYS`, `WORKSPACE_MAX_COUNT`, `WORKSPACE_TOTAL_LIMIT_BYTES`, `JOB_LOG_MAX_AGE_DAYS`, `JOB_LOG_MAX_TOTAL_BYTES`), not in `isolated.env`.
+
+## 15. Troubleshooting
+
+See [`TROUBLESHOOTING.md`](TROUBLESHOOTING.md). `rcm doctor` checks the same conditions the service checks at startup.

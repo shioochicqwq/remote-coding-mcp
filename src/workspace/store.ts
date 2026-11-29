@@ -110,6 +110,19 @@ export class StateStore {
     })
   }
 
+  /** Removes a workspace record; returns whether it existed. Used by lifecycle purge only. */
+  async deleteWorkspace(id: string): Promise<boolean> {
+    let existed = false
+    await withFileMutationQueue(this.workspacesFile, async () => {
+      const map = await this.readJsonMap<WorkspaceRecord>(this.workspacesFile)
+      if (!Object.hasOwn(map, id)) return
+      delete map[id]
+      existed = true
+      await atomicWriteText(this.workspacesFile, JSON.stringify(map, null, 2) + '\n')
+    })
+    return existed
+  }
+
   async listJobs(workspaceId?: string): Promise<JobRecord[]> {
     const map = await this.readJsonMap<JobRecord>(this.jobsFile)
     const all = Object.values(map).sort((a, b) => b.startedAt - a.startedAt)
@@ -137,6 +150,25 @@ export class StateStore {
       map[id].outputCapped = true
       await atomicWriteText(this.jobsFile, JSON.stringify(map, null, 2) + '\n')
     })
+  }
+
+  /** Removes job records by id; returns how many existed. Used by lifecycle purge only. */
+  async deleteJobs(ids: readonly string[]): Promise<number> {
+    if (ids.length === 0) return 0
+    const wanted = new Set(ids)
+    let removed = 0
+    await withFileMutationQueue(this.jobsFile, async () => {
+      const map = await this.readJsonMap<JobRecord>(this.jobsFile)
+      for (const id of wanted) {
+        if (Object.hasOwn(map, id)) {
+          delete map[id]
+          removed += 1
+        }
+      }
+      if (removed === 0) return
+      await atomicWriteText(this.jobsFile, JSON.stringify(map, null, 2) + '\n')
+    })
+    return removed
   }
 
   async markRunningJobsInterrupted(): Promise<number> {

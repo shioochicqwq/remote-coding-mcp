@@ -102,6 +102,7 @@ export async function startRemoteCodingServer(config: ServerConfig, options: {
             auth_mode: config.authMode,
             deployment_profile: config.deploymentProfile,
             exec_backend: config.deploymentProfile === 'preview' ? 'disabled' : config.execBackend,
+            isolation: config.deploymentProfile === 'isolated' && config.execBackend === 'sandbox' ? 'sandbox' : 'none',
             interrupted_recovered_on_boot: interruptedCount,
           }),
         )

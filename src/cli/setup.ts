@@ -1,0 +1,845 @@
+import crypto from 'node:crypto'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { validManualRedirect } from '../auth/client-registry.js'
+import { booleanFlag, numberFlag, parseFlags, stringFlag, unknownPositionals, type ParsedFlags } from './args.js'
+import { LAYOUT_FLAGS, layoutFromFlags } from './flags.js'
+import {
+  DEFAULT_ETC,
+  DEFAULT_PREFIX,
+  DEFAULT_VAR,
+  SERVICE_USER,
+  isMountPoint,
+  isReleaseLayout,
+  mergeEnvText,
+  needsRoot,
+  parseEnvText,
+  type Layout,
+} from './layout.js'
+import { createClient, validateClientName, type CreateClientResult } from './client.js'
+import { renderDoctorReport, runDoctor } from './doctor.js'
+import {
+  ensureServiceUser,
+  lookupUser,
+  nodeVersionOk,
+  probeSandbox,
+  detectToolchain,
+  REQUIRED_BWRAP,
+  REQUIRED_GIT,
+  REQUIRED_NODE,
+} from './probe.js'
+import {
+  CliError,
+  type Check,
+  type FileState,
+  type Output,
+  Prompter,
+  confirmAction,
+  createOutput,
+  currentGid,
+  currentUid,
+  ensureDir,
+  firstLine,
+  isRoot,
+  makeCheck,
+  parseVersion,
+  readFileSyncOrNull,
+  renderChecks,
+  run,
+  statOrNull,
+  versionAtLeast,
+  which,
+  writeManagedFile,
+} from './util.js'
+import {
+  loadServerEnv,
+  parsePort,
+  resolveGithubToken,
+  validateAllowedRepos,
+  validatePort,
+  validatePublicUrl,
+  waitForHealth,
+  type GithubToken,
+} from './serverenv.js'
+
+interface SetupValues {
+  prefix?: string
+  etc?: string
+  varRoot?: string
+  dataDir?: string
+  port?: number
+  publicUrl?: string
+  repos?: string
+  githubTokenFile?: string
+  clientName?: string
+  clientRedirect?: string
+  clientOut?: string
+  installService: boolean
+  /** true: full access, false: sandboxed, undefined: keep the existing mode / default. */
+  fullAccess?: boolean
+}
+
+interface SetupResult {
+  ok: boolean
+  changed: boolean
+  serviceInstalled: boolean
+  serviceStarted: boolean
+  fullAccess: boolean
+  checks: Check[]
+  doctor?: Awaited<ReturnType<typeof runDoctor>>
+  client?: { client_id: string; redirect_uri: string; secret_file: string; client_secret: string }
+  paths: Record<string, string>
+}
+
+const SETUP_FLAGS = {
+  ...LAYOUT_FLAGS,
+  port: 'number',
+  'public-url': 'string',
+  repos: 'string',
+  'github-token-file': 'string',
+  'client-name': 'string',
+  'client-redirect': 'string',
+  'client-out': 'string',
+  'no-service': 'boolean',
+  'non-interactive': 'boolean',
+  'full-access': 'boolean',
+  sandboxed: 'boolean',
+  yes: 'boolean',
+  json: 'boolean',
+  help: 'boolean',
+} as const
+
+export function setupHelp(): string {
+  return [
+    'Usage: rcm setup [options]',
+    '',
+    'Interactive wizard by default. Every value can be supplied as a flag:',
+    '',
+    '  --prefix DIR               install prefix (default /opt/remote-coding-mcp)',
+    '  --etc DIR                  configuration root (default /etc/remote-coding-mcp)',
+    '  --var DIR                  state root (default /var/lib/remote-coding-mcp-isolated)',
+    '  --data DIR                 control-plane DATA_DIR (default <var>/control)',
+    '  --port N                   loopback port, >= 1024 (default 3101)',
+    '  --public-url URL           canonical HTTPS origin clients connect to',
+    '  --repos LIST               exact owner/repo entries, comma separated, or *',
+    '  --github-token-file FILE   read the GitHub token from FILE (never echoed)',
+    '  --client-name NAME         create an OAuth client in the same run',
+    '  --client-redirect URI      exact redirect URI for that client',
+    '  --client-out FILE          absolute secret output path (default <etc>/client-secrets)',
+    '  --non-interactive          never prompt; requires --port, --public-url and --repos',
+    '  --no-service               prepare files only; do not create a user or touch systemd',
+    '  --full-access              DANGEROUS: disable the bubblewrap sandbox for exec',
+    '                             (writes EXEC_BACKEND=local and ALLOW_UNSANDBOXED_EXEC=1;',
+    '                             requires confirmation or --yes; OAuth and the Git broker stay on)',
+    '  --sandboxed                explicitly re-enable the sandbox and remove ALLOW_UNSANDBOXED_EXEC',
+    '  --yes                      accept confirmations',
+    '  --json                     print one JSON object (progress goes to stderr)',
+    '',
+    'The GitHub token is read from --github-token-file, then <etc>/github-token, then',
+    'GITHUB_TOKEN, then "gh auth token". It is written 0600 and never printed.',
+  ].join('\n')
+}
+
+function ownerForRoot(): { uid?: number; gid?: number } {
+  return isRoot() ? { uid: 0, gid: 0 } : {}
+}
+
+function ownerForService(uid: number, gid: number): { uid?: number; gid?: number } {
+  return isRoot() ? { uid, gid } : {}
+}
+
+function validateSetupValues(values: SetupValues, nonInteractive: boolean): {
+  port: number
+  publicUrl: string
+  repos: string[]
+} {
+  if (nonInteractive) {
+    const missing: string[] = []
+    if (values.port === undefined) missing.push('--port')
+    if (!values.publicUrl) missing.push('--public-url')
+    if (!values.repos) missing.push('--repos')
+    if (missing.length > 0) {
+      throw new CliError(`--non-interactive requires ${missing.join(', ')}.`, 'Pass every value explicitly; rcm never guesses an authorization surface.')
+    }
+  }
+  const port = validatePort(values.port)
+  const publicUrl = validatePublicUrl(values.publicUrl ?? '')
+  const repos = validateAllowedRepos(values.repos ?? '')
+  return { port, publicUrl, repos }
+}
+
+async function collectInteractive(
+  values: SetupValues,
+  askIsolation: boolean,
+  existingFullAccess: boolean,
+): Promise<void> {
+  if (!process.stdin.isTTY) {
+    throw new CliError(
+      'stdin is not a TTY.',
+      'Pass --non-interactive together with --port, --public-url and --repos (and optionally --prefix/--etc/--var).',
+    )
+  }
+  const prompter = new Prompter()
+  try {
+    values.prefix = await prompter.ask('Install prefix', values.prefix ?? DEFAULT_PREFIX)
+    values.etc = await prompter.ask('Configuration directory', values.etc ?? DEFAULT_ETC)
+    values.varRoot = await prompter.ask('State and workspace root', values.varRoot ?? DEFAULT_VAR)
+    const portText = await prompter.ask('Loopback port (>= 1024)', String(values.port ?? 3101))
+    values.port = Number(portText)
+    const suggestedUrl = `https://${os.hostname() || 'mcp.example.com'}`
+    values.publicUrl = await prompter.ask('Public HTTPS origin', values.publicUrl ?? suggestedUrl)
+    values.repos = await prompter.ask('Allowed repositories (exact owner/repo, comma separated, or *)', values.repos ?? '*')
+    values.githubTokenFile = await prompter.ask(
+      'GitHub token file (empty: reuse existing token or "gh auth token")',
+      values.githubTokenFile ?? '',
+    )
+    values.clientName = await prompter.ask('Create an OAuth client now (name, empty to skip)', values.clientName ?? '')
+    if (values.clientName) {
+      values.clientRedirect = await prompter.ask('Exact client redirect URI', values.clientRedirect ?? '')
+      values.clientOut = await prompter.ask('Secret output file (absolute, empty for default)', values.clientOut ?? '')
+    }
+    if (askIsolation) {
+      const isolation = await prompter.ask(
+        'Execution isolation: 1 = bubblewrap sandbox (recommended), 2 = full access (no sandbox)',
+        values.fullAccess === true || existingFullAccess ? '2' : '1',
+      )
+      values.fullAccess = isolation.trim() === '2'
+    }
+    if (values.installService) {
+      values.installService = await prompter.askYesNo('Install and start the systemd service?', true)
+    }
+  } finally {
+    prompter.close()
+  }
+}
+
+function toolchainChecks(
+  tools: Awaited<ReturnType<typeof detectToolchain>>,
+  installService: boolean,
+  fullAccess: boolean,
+): Check[] {
+  const checks: Check[] = []
+  const nodeVersion = parseVersion(process.version)
+  checks.push(
+    makeCheck(
+      'node',
+      'Node.js runtime',
+      nodeVersionOk(nodeVersion) ? 'PASS' : 'FAIL',
+      `${process.version} at ${process.execPath} (require >= ${REQUIRED_NODE.join('.')})`,
+      nodeVersionOk(nodeVersion) ? undefined : 'Install Node >= 20.19 before installing.',
+    ),
+  )
+  if (tools.git.path) {
+    const ok = tools.git.versionNumbers !== null && versionAtLeast(tools.git.versionNumbers, REQUIRED_GIT)
+    checks.push(
+      makeCheck(
+        'git',
+        'Git',
+        ok ? 'PASS' : 'WARN',
+        `${tools.git.version ?? 'unknown'} at ${tools.git.path} (recommended >= ${REQUIRED_GIT.join('.')})`,
+        ok ? undefined : 'Upgrade Git; the workspace Git broker and sandbox git need >= 2.40.',
+      ),
+    )
+  } else {
+    checks.push(makeCheck('git', 'Git', 'FAIL', 'Git is not installed', 'Install git; the sandbox and workspace Git broker require it.'))
+  }
+  if (tools.rg.path) {
+    checks.push(makeCheck('ripgrep', 'ripgrep', 'PASS', `${tools.rg.version ?? 'unknown'} at ${tools.rg.path}`))
+  } else {
+    checks.push(makeCheck('ripgrep', 'ripgrep', 'FAIL', 'ripgrep is not installed', 'Install ripgrep; the grep tool depends on it.'))
+  }
+  if (tools.bwrap.path) {
+    const ok = tools.bwrap.versionNumbers !== null && versionAtLeast(tools.bwrap.versionNumbers, REQUIRED_BWRAP)
+    checks.push(
+      makeCheck(
+        'bubblewrap',
+        'bubblewrap',
+        ok ? 'PASS' : fullAccess ? 'WARN' : 'FAIL',
+        `${tools.bwrap.version ?? 'unknown'} at ${tools.bwrap.path} (require >= ${REQUIRED_BWRAP.join('.')} for the sandbox)`,
+        ok ? undefined : 'Upgrade bubblewrap to >= 0.12; the sandboxed launcher passes --disable-userns.',
+      ),
+    )
+  } else {
+    checks.push(
+      makeCheck(
+        'bubblewrap',
+        'bubblewrap',
+        fullAccess ? 'WARN' : 'FAIL',
+        'bubblewrap is not installed',
+        fullAccess ? 'Not required in full-access mode, but sandboxed mode would be unavailable.' : 'Install bubblewrap >= 0.12; the sandbox cannot run without it.',
+      ),
+    )
+  }
+  const systemd = tools.systemctl
+  checks.push(
+    makeCheck(
+      'systemd',
+      'systemd',
+      systemd ? 'PASS' : installService ? 'FAIL' : 'WARN',
+      systemd ? `systemctl at ${systemd}` : 'systemctl is not available',
+      systemd ? undefined : 'A systemd host is required to run the service; --no-service can still prepare files.',
+    ),
+  )
+  const failures = checks.filter((check) => check.status === 'FAIL')
+  return checks.concat(
+    failures.length === 0
+      ? []
+      : [
+          makeCheck(
+            'fail-closed',
+            'fail-closed install',
+            'FAIL',
+            `refusing to continue with ${failures.length} failed prerequisite${failures.length === 1 ? '' : 's'}`,
+            'rcm never falls back to unsandboxed execution; fix the failures and re-run.',
+          ),
+        ],
+  )
+}
+
+function renderUnit(template: string, layout: Layout, mode: 'service' | 'no-service'): string {
+  let text = template
+  text = text.replaceAll('/opt/remote-coding-mcp', layout.prefix)
+  text = text.replaceAll('/etc/remote-coding-mcp', layout.etc)
+  text = text.replaceAll('/var/lib/remote-coding-mcp-isolated', layout.varRoot)
+  const readWritePaths = [...new Set([layout.varRoot, layout.dataDir, layout.workspaceDir])].join(' ')
+  text = replaceUnitLine(text, 'WorkingDirectory', layout.currentLink)
+  text = replaceUnitLine(text, 'ExecStart', `${layout.currentLink}/bin/node ${layout.currentLink}/dist/src/index.js --isolated`)
+  text = replaceUnitLine(text, 'EnvironmentFile', layout.envFile)
+  text = replaceUnitLine(text, 'User', SERVICE_USER)
+  text = replaceUnitLine(text, 'Group', SERVICE_USER)
+  text = replaceUnitLine(text, 'ReadWritePaths', readWritePaths)
+  if (isMountPoint(layout.varRoot)) {
+    text = replaceUnitLine(text, 'RequiresMountsFor', layout.varRoot)
+    text = replaceUnitLine(text, 'AssertPathIsMountPoint', layout.varRoot)
+  } else {
+    text = replaceUnitLine(text, 'RequiresMountsFor', null)
+    text = replaceUnitLine(text, 'AssertPathIsMountPoint', null)
+  }
+  if (mode === 'no-service' && !text.includes('[Service]')) {
+    throw new CliError('The systemd unit template is missing its [Service] section.')
+  }
+  if (!text.includes(`EnvironmentFile=${layout.envFile}`)) {
+    throw new CliError('Failed to render EnvironmentFile into the systemd unit.')
+  }
+  if (!text.includes(`ExecStart=${layout.currentLink}/bin/node`)) {
+    throw new CliError('Failed to render ExecStart into the systemd unit.')
+  }
+  return text
+}
+
+function replaceUnitLine(text: string, key: string, value: string | null): string {
+  const lines = text.split('\n')
+  const output: string[] = []
+  let found = false
+  for (const line of lines) {
+    if (line.startsWith(`${key}=`)) {
+      found = true
+      if (value !== null) output.push(`${key}=${value}`)
+      continue
+    }
+    output.push(line)
+  }
+  if (!found && value !== null) output.push(`${key}=${value}`)
+  return output.join('\n')
+}
+
+/** Put `rcm` on PATH via a symlink that survives release updates. */
+function ensureCliLink(layout: Layout, output: Output): FileState {
+  const binDir = process.env.RCM_BIN_DIR ?? '/usr/local/bin'
+  const linkPath = path.join(binDir, 'rcm')
+  const target = path.join(layout.currentLink, 'bin', 'rcm.mjs')
+  try {
+    const existing = lstatOrNullInternal(linkPath)
+    if (existing) {
+      if (!existing.isSymbolicLink()) {
+        output.warn(`${linkPath} exists and is not a symlink; leaving it untouched (use ${target} directly).`)
+        return 'unchanged'
+      }
+      let current: string | null = null
+      try {
+        current = fs.readlinkSync(linkPath)
+      } catch {
+        current = null
+      }
+      if (current === target) return 'unchanged'
+    } else if (!fs.existsSync(binDir)) {
+      fs.mkdirSync(binDir, { recursive: true, mode: 0o755 })
+    }
+    fs.rmSync(linkPath, { force: true })
+    fs.symlinkSync(target, linkPath)
+    output.note(`linked ${linkPath} -> ${target}`)
+    return existing ? 'updated' : 'created'
+  } catch (error) {
+    // Convenience only: a read-only /usr/local must not fail a working install.
+    output.warn(`could not create ${linkPath}: ${error instanceof Error ? error.message : String(error)}`)
+    output.warn(`invoke the CLI with ${target} directly`)
+    return 'unchanged'
+  }
+}
+
+function lstatOrNullInternal(target: string): fs.Stats | null {
+  try {
+    return fs.lstatSync(target)
+  } catch {
+    return null
+  }
+}
+
+function ensureUnitDir(layout: Layout): void {
+  const stat = statOrNull(layout.unitDir)
+  if (stat) {
+    if (!stat.isDirectory()) throw new CliError(`${layout.unitDir} is not a directory.`)
+    return
+  }
+  fs.mkdirSync(layout.unitDir, { recursive: true, mode: 0o755 })
+}
+
+function desiredEnv(
+  layout: Layout,
+  values: { port: number; publicUrl: string; repos: string[] },
+  fullAccess: boolean,
+): Record<string, string> {
+  return {
+    DEPLOYMENT_PROFILE: 'isolated',
+    EXEC_BACKEND: fullAccess ? 'local' : 'sandbox',
+    ...(fullAccess ? { ALLOW_UNSANDBOXED_EXEC: '1' } : {}),
+    AUTH_MODE: 'oauth21',
+    HOST: '127.0.0.1',
+    PORT: String(values.port),
+    PUBLIC_BASE_URL: values.publicUrl,
+    OAUTH_CLIENT_REGISTRY: layout.clientsDir,
+    ALLOWED_REPOS: values.repos.join(','),
+    DATA_DIR: layout.dataDir,
+    WORKSPACE_DIR: layout.workspaceDir,
+  }
+}
+
+function connectionLines(
+  layout: Layout,
+  port: number,
+  publicUrl: string,
+  client: CreateClientResult | null,
+  fullAccess: boolean,
+): string[] {
+  const lines = [
+    `MCP endpoint:  ${publicUrl.replace(/\/+$/, '')}/mcp`,
+    `Local health:  http://127.0.0.1:${port}/healthz`,
+    `Isolation:     ${fullAccess ? 'none (full access)' : 'bubblewrap sandbox'}`,
+    `OAuth clients: ${layout.clientsDir} (manage with "rcm client create|list|revoke")`,
+  ]
+  if (client) {
+    lines.push(`Client ID:     ${client.clientId}`)
+    lines.push(`Client secret: ${client.secret}`)
+    lines.push(`Secret file:   ${client.secretFile} (mode 0600, shown once)`)
+  } else {
+    lines.push('Create a client: rcm client create "<name>" "<exact-redirect-uri>"')
+  }
+  lines.push('Then point the MCP client\'s manual/advanced OAuth settings at the MCP endpoint.')
+  return lines
+}
+
+export async function runSetup(argv: readonly string[]): Promise<number> {
+  let parsed: ParsedFlags
+  try {
+    parsed = parseFlags(argv, SETUP_FLAGS)
+  } catch (error) {
+    return setupFailure(error, createOutput(argv.includes('--json')), argv.includes('--json'))
+  }
+  const json = booleanFlag(parsed.flags, 'json')
+  const output = createOutput(json)
+  if (booleanFlag(parsed.flags, 'help')) {
+    console.log(setupHelp())
+    return 0
+  }
+  try {
+    const result = await setupInner(parsed, output)
+    if (json) {
+      output.jsonOut({
+        ok: result.ok,
+        changed: result.changed,
+        service: { installed: result.serviceInstalled, started: result.serviceStarted },
+        full_access: result.fullAccess,
+        paths: result.paths,
+        checks: result.checks,
+        doctor: result.doctor,
+        client: result.client,
+      })
+    }
+    if (result.client) {
+      // Secret already printed (or included in JSON) exactly once.
+    }
+    return result.ok ? 0 : 1
+  } catch (error) {
+    return setupFailure(error, output, json)
+  }
+}
+
+function setupFailure(error: unknown, output: Output, json: boolean): number {
+  const message = error instanceof CliError ? error.message : error instanceof Error ? error.message : String(error)
+  const hint = error instanceof CliError ? error.hint : undefined
+  if (json) output.jsonOut({ ok: false, error: message, hint: hint ?? null })
+  else {
+    output.error(message)
+    if (hint) output.line(`hint: ${hint}`)
+  }
+  return error instanceof CliError ? error.exitCode : 1
+}
+
+async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupResult> {
+  const flags = parsed.flags
+  if (parsed.positional.length > 0) unknownPositionals('setup', parsed.positional)
+  const nonInteractive = booleanFlag(flags, 'non-interactive')
+  const values: SetupValues = {
+    prefix: stringFlag(flags, 'prefix') ?? process.env.RCM_PREFIX,
+    etc: stringFlag(flags, 'etc') ?? process.env.RCM_ETC,
+    varRoot: stringFlag(flags, 'var') ?? process.env.RCM_VAR,
+    dataDir: stringFlag(flags, 'data'),
+    port: numberFlag(flags, 'port'),
+    publicUrl: stringFlag(flags, 'public-url'),
+    repos: stringFlag(flags, 'repos'),
+    githubTokenFile: stringFlag(flags, 'github-token-file'),
+    clientName: stringFlag(flags, 'client-name'),
+    clientRedirect: stringFlag(flags, 'client-redirect'),
+    clientOut: stringFlag(flags, 'client-out'),
+    installService: !booleanFlag(flags, 'no-service'),
+    fullAccess: booleanFlag(flags, 'full-access') ? true : booleanFlag(flags, 'sandboxed') ? false : undefined,
+  }
+  if (!nonInteractive) {
+    // Seed the wizard with the current installation so re-running setup does not
+    // silently change the port, public URL, repository policy or isolation mode.
+    const preliminary = layoutFromFlags({
+      prefix: values.prefix,
+      etc: values.etc,
+      var: values.varRoot,
+      data: values.dataDir,
+      ...(stringFlag(flags, 'unit-dir') !== undefined ? { 'unit-dir': stringFlag(flags, 'unit-dir') } : {}),
+      ...(stringFlag(flags, 'unit-name') !== undefined ? { 'unit-name': stringFlag(flags, 'unit-name') } : {}),
+    })
+    let prior: Record<string, string> = {}
+    try {
+      prior = parseEnvText(readFileSyncOrNull(preliminary.envFile))
+    } catch {
+      prior = {}
+    }
+    if (values.port === undefined) {
+      const priorPort = parsePort(prior.PORT)
+      if (priorPort !== null) values.port = priorPort
+    }
+    if (!values.publicUrl && prior.PUBLIC_BASE_URL) values.publicUrl = prior.PUBLIC_BASE_URL
+    if (!values.repos && prior.ALLOWED_REPOS) values.repos = prior.ALLOWED_REPOS
+    const priorFullAccess = prior.EXEC_BACKEND === 'local' && prior.ALLOW_UNSANDBOXED_EXEC === '1'
+    await collectInteractive(
+      values,
+      !booleanFlag(flags, 'full-access') && !booleanFlag(flags, 'sandboxed'),
+      priorFullAccess,
+    )
+  }
+  const { port, publicUrl, repos } = validateSetupValues(values, nonInteractive)
+  const layout = layoutFromFlags({
+    prefix: values.prefix,
+    etc: values.etc,
+    var: values.varRoot,
+    data: values.dataDir,
+    ...(stringFlag(flags, 'unit-dir') !== undefined ? { 'unit-dir': stringFlag(flags, 'unit-dir') } : {}),
+    ...(stringFlag(flags, 'unit-name') !== undefined ? { 'unit-name': stringFlag(flags, 'unit-name') } : {}),
+  })
+  const installService = values.installService && process.platform === 'linux'
+  if (values.installService && process.platform !== 'linux') {
+    throw new CliError('The isolated service requires Linux.', 'Run "rcm setup --no-service" to prepare files only.')
+  }
+  const existingEnvText = readFileSyncOrNull(layout.envFile)
+  const existingEnvValues = parseEnvText(existingEnvText)
+  const existingFullAccess =
+    existingEnvValues.EXEC_BACKEND === 'local' && existingEnvValues.ALLOW_UNSANDBOXED_EXEC === '1'
+  if (booleanFlag(flags, 'full-access') && booleanFlag(flags, 'sandboxed')) {
+    throw new CliError('--full-access and --sandboxed are mutually exclusive.')
+  }
+  const fullAccess = values.fullAccess ?? existingFullAccess
+  if (values.clientName) {
+    validateClientName(values.clientName)
+    if (!values.clientRedirect) throw new CliError('--client-name requires --client-redirect.')
+    if (!validManualRedirect(values.clientRedirect)) {
+      throw new CliError('--client-redirect must be an exact HTTPS callback or an explicit-port HTTP loopback callback, without userinfo, fragment or callback parameters.')
+    }
+    if (values.clientOut && !path.isAbsolute(values.clientOut)) throw new CliError('--client-out must be an absolute path.')
+  }
+  if (needsRoot(layout, installService) && !isRoot()) {
+    const systemPaths = [layout.prefix, layout.etc, layout.varRoot, ...(installService ? [layout.unitDir] : [])].filter((entry) =>
+      ['/etc', '/opt', '/var', '/usr', '/srv', '/root', '/boot', '/snap'].some((root) => entry === root || entry.startsWith(`${root}/`)),
+    )
+    throw new CliError(
+      `rcm setup needs root to write ${[...new Set(systemPaths)].join(', ')}${installService ? ' and to manage systemd' : ''}.`,
+      `Re-run with sudo, for example: sudo ${path.join(layout.root, 'bin', 'rcm.mjs')} setup ${nonInteractive ? '--non-interactive ' : ''}--prefix ${layout.prefix} --etc ${layout.etc} --var ${layout.varRoot}`,
+    )
+  }
+  const tools = await detectToolchain()
+  const checks = toolchainChecks(tools, installService, fullAccess)
+  const existingUser = lookupUser(SERVICE_USER)
+  if (fullAccess) {
+    checks.push(
+      makeCheck(
+        'sandbox',
+        'bubblewrap sandbox probe',
+        'WARN',
+        'full access: the bubblewrap sandbox is disabled, commands run as the service user on the host network',
+        'This opt-in mode removes kernel isolation; use it only on a trusted, single-operator host.',
+      ),
+    )
+  } else {
+    const probe = await probeSandbox({ runAsUser: existingUser && isRoot() ? SERVICE_USER : undefined })
+    checks.push(
+      makeCheck(
+        'sandbox',
+        'bubblewrap sandbox probe',
+        probe.ok ? 'PASS' : installService ? 'FAIL' : 'WARN',
+        probe.detail,
+        probe.ok ? undefined : probe.hint,
+      ),
+    )
+  }
+  const credential: GithubToken = await resolveGithubToken(layout, values.githubTokenFile)
+  if (!credential.token) {
+    checks.push(
+      makeCheck(
+        'github',
+        'GitHub credential',
+        installService ? 'FAIL' : 'WARN',
+        'no GitHub credential found',
+        `Provide --github-token-file, place a token in ${layout.githubTokenFile}, set GITHUB_TOKEN, or run "gh auth login".`,
+      ),
+    )
+  } else {
+    checks.push(
+      makeCheck(
+        'github',
+        'GitHub credential',
+        'PASS',
+        `credential loaded from ${credential.source === 'env-file' ? layout.githubTokenFile : credential.source === 'github-token-file-flag' ? 'the supplied token file' : credential.source === 'gh' ? 'gh auth token' : 'GITHUB_TOKEN'} (not printed)`,
+      ),
+    )
+  }
+  if (installService && process.platform === 'linux' && !isReleaseLayout(layout)) {
+    checks.push(
+      makeCheck(
+        'release',
+        'release layout',
+        'FAIL',
+        `${layout.root} is not an installed release under ${layout.releasesDir}`,
+        'Install a release first (scripts/install.sh or curl | bash), then run its bin/rcm.mjs setup.',
+      ),
+    )
+  }
+  const failed = checks.filter((check) => check.status === 'FAIL')
+  if (installService && failed.length > 0) {
+    renderChecks(checks, output)
+    throw new CliError(
+      `Refusing to install: ${failed.map((check) => check.title).join(', ')} failed.`,
+      'rcm never installs a service that could fall back to unsandboxed execution. Fix the failures and re-run.',
+    )
+  }
+  if (!installService) {
+    for (const check of checks.filter((entry) => entry.status === 'FAIL')) {
+      output.warn(`${check.title}: ${check.detail} (--no-service: not fatal, but the service will not start correctly)`)
+    }
+  }
+  if (fullAccess) {
+    output.warn('FULL ACCESS: the bubblewrap sandbox is disabled for every exec command.')
+    output.warn(
+      `Commands run as the service user "${SERVICE_USER}" on the host network with the workspace volume writable; ` +
+        'OAuth, workspace ownership and the Git broker stay enforced, but kernel-level isolation is gone.',
+    )
+    if (values.fullAccess === true && !booleanFlag(flags, 'yes')) {
+      if (!process.stdin.isTTY) {
+        throw new CliError(
+          'Enabling --full-access requires explicit confirmation.',
+          'Re-run with --yes to accept the loss of sandbox isolation (or pass --sandboxed to stay sandboxed).',
+        )
+      }
+      const confirmed = await confirmAction('Enable full access without the bubblewrap sandbox?', false)
+      if (!confirmed) throw new CliError('Full access was not confirmed; no changes were made.')
+    } else if (values.fullAccess === undefined) {
+      output.warn('Keeping the existing full-access mode; pass --sandboxed to re-enable the sandbox.')
+    }
+  }
+  if (!nonInteractive && !booleanFlag(flags, 'yes')) {
+    output.line('About to configure:')
+    output.line(`  prefix:        ${layout.prefix}`)
+    output.line(`  config:        ${layout.etc}`)
+    output.line(`  state:         ${layout.varRoot} (data ${layout.dataDir}, workspaces ${layout.workspaceDir})`)
+    output.line(`  listen:        127.0.0.1:${port}`)
+    output.line(`  public URL:    ${publicUrl}`)
+    output.line(`  repositories:  ${repos.join(',')}`)
+    output.line(`  isolation:     ${fullAccess ? 'NONE (full access)' : 'bubblewrap sandbox'}`)
+    output.line(`  GitHub token:  ${credential.token ? 'available (not printed)' : 'MISSING'}`)
+    output.line(`  systemd unit:  ${installService ? 'install and start' : 'skip (--no-service)'}`)
+    output.line(`  OAuth client:  ${values.clientName ? values.clientName : 'not created'}`)
+    if (!(await confirmAction('Proceed with these settings?', false))) {
+      output.line('Aborted.')
+      throw new CliError('Setup cancelled.', 'Re-run when ready; no changes were made.')
+    }
+  }
+  const serviceUser = installService
+    ? await ensureServiceUser(SERVICE_USER)
+    : (() => {
+        const found = lookupUser(SERVICE_USER)
+        return found ? { ...found, created: false } : { name: SERVICE_USER, uid: currentUid(), gid: currentGid(), created: false }
+      })()
+  const rootOwner = ownerForRoot()
+  const serviceOwner = ownerForService(serviceUser.uid, serviceUser.gid)
+  const registryOwner = isRoot() ? { uid: 0, gid: serviceUser.gid } : {}
+  const changed: string[] = []
+  const record = (label: string, state: FileState) => {
+    if (state !== 'unchanged') changed.push(`${label}:${state}`)
+  }
+  record('prefix', await ensureDir(layout.prefix, { mode: 0o755, ...rootOwner }))
+  record('releases', await ensureDir(layout.releasesDir, { mode: 0o755, ...rootOwner }))
+  record('etc', await ensureDir(layout.etc, { mode: 0o700, ...rootOwner }))
+  record('clients', await ensureDir(layout.clientsDir, { mode: 0o2750, ...registryOwner }))
+  record('client-secrets', await ensureDir(layout.clientSecretsDir, { mode: 0o700, ...rootOwner }))
+  record('var', await ensureDir(layout.varRoot, { mode: 0o700, ...serviceOwner }))
+  record('data', await ensureDir(layout.dataDir, { mode: 0o700, ...serviceOwner }))
+  record('workspaces', await ensureDir(layout.workspaceDir, { mode: 0o700, ...serviceOwner }))
+  const existingPassword = readFileSyncOrNull(layout.ownerPasswordFile)
+  if (existingPassword === null || existingPassword.trim() === '') {
+    const password = crypto.randomBytes(32).toString('hex')
+    record('owner-password', await writeManagedFile(layout.ownerPasswordFile, `${password}\n`, { mode: 0o600, ...rootOwner }))
+  } else {
+    record('owner-password', await writeManagedFile(layout.ownerPasswordFile, existingPassword, { mode: 0o600, ...rootOwner }))
+  }
+  if (credential.token) {
+    record('github-token', await writeManagedFile(layout.githubTokenFile, `${credential.token}\n`, { mode: 0o600, ...rootOwner }))
+  }
+  const desired = desiredEnv(layout, { port, publicUrl, repos }, fullAccess)
+  const merged = mergeEnvText(existingEnvText, desired, fullAccess ? [] : ['ALLOW_UNSANDBOXED_EXEC'])
+  record('env', await writeManagedFile(layout.envFile, merged.text, { mode: 0o600, ...rootOwner }))
+  if (merged.changedKeys.length > 0) {
+    output.note(`updated isolated.env keys: ${merged.changedKeys.join(', ')} (EXEC_BACKEND=${fullAccess ? 'local' : 'sandbox'})`)
+  }
+  let needsRestart = changed.length > 0
+  if (installService) {
+    if (!fs.existsSync(path.join(layout.root, 'dist', 'src', 'index.js'))) {
+      throw new CliError(`Release is missing dist/src/index.js under ${layout.root}.`, 'Reinstall the release.')
+    }
+    const releaseNode = path.join(layout.root, 'bin', 'node')
+    if (!fs.existsSync(releaseNode)) {
+      const source = fs.realpathSync(process.execPath)
+      fs.mkdirSync(path.dirname(releaseNode), { recursive: true, mode: 0o755 })
+      fs.copyFileSync(source, releaseNode)
+      fs.chmodSync(releaseNode, 0o755)
+      output.note(`installed the Node runtime into ${releaseNode}`)
+      needsRestart = true
+    }
+    const nodeProbe = await run(releaseNode, ['--version'], { timeoutMs: 15_000 })
+    const releaseNodeVersion = parseVersion(nodeProbe.stdout)
+    if (nodeProbe.code !== 0 || !nodeVersionOk(releaseNodeVersion)) {
+      throw new CliError(`The release runtime ${releaseNode} is not Node >= 20.19 (${releaseNodeVersion ? releaseNodeVersion.join('.') : 'unknown'}).`)
+    }
+    const templatePath = path.join(layout.root, 'deploy', 'remote-coding-mcp-isolated.service')
+    const template = readFileSyncOrNull(templatePath)
+    if (template === null) throw new CliError(`The systemd unit template is missing at ${templatePath}.`)
+    ensureUnitDir(layout)
+    const unitText = renderUnit(template, layout, 'service')
+    record('unit', await writeManagedFile(layout.unitFile, unitText, { mode: 0o644, ...rootOwner }))
+    if (changed.some((entry) => entry.startsWith('unit:'))) needsRestart = true
+    const systemctl = which('systemctl')
+    if (!systemctl) throw new CliError('systemctl is not available; cannot install the service.')
+    const reload = await run(systemctl, ['daemon-reload'], { timeoutMs: 30_000 })
+    if (reload.code !== 0) throw new CliError(`systemctl daemon-reload failed: ${firstLine(reload.stderr)}`)
+    const enable = await run(systemctl, ['enable', `${layout.unitName}.service`], { timeoutMs: 30_000 })
+    if (enable.code !== 0) throw new CliError(`systemctl enable failed: ${firstLine(enable.stderr)}`)
+    const activeCheck = await run(systemctl, ['is-active', '--quiet', `${layout.unitName}.service`], { timeoutMs: 15_000 })
+    if (activeCheck.code !== 0) needsRestart = true
+    if (needsRestart) {
+      output.note(`starting ${layout.unitName}.service`)
+      const restart = await run(systemctl, ['restart', `${layout.unitName}.service`], { timeoutMs: 60_000 })
+      if (restart.code !== 0) throw new CliError(`systemctl restart failed: ${firstLine(restart.stderr) || `exit ${restart.code}`}`)
+    }
+    record('cli-link', ensureCliLink(layout, output))
+  }
+  const env = loadServerEnv(layout)
+  let serviceStarted = false
+  if (installService) {
+    const health = await waitForHealth(port, { timeoutMs: 45_000 })
+    if (!health.ok) {
+      const journal = await run(which('journalctl') ?? 'journalctl', ['-u', `${layout.unitName}.service`, '-n', '20', '--no-pager'], {
+        timeoutMs: 15_000,
+      })
+      throw new CliError(
+        `The service did not become healthy: ${health.lastError ?? 'no health response'}`,
+        `Inspect the journal with "rcm logs --lines 100".${journal.stdout.trim() ? `\n${journal.stdout.trim().split('\n').slice(-6).join('\n')}` : ''}`,
+      )
+    }
+    serviceStarted = true
+    const expectedExec = fullAccess ? 'local' : 'sandbox'
+    if (health.health?.execBackend !== expectedExec) {
+      throw new CliError(
+        `The service reports exec_backend=${health.health?.execBackend ?? 'unknown'} but ${expectedExec} was selected.`,
+        'Check isolated.env; setup refuses to leave the service in an unexpected isolation mode.',
+      )
+    }
+    if (health.health?.version && health.health.version !== layout.version) {
+      output.warn(
+        `healthz reports version ${health.health.version} but package.json says ${layout.version}; the release was built with a different SERVICE_VERSION.`,
+      )
+    }
+  }
+  let client: CreateClientResult | null = null
+  if (values.clientName && values.clientRedirect) {
+    client = await createClient({
+      layout,
+      name: values.clientName,
+      redirectUri: values.clientRedirect,
+      outFile: values.clientOut,
+      output,
+    })
+  }
+  const doctor = await runDoctor(layout, { serviceUser: SERVICE_USER })
+  if (!output.json) renderDoctorReport(doctor, output)
+  const result: SetupResult = {
+    ok: installService ? doctor.ok : true,
+    changed: changed.length > 0 || client !== null,
+    serviceInstalled: installService,
+    serviceStarted,
+    fullAccess,
+    checks,
+    doctor,
+    ...(client
+      ? {
+          client: {
+            client_id: client.clientId,
+            redirect_uri: client.redirectUri,
+            secret_file: client.secretFile,
+            client_secret: client.secret,
+          },
+        }
+      : {}),
+    paths: {
+      prefix: layout.prefix,
+      etc: layout.etc,
+      var: layout.varRoot,
+      data: layout.dataDir,
+      workspaces: layout.workspaceDir,
+      clients: layout.clientsDir,
+      env_file: layout.envFile,
+      unit_file: layout.unitFile,
+      current: layout.currentLink,
+    },
+  }
+  if (!output.json) {
+    output.line('')
+    output.line(installService ? 'Setup complete.' : 'Setup complete (files only; --no-service).')
+    for (const line of connectionLines(layout, env.port, publicUrl, client, fullAccess)) output.line(line)
+    output.line('')
+    if (installService) {
+      output.line('Next steps:')
+      output.line('  1. rcm doctor            (read-only health check)')
+      output.line('  2. rcm client create ... (one client per MCP client)')
+      output.line('  3. rcm status / rcm logs --lines 100')
+    } else {
+      output.line('The systemd unit, service user and release runtime were not installed.')
+      output.line('Re-run without --no-service from an installed release to start the service.')
+    }
+  }
+  return result
+}

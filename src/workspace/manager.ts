@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { spawn } from 'node:child_process'
 import crypto from 'node:crypto'
 import { constants } from 'node:fs'
@@ -6,15 +7,242 @@ import os from 'node:os'
 import path from 'node:path'
 import { isRepoAllowed, type ServerConfig } from '../config.js'
 import { StateStore, type WorkspaceRecord } from './store.js'
-import { GitBroker } from './git-broker.js'
+import { GitBroker, type WorkerGit } from './git-broker.js'
 import { runSandbox } from '../runtime/sandbox-runner.js'
 
 const PROTECTED_BRANCHES = new Set(['main', 'master', 'production', 'prod'])
+
+/** Default upper bound for waiting on a workspace lease before failing closed. */
+const DEFAULT_LEASE_TIMEOUT_MS = 60_000
 
 interface GitResult {
   code: number
   stdout: string
   stderr: string
+}
+
+/**
+ * Workspace lease contract
+ * ------------------------
+ * Every workspace has one lease namespace with two classes of holder:
+ *
+ * - `read`  — observation only (Git status, tree measurement, log scans). Any number of
+ *             readers may hold a read lease at the same time, but never with a writer.
+ * - `write` — exclusive. A background shell job, a publish, a fast-forward or a purge holds
+ *             one for its whole duration. A write lease waits for all readers to drain and
+ *             blocks new readers until it is released.
+ *
+ * Ordering is FIFO over a single queue per workspace: a queued writer is not overtaken by a
+ * later reader, and readers queued behind a writer are granted together once it releases.
+ * This keeps writers from starving, at the cost of momentarily serialising readers behind
+ * one waiting writer — the intended trade-off for a control plane with few writers.
+ *
+ * Deadlock is prevented by two rules:
+ * 1. Leases are not reentrant and must not be nested: holding any lease on workspace X and
+ *    then acquiring another lease on X throws (detected through AsyncLocalStorage in
+ *    `withWorkspaceLease`). Callers that need two operations must serialise them instead.
+ * 2. Every acquisition takes a bounded timeout (or an AbortSignal) and every successful
+ *    acquisition is released in a `finally`; a timeout or cancellation only removes the
+ *    pending waiter and never leaves a half-granted lease behind.
+ *
+ * `reserveWorkspace` remains as the legacy synchronous bridge used by the job manager: it
+ * performs a non-blocking exclusive acquisition (and keeps its historical isolated-profile
+ * gate). Adopting `acquireWorkspaceLease(id, 'write')` in the job manager gives the full
+ * contract in every deployment profile.
+ */
+export type WorkspaceLeaseKind = 'read' | 'write'
+
+export interface WorkspaceLeaseOptions {
+  /** Omit for the 60 s default; `Infinity` waits until granted. */
+  timeoutMs?: number
+  /** Cancels a pending acquisition (never a granted lease; release those explicitly). */
+  signal?: AbortSignal
+}
+
+export interface WorkspaceLease {
+  readonly workspaceId: string
+  readonly kind: WorkspaceLeaseKind
+  /** Idempotent; a second call is a no-op. */
+  release(): void
+}
+
+export interface WorkspaceLeaseInfo {
+  readers: number
+  writer: boolean
+  waiting: number
+}
+
+interface LeaseWaiter {
+  kind: WorkspaceLeaseKind
+  grant: (lease: WorkspaceLease) => void
+  fail: (error: Error) => void
+}
+
+interface LeaseState {
+  readers: number
+  writer: boolean
+  queue: LeaseWaiter[]
+}
+
+/** Per-workspace reader/writer lease bookkeeping; see the contract above. */
+class WorkspaceLeaseRegistry {
+  private readonly states = new Map<string, LeaseState>()
+
+  private stateOf(id: string): LeaseState {
+    let state = this.states.get(id)
+    if (!state) {
+      state = { readers: 0, writer: false, queue: [] }
+      this.states.set(id, state)
+    }
+    return state
+  }
+
+  private prune(id: string, state: LeaseState): void {
+    if (state.readers === 0 && !state.writer && state.queue.length === 0) this.states.delete(id)
+  }
+
+  private lease(id: string, kind: WorkspaceLeaseKind): WorkspaceLease {
+    const registry = this
+    let released = false
+    return {
+      workspaceId: id,
+      kind,
+      release() {
+        if (released) return
+        released = true
+        registry.release(id, kind)
+      },
+    }
+  }
+
+  private release(id: string, kind: WorkspaceLeaseKind): void {
+    const state = this.states.get(id)
+    if (!state) return
+    if (kind === 'read') {
+      if (state.readers > 0) state.readers -= 1
+    } else {
+      state.writer = false
+    }
+    this.drain(id, state)
+    this.prune(id, state)
+  }
+
+  /** Grants queued waiters strictly in FIFO order. */
+  private drain(id: string, state: LeaseState): void {
+    while (state.queue.length > 0) {
+      const head = state.queue[0]
+      if (head.kind === 'write') {
+        if (state.writer || state.readers > 0) return
+        state.queue.shift()
+        state.writer = true
+        head.grant(this.lease(id, 'write'))
+        continue
+      }
+      if (state.writer) return
+      state.queue.shift()
+      state.readers += 1
+      head.grant(this.lease(id, 'read'))
+    }
+  }
+
+  /** Non-blocking exclusive acquisition; `null` means the workspace is busy or has waiters. */
+  tryAcquireWrite(id: string): WorkspaceLease | null {
+    const state = this.stateOf(id)
+    if (state.writer || state.readers > 0 || state.queue.length > 0) {
+      this.prune(id, state)
+      return null
+    }
+    state.writer = true
+    return this.lease(id, 'write')
+  }
+
+  acquire(id: string, kind: WorkspaceLeaseKind, options: WorkspaceLeaseOptions = {}): Promise<WorkspaceLease> {
+    const state = this.stateOf(id)
+    if (kind === 'read' && !state.writer && state.queue.length === 0) {
+      state.readers += 1
+      return Promise.resolve(this.lease(id, 'read'))
+    }
+    if (kind === 'write' && !state.writer && state.readers === 0 && state.queue.length === 0) {
+      state.writer = true
+      return Promise.resolve(this.lease(id, 'write'))
+    }
+
+    return new Promise<WorkspaceLease>((resolve, reject) => {
+      let settled = false
+      let timer: NodeJS.Timeout | undefined
+      let waiter: LeaseWaiter
+
+      const finish = (error?: Error, lease?: WorkspaceLease): void => {
+        if (settled) return
+        settled = true
+        if (timer) clearTimeout(timer)
+        options.signal?.removeEventListener('abort', onAbort)
+        const index = state.queue.indexOf(waiter)
+        if (index >= 0) {
+          state.queue.splice(index, 1)
+          // Dropping a waiter may unblock the next one; ordering is preserved by `drain`.
+          this.drain(id, state)
+          this.prune(id, state)
+        }
+        if (error) reject(error)
+        else if (lease) resolve(lease)
+        else reject(new Error(`Workspace "${id}" lease waiter finished without a lease.`))
+      }
+      function onAbort(): void {
+        finish(new Error(`The ${kind} lease request for workspace "${id}" was cancelled.`))
+      }
+
+      waiter = {
+        kind,
+        grant: (lease) => finish(undefined, lease),
+        fail: (error) => finish(error),
+      }
+
+      if (options.signal) {
+        if (options.signal.aborted) {
+          finish(new Error(`The ${kind} lease request for workspace "${id}" was cancelled.`))
+          return
+        }
+        options.signal.addEventListener('abort', onAbort, { once: true })
+      }
+
+      const timeoutMs = options.timeoutMs ?? DEFAULT_LEASE_TIMEOUT_MS
+      if (timeoutMs === Infinity) {
+        // Wait until a holder releases; the caller keeps the ability to cancel through `signal`.
+      } else if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+        timer = setTimeout(() => {
+          finish(new Error(`Timed out after ${timeoutMs} ms waiting for a ${kind} lease on workspace "${id}".`))
+        }, timeoutMs)
+        timer.unref?.()
+      } else {
+        finish(new Error(`Timed out after ${timeoutMs} ms waiting for a ${kind} lease on workspace "${id}".`))
+        return
+      }
+
+      state.queue.push(waiter)
+      this.drain(id, state)
+    })
+  }
+
+  info(id: string): WorkspaceLeaseInfo {
+    const state = this.states.get(id)
+    return state
+      ? { readers: state.readers, writer: state.writer, waiting: state.queue.length }
+      : { readers: 0, writer: false, waiting: 0 }
+  }
+}
+
+/**
+ * Thin exported wrapper so callers that only hold a manager reference can adopt the lease API
+ * without relying on the method name. Equivalent to `workspaces.acquireWorkspaceLease(...)`.
+ */
+export function acquireWorkspaceLease(
+  workspaces: WorkspaceManager,
+  workspaceId: string,
+  kind: WorkspaceLeaseKind,
+  options: WorkspaceLeaseOptions = {},
+): Promise<WorkspaceLease> {
+  return workspaces.acquireWorkspaceLease(workspaceId, kind, options)
 }
 
 /**
@@ -94,21 +322,88 @@ async function runControlGit(
   }
 }
 
-export class WorkspaceManager {
-  private readonly broker?: GitBroker
-  private readonly isolatedBusy = new Set<string>()
+/**
+ * Full-access worker Git: the trusted broker still owns the credential and the pack handoff, but
+ * the checkout-side Git call runs on the host. The environment is fixed and credential-free, and
+ * output is bounded so a hostile repository cannot inflate memory through Git diagnostics.
+ */
+async function runHostWorkerGit(
+  checkoutDir: string,
+  args: readonly string[],
+  stdin: Buffer | undefined,
+  maxOutputBytes: number,
+): Promise<GitResult> {
+  return await new Promise<GitResult>((resolve, reject) => {
+    const env: NodeJS.ProcessEnv = {
+      PATH: '/usr/bin:/bin',
+      HOME: checkoutDir,
+      LANG: 'C.UTF-8',
+      LC_ALL: 'C',
+      GIT_TERMINAL_PROMPT: '0',
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_ALLOW_PROTOCOL: '',
+      XDG_CONFIG_HOME: checkoutDir,
+    }
+    const proc = spawn('/usr/bin/git', ['--no-replace-objects', '-c', 'core.hooksPath=/dev/null', ...args], {
+      cwd: checkoutDir, env, stdio: ['pipe', 'pipe', 'pipe'],
+    })
+    const out: Buffer[] = []
+    const err: Buffer[] = []
+    let outBytes = 0
+    let errBytes = 0
+    const timer = setTimeout(() => proc.kill('SIGKILL'), 120_000)
+    proc.stdout.on('data', (chunk: Buffer) => {
+      if ((outBytes += chunk.length) <= maxOutputBytes) out.push(chunk)
+      else proc.kill('SIGKILL')
+    })
+    proc.stderr.on('data', (chunk: Buffer) => {
+      if ((errBytes += chunk.length) <= 16_384) err.push(chunk)
+    })
+    proc.stdin.on('error', () => { /* exit status is authoritative */ })
+    proc.once('error', (error) => {
+      clearTimeout(timer)
+      reject(error)
+    })
+    proc.once('close', (code) => {
+      clearTimeout(timer)
+      resolve({ code: code ?? 1, stdout: Buffer.concat(out).toString('utf8'), stderr: Buffer.concat(err).toString('utf8') })
+    })
+    proc.stdin.end(stdin)
+  })
+}
+
+export class WorkspaceManager {  private readonly broker?: GitBroker
+  private readonly leases = new WorkspaceLeaseRegistry()
+  private readonly leaseContext = new AsyncLocalStorage<ReadonlySet<string>>()
+  /** Worker Git injection is for local tests only and replaces the sandbox launcher. */
+  private readonly workerGit?: WorkerGit
+  private readonly sandboxProbe: boolean = true
 
   constructor(
     private readonly config: ServerConfig,
     private readonly store: StateStore,
     testLocalRemotes?: ReadonlyMap<string, string>,
+    testWorkerGit?: WorkerGit,
   ) {
     if (config.deploymentProfile === 'isolated') {
+      const sandboxed = config.execBackend === 'sandbox'
+      const asBufferResult = (result: GitResult): { code: number; stdout: Buffer; stderr: Buffer } => ({
+        code: result.code, stdout: Buffer.from(result.stdout), stderr: Buffer.from(result.stderr),
+      })
+      const workerGit: WorkerGit = testWorkerGit ?? (sandboxed
+        ? ((checkoutDir, args, stdin, maxOutputBytes, mode = 'rw') => runSandbox({
+          workspaceDir: checkoutDir, workspaceMode: mode, command: '/usr/bin/git', args, stdin, maxOutputBytes,
+        }))
+        // Full-access mode keeps the trusted broker and its pack handoff, but the worker-side
+        // Git invocation runs on the host with a clean environment and no credential.
+        : ((checkoutDir, args, stdin, maxOutputBytes) =>
+          runHostWorkerGit(checkoutDir, args, stdin, maxOutputBytes).then(asBufferResult)))
+      this.workerGit = workerGit
+      this.sandboxProbe = testWorkerGit === undefined && sandboxed
       this.broker = new GitBroker({
         rootDir: path.join(config.dataDir, 'git-broker'), allowedRepos: config.allowedRepos, token: config.githubToken,
-        workerGit: (checkoutDir, args, stdin, maxOutputBytes, mode = 'rw') => runSandbox({
-          workspaceDir: checkoutDir, workspaceMode: mode, command: '/usr/bin/git', args, stdin, maxOutputBytes,
-        }),
+        workerGit,
         testLocalRemotes,
       })
     }
@@ -120,21 +415,78 @@ export class WorkspaceManager {
       const staging = path.join(this.config.dataDir, 'git-broker')
       await fs.mkdir(staging, { recursive: true, mode: 0o700 })
       await fs.access(this.config.workspaceDir, constants.R_OK | constants.W_OK)
-      const probe = await fs.mkdtemp(path.join(this.config.workspaceDir, '.probe-'))
-      try {
-        const result = await runSandbox({ workspaceDir: probe, workspaceMode: 'ro', command: '/usr/bin/true', maxOutputBytes: 1024 })
-        if (result.code !== 0) throw new Error('Workspace sandbox launcher failed its startup check.')
-      } finally {
-        await fs.rmdir(probe)
+      // The probe verifies that bubblewrap can bind the workspace directory. It is skipped only
+      // when a trusted test hook replaced the sandbox launcher.
+      if (this.sandboxProbe) {
+        const probe = await fs.mkdtemp(path.join(this.config.workspaceDir, '.probe-'))
+        try {
+          const result = await runSandbox({ workspaceDir: probe, workspaceMode: 'ro', command: '/usr/bin/true', maxOutputBytes: 1024 })
+          if (result.code !== 0) throw new Error('Workspace sandbox launcher failed its startup check.')
+        } finally {
+          await fs.rmdir(probe)
+        }
       }
     }
   }
 
+  /**
+   * Legacy synchronous exclusive reservation (isolated profile only). Returns a release
+   * function. Prefer `acquireWorkspaceLease(id, 'write')`, which participates in the shared
+   * lease namespace and honours reader/writer ordering.
+   */
   reserveWorkspace(id: string): () => void {
     if (!this.broker) return () => {}
-    if (this.isolatedBusy.has(id)) throw new Error('Workspace has an active operation; retry after it completes.')
-    this.isolatedBusy.add(id)
-    return () => { this.isolatedBusy.delete(id) }
+    const lease = this.leases.tryAcquireWrite(id)
+    if (!lease) throw new Error('Workspace has an active operation; retry after it completes.')
+    return () => lease.release()
+  }
+
+  /** Acquires a read or write lease. Always release it in a `finally`. */
+  acquireWorkspaceLease(
+    id: string,
+    kind: WorkspaceLeaseKind,
+    options: WorkspaceLeaseOptions = {},
+  ): Promise<WorkspaceLease> {
+    if (typeof id !== 'string' || id.length === 0) throw new Error('A workspace id is required for a workspace lease.')
+    if (kind !== 'read' && kind !== 'write') throw new Error('Lease kind must be "read" or "write".')
+    return this.leases.acquire(id, kind, options)
+  }
+
+  /** Non-blocking exclusive acquisition; `null` when the workspace is busy or has waiters. */
+  tryAcquireWorkspaceWriteLease(id: string): WorkspaceLease | null {
+    return this.leases.tryAcquireWrite(id)
+  }
+
+  /** Lease counters, for diagnostics and refusal messages only. */
+  workspaceLeaseInfo(id: string): WorkspaceLeaseInfo {
+    return this.leases.info(id)
+  }
+
+  /**
+   * Runs `fn` under a lease and always releases it, including when `fn` throws.
+   * Nested leases on the same workspace are rejected instead of deadlocking.
+   */
+  async withWorkspaceLease<T>(
+    id: string,
+    kind: WorkspaceLeaseKind,
+    fn: () => Promise<T>,
+    options: WorkspaceLeaseOptions = {},
+  ): Promise<T> {
+    const held = this.leaseContext.getStore()
+    if (held?.has(id)) {
+      throw new Error(
+        `Nested workspace leases are not allowed (workspace "${id}" is already leased by this operation). ` +
+        'Serialize the operations instead of nesting them.',
+      )
+    }
+    const lease = await this.acquireWorkspaceLease(id, kind, options)
+    const next = new Set<string>(held ?? [])
+    next.add(id)
+    try {
+      return await this.leaseContext.run(next, fn)
+    } finally {
+      lease.release()
+    }
   }
 
   async withWorkspaceLock<T>(id: string, fn: () => Promise<T>): Promise<T> {
@@ -272,6 +624,201 @@ export class WorkspaceManager {
     return ws
   }
 
+  /**
+   * Read-only (or explicitly read-write) Git invocation against a workspace checkout.
+   * In the isolated profile this always goes through the sandboxed worker path; the checkout's
+   * `.git` stays untrusted. In development it uses control-plane Git, which is not a boundary.
+   */
+  async runWorkspaceGit(
+    record: WorkspaceRecord,
+    args: readonly string[],
+    opts: { mode?: 'ro' | 'rw'; timeoutMs?: number; maxOutputBytes?: number } = {},
+  ): Promise<GitResult> {
+    const mode = opts.mode ?? 'ro'
+    if (this.workerGit) {
+      const result = await this.workerGit(
+        record.checkoutDir,
+        ['--no-optional-locks', '--no-pager', '-c', 'core.hooksPath=/dev/null', ...args],
+        undefined,
+        opts.maxOutputBytes ?? 128 * 1024,
+        mode,
+      )
+      return { code: result.code, stdout: result.stdout.toString('utf8'), stderr: result.stderr.toString('utf8') }
+    }
+    return runControlGit(['--no-pager', ...(mode === 'ro' ? ['--no-optional-locks'] : []), ...args], {
+      cwd: record.checkoutDir,
+      timeoutMs: opts.timeoutMs ?? 20_000,
+    })
+  }
+
+  /** Branch the workspace is expected to publish to: the trusted assignment when present. */
+  workspaceBranch(record: WorkspaceRecord): string {
+    return record.assignedBranch ?? record.branch
+  }
+
+  /**
+   * Tip of the assigned branch as last seen by the trusted side.
+   * Isolated: the real remote, through the Git broker (network, trusted Git only).
+   * Development: the checkout's own `refs/remotes/origin/<branch>`, which is not authoritative
+   * but is the last published tip this trusted local checkout observed.
+   */
+  async publishedTip(record: WorkspaceRecord): Promise<string | null> {
+    const branch = this.workspaceBranch(record)
+    if (!branch) return null
+    if (this.broker) {
+      return (await this.broker.publishedState({ repository: record.repository, branch })).tip
+    }
+    const result = await this.runWorkspaceGit(record, ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${branch}`])
+    const tip = result.stdout.trim()
+    return result.code === 0 && /^[a-f0-9]{40}$/.test(tip) ? tip : null
+  }
+
+  /**
+   * Whether `commit` is reachable from the published tip of the assigned branch.
+   * Isolated: answered by trusted Git against a fresh clone of the remote, so a tampered worker
+   * repository cannot claim that unpublished commits were published.
+   * Development: answered inside the checkout (there is no untrusted worker in that profile).
+   */
+  async isCommitPublished(
+    record: WorkspaceRecord,
+    commit: string,
+  ): Promise<{ contained: boolean; tip: string | null }> {
+    const branch = this.workspaceBranch(record)
+    if (!branch) return { contained: false, tip: null }
+    if (this.broker) return this.broker.publishedState({ repository: record.repository, branch, commit })
+    const tip = await this.publishedTip(record)
+    if (!tip) return { contained: false, tip: null }
+    if (tip === commit) return { contained: true, tip }
+    const ancestor = await this.runWorkspaceGit(record, ['merge-base', '--is-ancestor', commit, tip])
+    return { contained: ancestor.code === 0, tip }
+  }
+
+  /**
+   * Fast-forwards the checkout to the published assigned branch. Never resets, rebases or
+   * forces: it only moves when the checkout is clean, attached to the assigned branch and the
+   * current HEAD is already contained in the published tip.
+   * The caller must hold a write lease on the workspace.
+   */
+  async syncAssignedBranch(
+    record: WorkspaceRecord,
+    opts: { timeoutMs?: number } = {},
+  ): Promise<{
+    updated: boolean
+    upToDate: boolean
+    reason?: string
+    branch: string
+    headCommit: string | null
+    remoteTip: string | null
+  }> {
+    const branch = this.workspaceBranch(record)
+    if (!branch) {
+      return {
+        updated: false, upToDate: false, reason: 'The workspace has no assigned branch.',
+        branch: '', headCommit: null, remoteTip: null,
+      }
+    }
+    if (this.broker) {
+      const result = await this.broker.fastForward({
+        repository: record.repository, checkoutDir: record.checkoutDir, assignedBranch: branch,
+      })
+      return { ...result, branch }
+    }
+    return this.syncWithControlGit(record, branch, opts.timeoutMs ?? 120_000)
+  }
+
+  /** Development-only sync path: control-plane fetch plus a strict `merge --ff-only`. */
+  private async syncWithControlGit(
+    record: WorkspaceRecord,
+    branch: string,
+    timeoutMs: number,
+  ): Promise<{
+    updated: boolean
+    upToDate: boolean
+    reason?: string
+    branch: string
+    headCommit: string | null
+    remoteTip: string | null
+  }> {
+    const cwd = record.checkoutDir
+    const git = (args: string[], githubToken?: string): Promise<GitResult> =>
+      runControlGit(args, { cwd, timeoutMs, githubToken })
+
+    const branchRes = await git(['rev-parse', '--abbrev-ref', 'HEAD'])
+    const currentBranch = branchRes.stdout.trim()
+    if (branchRes.code !== 0) {
+      return { updated: false, upToDate: false, reason: 'The checkout branch could not be read.', branch, headCommit: null, remoteTip: null }
+    }
+    if (currentBranch !== branch) {
+      return {
+        updated: false, upToDate: false, branch, headCommit: null, remoteTip: null,
+        reason: `The checkout is on "${currentBranch}", not the assigned branch "${branch}".`,
+      }
+    }
+    const statusRes = await git(['status', '--porcelain=v1', '--untracked-files=normal'])
+    if (statusRes.code !== 0) {
+      return { updated: false, upToDate: false, reason: 'Git status could not be read.', branch, headCommit: null, remoteTip: null }
+    }
+    const headRes = await git(['rev-parse', 'HEAD'])
+    const headCommit = headRes.stdout.trim() || null
+    if (statusRes.stdout.trim().length > 0) {
+      return {
+        updated: false, upToDate: false, reason: 'The working tree has uncommitted or untracked changes.',
+        branch, headCommit, remoteTip: null,
+      }
+    }
+    if (!headCommit || !/^[a-f0-9]{40}$/.test(headCommit)) {
+      return { updated: false, upToDate: false, reason: 'HEAD is not a full commit ID.', branch, headCommit, remoteTip: null }
+    }
+
+    const remoteRes = await git(['remote', 'get-url', 'origin'])
+    const remoteUrl = remoteRes.stdout.trim()
+    if (remoteRes.code !== 0 || !remoteUrl) {
+      return { updated: false, upToDate: false, reason: 'The checkout has no "origin" remote.', branch, headCommit, remoteTip: null }
+    }
+    const token = remoteUrl.startsWith('https://') ? this.config.githubToken : ''
+    const fetched = await git(['fetch', '--no-tags', '--quiet', 'origin', `+refs/heads/${branch}:refs/remotes/origin/${branch}`], token)
+    if (fetched.code !== 0) {
+      return {
+        updated: false, upToDate: false, branch, headCommit, remoteTip: null,
+        reason: `git fetch failed (exit ${fetched.code}); the published state could not be verified.`,
+      }
+    }
+    const tipRes = await git(['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${branch}`])
+    const remoteTip = tipRes.code === 0 ? tipRes.stdout.trim() : null
+    if (!remoteTip || !/^[a-f0-9]{40}$/.test(remoteTip)) {
+      return {
+        updated: false, upToDate: false, branch, headCommit, remoteTip: null,
+        reason: 'The assigned branch does not exist on the remote yet.',
+      }
+    }
+    if (remoteTip === headCommit) {
+      return { updated: false, upToDate: true, reason: 'The checkout is already at the published tip.', branch, headCommit, remoteTip }
+    }
+    const ancestor = await git(['merge-base', '--is-ancestor', headCommit, remoteTip])
+    if (ancestor.code !== 0) {
+      return {
+        updated: false, upToDate: false, branch, headCommit, remoteTip,
+        reason: 'The checkout has local commits that are not on the published branch; refusing to reset, rebase or force.',
+      }
+    }
+    const merged = await git(['merge', '--ff-only', '--no-edit', '--quiet', remoteTip])
+    if (merged.code !== 0) {
+      return {
+        updated: false, upToDate: false, branch, headCommit, remoteTip,
+        reason: `git merge --ff-only failed (exit ${merged.code}).`,
+      }
+    }
+    const afterRes = await git(['rev-parse', 'HEAD'])
+    const after = afterRes.stdout.trim()
+    if (after !== remoteTip) {
+      return {
+        updated: false, upToDate: false, branch, headCommit: after || headCommit, remoteTip,
+        reason: 'The fast-forward did not reach the published tip.',
+      }
+    }
+    return { updated: true, upToDate: false, branch, headCommit: after, remoteTip }
+  }
+
   async getWorkspaceStatus(workspaceId: string, principal?: string): Promise<{
     workspace: WorkspaceRecord
     currentBranch: string
@@ -282,21 +829,14 @@ export class WorkspaceManager {
     recentCommits: string
   }> {
     const ws = await this.requireWorkspace(workspaceId, principal)
-    const git = async (args: string[]): Promise<GitResult> => {
-      if (!this.broker) return runControlGit(args, { cwd: ws.checkoutDir })
-      const { code, stdout, stderr } = await runSandbox({
-        workspaceDir: ws.checkoutDir, workspaceMode: 'ro', command: '/usr/bin/git',
-        args: ['--no-optional-locks', '--no-pager', '-c', 'core.hooksPath=/dev/null', ...args],
-        maxOutputBytes: 64 * 1024, timeoutMs: 10_000,
-      })
-      return { code, stdout: stdout.toString('utf8'), stderr: stderr.toString('utf8') }
-    }
+    const git = (args: string[]): Promise<GitResult> =>
+      this.runWorkspaceGit(ws, args, { maxOutputBytes: 64 * 1024, timeoutMs: 10_000 })
     return this.withWorkspaceLock(ws.id, async () => {
       const branchRes = await git(['rev-parse', '--abbrev-ref', 'HEAD'])
       const headRes = await git(['rev-parse', '--short', 'HEAD'])
       const statusRes = await git(['status', '--porcelain=v1'])
       const logRes = await git(['log', '--oneline', '-n', '5'])
-      if (this.broker && [branchRes, headRes, statusRes, logRes].some(result => result.code !== 0)) {
+      if (this.workerGit && [branchRes, headRes, statusRes, logRes].some(result => result.code !== 0)) {
         throw new Error('Cannot read Git status from this workspace')
       }
       const currentBranch = branchRes.stdout.trim()

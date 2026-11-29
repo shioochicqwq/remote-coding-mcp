@@ -1,0 +1,234 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { CliError, currentGid, currentUid } from './util.js'
+
+export const DEFAULT_PREFIX = '/opt/remote-coding-mcp'
+export const DEFAULT_ETC = '/etc/remote-coding-mcp'
+export const DEFAULT_VAR = '/var/lib/remote-coding-mcp-isolated'
+export const DEFAULT_UNIT = 'remote-coding-mcp-isolated'
+export const DEFAULT_UNIT_DIR = '/etc/systemd/system'
+export const SERVICE_USER = 'remote-coding-mcp'
+export const GITHUB_REPOSITORY = 'shioochicqwq/remote-coding-mcp'
+
+export interface Layout {
+  /** Install root of this CLI (contains package.json, dist/, deploy/). */
+  root: string
+  version: string
+  prefix: string
+  etc: string
+  varRoot: string
+  dataDir: string
+  workspaceDir: string
+  releasesDir: string
+  currentLink: string
+  unitDir: string
+  unitName: string
+  unitFile: string
+  envFile: string
+  ownerPasswordFile: string
+  githubTokenFile: string
+  clientsDir: string
+  clientSecretsDir: string
+  stateFile: string
+}
+
+export interface LayoutInput {
+  prefix?: string
+  etc?: string
+  varRoot?: string
+  data?: string
+  unitDir?: string
+  unitName?: string
+}
+
+const SYSTEM_ROOTS = ['/etc', '/opt', '/var', '/usr', '/srv', '/root', '/boot', '/snap']
+
+export function assertSafePath(target: string, label: string): string {
+  if (!target.startsWith('/')) throw new CliError(`${label} must be an absolute path, got "${target}".`)
+  const normalised = path.posix.normalize(target)
+  if (normalised !== target || target === '/') {
+    throw new CliError(`${label} must be a normalised absolute path without a trailing slash, got "${target}".`)
+  }
+  const segments = target.split('/').filter(Boolean)
+  if (segments.length < 2) {
+    throw new CliError(`Refusing to use ${label} "${target}": refusing a top-level directory.`)
+  }
+  return target
+}
+
+export function isSystemPath(target: string): boolean {
+  return SYSTEM_ROOTS.some((root) => target === root || target.startsWith(`${root}/`))
+}
+
+export function locateRoot(env: NodeJS.ProcessEnv = process.env): string {
+  const override = env.RCM_CLI_ROOT
+  if (override) {
+    const resolved = path.resolve(override)
+    if (readPackageVersion(resolved) !== null) return resolved
+  }
+  const here = path.dirname(fileURLToPath(import.meta.url))
+  return path.resolve(here, '../../..')
+}
+
+export function readPackageVersion(dir: string): string | null {
+  try {
+    const raw = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8')) as { version?: unknown }
+    return typeof raw.version === 'string' ? raw.version : null
+  } catch {
+    return null
+  }
+}
+
+export function resolveLayout(input: LayoutInput = {}, env: NodeJS.ProcessEnv = process.env): Layout {
+  const root = locateRoot(env)
+  const prefix = assertSafePath(input.prefix ?? env.RCM_PREFIX ?? DEFAULT_PREFIX, '--prefix')
+  const etc = assertSafePath(input.etc ?? env.RCM_ETC ?? DEFAULT_ETC, '--etc')
+  const varRoot = assertSafePath(input.varRoot ?? env.RCM_VAR ?? DEFAULT_VAR, '--var')
+  const dataDir = assertSafePath(input.data ?? env.RCM_DATA ?? path.join(varRoot, 'control'), '--data')
+  const workspaceDir = assertSafePath(env.RCM_WORKSPACE_DIR ?? path.join(varRoot, 'workspaces'), 'workspace directory')
+  const unitDir = assertSafePath(input.unitDir ?? env.RCM_UNIT_DIR ?? DEFAULT_UNIT_DIR, 'systemd unit directory')
+  const unitName = input.unitName ?? env.RCM_UNIT ?? DEFAULT_UNIT
+  if (!/^[A-Za-z0-9_.@-]+$/.test(unitName)) throw new CliError(`Invalid unit name "${unitName}".`)
+  return {
+    root,
+    version: readPackageVersion(root) ?? '0.0.0-unknown',
+    prefix,
+    etc,
+    varRoot,
+    dataDir,
+    workspaceDir,
+    releasesDir: path.join(prefix, 'releases'),
+    currentLink: path.join(prefix, 'isolated-current'),
+    unitDir,
+    unitName,
+    unitFile: path.join(unitDir, `${unitName}.service`),
+    envFile: path.join(etc, 'isolated.env'),
+    ownerPasswordFile: path.join(etc, 'isolated-owner-password'),
+    githubTokenFile: path.join(etc, 'github-token'),
+    clientsDir: path.join(etc, 'clients'),
+    clientSecretsDir: path.join(etc, 'client-secrets'),
+    stateFile: path.join(dataDir, 'state', 'workspaces.json'),
+  }
+}
+
+export function needsRoot(layout: Layout, installService: boolean): boolean {
+  // The unit directory is only written when the service is installed; --no-service
+  // preparation in custom paths must not require root just for /etc/systemd/system.
+  return (
+    installService ||
+    isSystemPath(layout.prefix) ||
+    isSystemPath(layout.etc) ||
+    isSystemPath(layout.varRoot) ||
+    isSystemPath(layout.dataDir) ||
+    isSystemPath(layout.workspaceDir)
+  )
+}
+
+export function currentUserIdentity(): { uid: number; gid: number } {
+  return { uid: currentUid(), gid: currentGid() }
+}
+
+export function parseEnvText(text: string | null): Record<string, string> {
+  const values: Record<string, string> = {}
+  if (!text) return values
+  for (const rawLine of text.split('\n')) {
+    const line = rawLine.trim()
+    if (!line || line.startsWith('#')) continue
+    const equals = line.indexOf('=')
+    if (equals <= 0) continue
+    const key = line.slice(0, equals).trim()
+    let value = line.slice(equals + 1).trim()
+    if (value.length >= 2) {
+      const first = value[0]
+      const last = value[value.length - 1]
+      if ((first === '"' && last === '"') || (first === "'" && last === "'")) value = value.slice(1, -1)
+    }
+    values[key] = value
+  }
+  return values
+}
+
+export function readEnvFile(target: string): Record<string, string> {
+  try {
+    return parseEnvText(fs.readFileSync(target, 'utf8'))
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return {}
+    throw error
+  }
+}
+
+export const MANAGED_ENV_KEYS = [
+  'DEPLOYMENT_PROFILE',
+  'EXEC_BACKEND',
+  'ALLOW_UNSANDBOXED_EXEC',
+  'AUTH_MODE',
+  'HOST',
+  'PORT',
+  'PUBLIC_BASE_URL',
+  'OAUTH_CLIENT_REGISTRY',
+  'ALLOWED_REPOS',
+  'DATA_DIR',
+  'WORKSPACE_DIR',
+] as const
+
+/** Update only the keys rcm owns; keep operator additions and never duplicate keys. */
+export function mergeEnvText(
+  existingText: string | null,
+  desired: Record<string, string>,
+  removeKeys: readonly string[] = [],
+): { text: string; changedKeys: string[] } {
+  const existing = parseEnvText(existingText)
+  const managed = new Set<string>([...Object.keys(desired), ...removeKeys])
+  const changedKeys = [
+    ...Object.keys(desired).filter((key) => existing[key] !== desired[key]),
+    ...removeKeys.filter((key) => Object.hasOwn(existing, key)),
+  ]
+  const kept: string[] = []
+  const seen = new Set<string>()
+  for (const rawLine of (existingText ?? '').split('\n')) {
+    const line = rawLine.trim()
+    if (!line || line.startsWith('#')) continue
+    const equals = line.indexOf('=')
+    if (equals <= 0) continue
+    const key = line.slice(0, equals).trim()
+    if (managed.has(key) || seen.has(key)) continue
+    seen.add(key)
+    kept.push(line)
+  }
+  const lines = [
+    '# Managed by "rcm setup". Re-running setup updates the keys below and preserves local additions.',
+    ...Object.entries(desired).map(([key, value]) => `${key}=${value}`),
+    ...(kept.length > 0 ? ['', '# local additions', ...kept] : []),
+  ]
+  return { text: `${lines.join('\n')}\n`, changedKeys }
+}
+
+export function isReleaseLayout(layout: Layout): boolean {
+  const resolvedRoot = fs.existsSync(layout.root) ? fs.realpathSync(layout.root) : layout.root
+  const releases = fs.existsSync(layout.releasesDir) ? fs.realpathSync(layout.releasesDir) : layout.releasesDir
+  if (resolvedRoot.startsWith(`${releases}${path.sep}`)) return true
+  const current = fs.existsSync(layout.currentLink) ? fs.realpathSync(layout.currentLink) : null
+  return current !== null && current === resolvedRoot
+}
+
+export function installedVersion(layout: Layout): string | null {
+  const fromCurrent = readPackageVersion(layout.currentLink)
+  if (fromCurrent) return fromCurrent
+  return readPackageVersion(layout.root)
+}
+
+export function isMountPoint(target: string): boolean {
+  const resolved = fs.existsSync(target) ? fs.realpathSync(target) : target
+  try {
+    const mounts = fs.readFileSync('/proc/self/mounts', 'utf8')
+    return mounts.split('\n').some((line) => {
+      const fields = line.split(' ')
+      if (fields.length < 2) return false
+      const mountPoint = fields[1].replace(/\\040/g, ' ')
+      return mountPoint === resolved
+    })
+  } catch {
+    return false
+  }
+}

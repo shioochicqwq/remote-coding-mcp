@@ -6,6 +6,13 @@ async function main() {
     const { runClientCommand } = await import('./auth/client-cli.js')
     return runClientCommand(process.argv.slice(3))
   }
+  if (process.argv[2] === 'workspace') {
+    // Control-plane maintenance subcommand. It never starts the HTTP server and never calls
+    // into MCP; safe by default (destructive actions require --yes).
+    const { runWorkspaceCommand } = await import('./workspace/lifecycle.js')
+    process.exitCode = await runWorkspaceCommand(process.argv.slice(3))
+    return
+  }
   const config = loadConfig()
   if (process.argv.includes('--preview') && config.deploymentProfile !== 'preview') {
     throw new Error('The preview entry point requires DEPLOYMENT_PROFILE=preview.')

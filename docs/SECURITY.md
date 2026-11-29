@@ -35,3 +35,56 @@ The initial revision of this server ran `exec` in the control-plane process's id
 Fixed in this repository: unsandboxed execution, credentialed push from worker metadata, pre-authentication body parsing, prefix-based redirect matching, unverified client secrets, ignored scopes, plaintext token storage, unbounded reads/greps/logs, and the mismatched build entry point.
 
 Deferred by design: multi-tenant object-level authorization beyond per-client isolation, incremental Git baselines for very large repositories, dependency installation inside the sandbox, and per-request attestation of the OAuth client.
+
+## Clarifications for 0.2.0
+
+This section is additive. It records new boundaries introduced after the review above; the review itself and its residual risks still apply.
+
+### Package registry egress (`exec` with `network: 'dependencies'`)
+
+The sandbox network namespace is still unshared, and the default path is still "no network". A new per-call option lets one `exec` opt into a restricted egress path:
+
+- The control plane listens on a per-job UNIX socket at `<DATA_DIR>/egress/<job_id>.sock` (directory `0700`, socket `0600`, outside every workspace) and mounts it read-only at `/runtime/egress.sock`.
+- An in-sandbox launcher starts a loopback-only bridge on `127.0.0.1:8899` and forwards connections to that socket. If the bridge cannot start, the command is never run.
+- The control-plane proxy accepts only `CONNECT host:443` and absolute-URL plain HTTP on port 80, resolves DNS itself, and refuses any resolved address in loopback, private, link-local, CGNAT, unique-local, multicast, reserved, documentation, or IPv4-mapped ranges.
+- The allowlist is exact-hostname or label-boundary subdomain matching. Defaults: `registry.npmjs.org`, `registry.yarnpkg.com`, `pypi.org`, `files.pythonhosted.org`. `DEPENDENCY_ALLOW_HOSTS` replaces the list; an empty value disables the mode; an invalid entry fails startup.
+- TLS is never terminated: the proxy is a raw byte pipe, so the client still verifies the registry certificate.
+- Per-job limits: 256 MiB transferred, 256 connections, 32 concurrent connections, 30 s connect timeout, 120 s idle timeout. Diagnostics carry hostnames only, never paths.
+
+What this does not change: there is no general internet access, no GitHub access, and no host networking; the proxy is not reachable from the sandbox except through the mounted socket. What it does introduce:
+
+- **Exfiltration channel.** A hostile client with `mcp:write` can already run commands; with this option it can send arbitrary bytes to an allowlisted registry host or one of its subdomains (for example as a request path or a package upload). The allowlist narrows the destination but does not eliminate covert exfiltration. Treat write-scoped clients as able to reach those hosts.
+- **Validation is partial.** npm install has been exercised end to end. The PyPI hosts are allowlisted and TLS-reachable, but pip is not installed or tested in this release. Do not treat Python dependency installation as validated.
+
+### Full access mode
+
+`rcm setup --full-access` writes `EXEC_BACKEND=local` and `ALLOW_UNSANDBOXED_EXEC=1`. This is an explicit decision to remove the execution boundary documented in "Boundaries" item 1:
+
+- Commands and file tools run as the `remote-coding-mcp` service user on the host network, with the workspace volume writable.
+- OAuth, per-client workspace ownership, the OAuth client registry, and the trusted Git broker remain enforced. The credential separation and the broker's object handoff still apply.
+- Kernel-level isolation, the private network namespace, the read-only system mounts, and the sandbox resource limits do not apply.
+- The service refuses `EXEC_BACKEND=local` without `ALLOW_UNSANDBOXED_EXEC=1`; the pair is required and is never inferred. `rcm setup --sandboxed` removes the flag again.
+- `rcm doctor` reports this as `WARN`, not `PASS`: a clean doctor result does not mean the host is sandboxed.
+
+This mode is for a trusted single-operator host where the sandbox cannot run. It is not equivalent to the isolated profile, and the blast-radius claim in the review above does not hold under it.
+
+### `exec` working directory
+
+`cwd` is resolved with `realpath` against the checkout before any process starts. Absolute paths, `.`/`..` segments, backslashes, missing paths, non-directories, and symlink escapes are rejected. In the sandbox it becomes `--chdir /workspace/<cwd>`; it cannot move execution outside the mounted checkout.
+
+### Workspace leases and operator commands
+
+- Each workspace has one lease namespace: concurrent readers, one exclusive writer for a job, publish, sync, or purge. Leases are FIFO, non-reentrant, time out after 60 seconds, and are released on error. A second writer is refused rather than queued indefinitely.
+- `rcm workspace clean` is a host-local operator command. It reads the control-plane state directly, refuses checkouts outside `WORKSPACE_DIR` and symbolic links, refuses a dirty tree unless `--force`, and now also refuses any workspace with a running job (even under `--force`).
+- `node dist/src/index.js workspace ...` is the control-plane lifecycle path. It additionally requires a clean tree and a HEAD contained in the published assigned branch before deleting, prunes job logs, and never deletes a workspace with a running job.
+- Neither command authenticates callers: they are operator tools, like `oauth-client`, and assume host access as the service user or root. Do not expose them as network services.
+
+### Verification scope for this release
+
+- Protocol-level verification: OAuth discovery, PKCE exchange, refresh and revocation, 18 tools, `TextContent`-only output, static schemas with annotations, anonymous `401`, `GET /mcp` `405`, and the isolated workspace workflow.
+- Not verified by automated tests: a live Gemini app connection against Google's production flow, writes to a real GitHub remote, very large repositories, Windows/macOS hosts, Docker Compose, and pip-based dependency installation.
+- Start with one read-only tool call (`list_workspaces`) from the real client before enabling write workflows.
+
+### Update to the deferred list
+
+Dependency installation inside the sandbox is no longer wholly deferred: the opt-in registry-proxy path above provides a restricted form of it. Incremental Git baselines for very large repositories and per-request attestation of the OAuth client remain deferred.

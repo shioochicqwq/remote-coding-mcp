@@ -19,7 +19,7 @@ export const SERVER_INSTRUCTIONS = [
   'Reuse a workspace with list_workspaces or create one with open_workspace. Use its workspace_id for local tools.',
   'Use grep to locate code, read to inspect it, batch_edit for exact changes, and write for new files.',
   'Use exec for tests and local Git. Poll job_status with the returned job_id and next_cursor; let an active job finish before editing its workspace.',
-  'The deployed sandbox has no network or GitHub credentials. Dependencies must already be available.',
+  'The sandbox has no general network or GitHub credentials. For dependency installation only, exec accepts network="dependencies" to reach package registries; otherwise preinstall dependencies.',
   'Use push_branch to publish commits from the assigned branch, and github_* for GitHub API operations.',
 ].join(' ')
 
@@ -95,8 +95,9 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
   }
   async function fileOperation(workspaceId: string, input: WorkspaceFileOperation): Promise<string> {
     const ws = await deps.workspaces.requireWorkspace(workspaceId, access.principal)
-    if (deps.config.deploymentProfile === 'isolated') return deps.workspaces.withWorkspaceLock(ws.id,
-      () => runWorkspaceFileOperation(ws.checkoutDir, input))
+    if (deps.config.deploymentProfile === 'isolated' && deps.config.execBackend === 'sandbox') {
+      return deps.workspaces.withWorkspaceLock(ws.id, () => runWorkspaceFileOperation(ws.checkoutDir, input))
+    }
     const operation = { ...input, workspaceRoot: ws.checkoutDir }
     switch (operation.kind) {
       case 'read': return readWorkspaceFile(operation)
@@ -388,10 +389,22 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
     {
       title: 'Execute Command',
       description:
-        'Run a shell command in the workspace. No network in production. If still running, poll job_status with job_id and next_cursor.',
+        'Run a shell command in the workspace (optionally in cwd, a relative subdirectory). No network by default. ' +
+        'network="dependencies" permits package installs through an allowlisted proxy that can only reach package registries: ' +
+        'it never reaches the general internet, GitHub, or arbitrary hosts. If still running, poll job_status with job_id and next_cursor.',
       inputSchema: {
         workspace_id: z.string().min(1).describe('Target workspace ID.'),
         command: z.string().min(1).describe('Shell command to run in the workspace root (e.g., npm test, git diff).'),
+        cwd: z
+          .string()
+          .min(1)
+          .max(4096)
+          .optional()
+          .describe('Optional working directory relative to the workspace root. It must already exist inside the workspace; absolute paths, "..", symlink escapes and non-directories are rejected. Defaults to the workspace root.'),
+        network: z
+          .enum(['off', 'dependencies'])
+          .optional()
+          .describe('Network mode (default "off"). "dependencies" requires the isolated profile and only allows package-registry hosts (npm/PyPI) through a per-job proxy; it never provides general internet or GitHub access.'),
         timeout_ms: z.number().int().min(1000).max(1800000).optional().describe('Optional execution timeout in milliseconds.'),
         sync_wait_ms: z.number().int().min(50).max(30000).optional().describe('Initial wait in ms (default 3000). Does not stop the job.'),
         max_output_bytes: z.number().int().min(512).max(262144).optional().describe('Limit this output page in bytes, up to the server cap.'),
@@ -408,6 +421,8 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
         const res = await deps.jobs.execCommand({
           workspaceId: args.workspace_id,
           command: args.command,
+          cwd: args.cwd,
+          network: args.network,
           timeoutMs: args.timeout_ms,
           syncWaitMs: args.sync_wait_ms,
           maxBytes: args.max_output_bytes,

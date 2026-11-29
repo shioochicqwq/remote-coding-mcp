@@ -3,6 +3,7 @@ name: ci
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
 
@@ -38,3 +39,35 @@ jobs:
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
       - run: npm ci --ignore-scripts
       - run: RCM_TEST_BWRAP=1 npm test
+
+  package:
+    # Verifies the release tarball builds, contains no forbidden files, and the CLI runs from it.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - run: sudo apt-get install -y --no-install-recommends ripgrep git
+      - run: npm ci --ignore-scripts
+      - name: Build release artifact
+        run: |
+          version=$(node -p "require('./package.json').version")
+          bash scripts/build-release.sh --version "$version"
+          ls -l release-artifacts
+      - name: Verify artifact
+        run: |
+          set -euo pipefail
+          version=$(node -p "require('./package.json').version")
+          tarball="release-artifacts/remote-coding-mcp-$version-linux-x64.tar.gz"
+          sha256sum --check release-artifacts/SHA256SUMS
+          tar -tzf "$tarball" | grep -qx './bin/rcm.mjs'
+          tar -tzf "$tarball" | grep -Eqx './(README\.md|LICENSE)'
+          if tar -tzf "$tarball" | grep -Eq '(^|/)\.env$|github-token|owner-password|(^|/)\.git/'; then
+            echo "forbidden file in artifact" >&2; exit 1
+          fi
+          mkdir -p /tmp/rcm-package
+          tar -xzf "$tarball" -C /tmp/rcm-package --strip-components=1
+          node /tmp/rcm-package/bin/rcm.mjs version
