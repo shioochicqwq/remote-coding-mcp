@@ -59,7 +59,7 @@ curl -fsS https://mcp.example.com/healthz
 
 如果向导里跳过了 systemd 安装，`rcm` 不会被链接、也没有单元可启动：重新运行 `sudo rcm setup` 并选择安装；已安装但停过服务则用 `sudo rcm start`（已运行时是空操作）。
 
-`/healthz` 应返回 `deployment_profile: isolated`、`exec_backend: sandbox`。`rcm doctor` 逐项检查运行时版本、沙箱实测、配置、权限、systemd、端口、存储、GitHub 凭证、OAuth 登记目录、OAuth 端点与公网 TLS；任一项 `FAIL` 时退出码非零。
+`/healthz` 应返回 `deployment_profile: isolated`、`exec_backend: sandbox`、`isolation: sandbox`。`rcm doctor` 逐项检查运行时版本、沙箱实测、配置、权限、systemd、端口、存储、GitHub 凭证、OAuth 登记目录、OAuth 端点与公网 TLS；任一项 `FAIL` 时退出码非零。
 
 ### 域名与 HTTPS
 
@@ -172,7 +172,7 @@ sudo -u remote-coding-mcp env \
 
 - **GitHub 凭证风险**：控制面持有 GitHub token，能推送到 `ALLOWED_REPOS` 允许范围内的任务分支，也能读写 issue / PR。任何被批准的客户端都继承这份权限。请用最小权限的 token，撤销不再使用的客户端。凭证以 systemd credential 注入，不进沙箱、不进 `.git/config`、不进工具输出。
 - **网络**：沙箱默认没有网络。`exec` 的 `network: 'dependencies'` 需要每次调用显式开启，只经由受控代理放行默认的 npm/Yarn 与 PyPI 包登记源，不放行 GitHub 或一般互联网，也不启用宿主网络；沙箱的网络命名空间始终是隔离的。目前 npm 已验证，PyPI 主机在允许列表里但 pip 未验证。
-- **完全访问模式（危险，非默认）**：`sudo rcm setup --full-access` 会关闭 `bubblewrap`，命令以服务用户身份、带宿主网络运行；OAuth、按客户端的工作区归属和可信 Git 发布仍然生效，但内核级隔离没有了。它需要显式确认，`rcm doctor` 只会给出 `WARN`，绝不等于通过；恢复隔离用 `sudo rcm setup --sandboxed`。
+- **完全访问模式（危险，非默认）**：`sudo rcm setup --full-access` 会关闭 `bubblewrap`，命令、文件工具和工作区侧 Git 都以服务用户身份、带宿主网络运行；OAuth、按客户端的工作区归属和可信 Git 发布仍然生效，但内核级隔离没有了。它需要显式确认，`rcm doctor` 只会给出 `WARN`，绝不等于通过；恢复隔离用 `sudo rcm setup --sandboxed`。
 - **平台**：只支持 Linux。Windows / macOS 宿主上的隔离模式不支持；Docker Compose 是实验性的；旧的 `podman` 后端不作为隔离方案。
 - **规模**：Git 对象交换上限 32 MiB / 10 万对象；超大仓库需要预置基线，目前未实现。
 - **资源**：最多 2 个并发作业，单作业 30 分钟上限，每个作业保留 2 MiB 日志。

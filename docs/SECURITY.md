@@ -88,3 +88,7 @@ This mode is for a trusted single-operator host where the sandbox cannot run. It
 ### Update to the deferred list
 
 Dependency installation inside the sandbox is no longer wholly deferred: the opt-in registry-proxy path above provides a restricted form of it. Incremental Git baselines for very large repositories and per-request attestation of the OAuth client remain deferred.
+
+### Auditing which mode is running
+
+`GET /healthz` reports `deployment_profile`, `exec_backend`, and `isolation` (`sandbox` or `none`) alongside the version. `rcm status` and `rcm doctor` read the same env file and surface the isolation state; `rcm update` refuses to keep an update whose restarted service reports a different `exec_backend` than the one configured. Use these fields, not the presence of a unit file, to decide whether a host is actually sandboxed.

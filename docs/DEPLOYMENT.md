@@ -182,7 +182,7 @@ sudo systemctl enable --now remote-coding-mcp-isolated.service
 curl -fsS http://127.0.0.1:3101/healthz
 ```
 
-The health response must report `deployment_profile: isolated` and `exec_backend: sandbox`. Startup fails if the sandbox probe cannot run, so a healthy `/healthz` proves the launcher works before any client connects.
+The health response must report `deployment_profile: isolated`, `exec_backend: sandbox`, and `isolation: sandbox`. Startup fails if the sandbox probe cannot run, so a healthy `/healthz` proves the launcher works before any client connects.
 
 ```bash
 sudo journalctl -u remote-coding-mcp-isolated -f
@@ -223,7 +223,7 @@ Notes:
 
 ## 8. Full access mode (opt-in, dangerous)
 
-This mode exists for a trusted, single-operator machine where the sandbox cannot run. It is never the default.
+This mode exists for a trusted, single-operator machine where the sandbox cannot run. It is never the default. `bubblewrap` is not required while it is active; the sandbox probe is skipped and the sandbox check becomes a `WARN`, but you need `bubblewrap` again to restore sandboxed mode.
 
 ```bash
 sudo rcm setup --full-access
@@ -232,10 +232,10 @@ sudo rcm setup --sandboxed
 ```
 
 - It writes `EXEC_BACKEND=local` and `ALLOW_UNSANDBOXED_EXEC=1` into `isolated.env`. OAuth, per-client workspace ownership, the OAuth client registry, and the trusted Git broker all remain in force.
-- Commands and file tools run as the `remote-coding-mcp` service user with the host network and no namespace isolation. A compromised client can reach anything that user can reach; the workspace volume is no longer a kernel boundary.
+- Commands, file tools, and the broker's worker-side Git run as the `remote-coding-mcp` service user with the host network and no namespace isolation. The broker-side object validation and the single-ref push are unchanged. A compromised client can reach anything that user can reach; the workspace volume is no longer a kernel boundary.
 - Enabling it requires explicit confirmation. In non-interactive runs you must also pass `--yes`, otherwise setup refuses with `Enabling --full-access requires explicit confirmation.`
 - `rcm doctor` reports the sandbox check as `WARN` (`full access: the bubblewrap sandbox is disabled ...`) and the configuration check as `WARN`. Doctor exit status stays zero when nothing else fails, so **a green doctor does not mean the host is sandboxed**.
-- `rcm status` prints `isolation: none (full access)  (WARNING: no bubblewrap sandbox)`.
+- `rcm status` prints `isolation: none (full access)  (WARNING: no bubblewrap sandbox)`, and `/healthz` reports `exec_backend: local` with `isolation: none`.
 - Re-running `rcm setup` without either flag preserves the recorded mode. `rcm update` never rewrites `isolated.env`, and it fails and rolls back if the restarted service reports a different `exec_backend`.
 
 Do not enable this on a shared or internet-facing host. It is not a supported substitute for the sandbox.

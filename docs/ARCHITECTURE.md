@@ -75,7 +75,7 @@ exec ──▶ gate: pending + running < MAX_CONCURRENT_JOBS
 
 ## Git object handoff
 
-The broker never reads the worker's Git configuration, refs, object directory, or remote.
+The broker never reads the worker's Git configuration, refs, object directory, or remote. In full-access mode the worker-side Git commands run on the host under a fixed clean environment instead of inside `bubblewrap`; the broker-side validation and the single-ref push are identical.
 
 **Clone / `open_workspace`**
 

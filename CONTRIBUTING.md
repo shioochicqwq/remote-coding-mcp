@@ -40,7 +40,7 @@ node bin/rcm.mjs setup --non-interactive --no-service \
   --port 3101 --public-url http://127.0.0.1:3101 --repos demo/repo
 ```
 
-Every management command accepts the same `--prefix/--etc/--var/--data/--unit-name` flags, or `RCM_PREFIX`, `RCM_ETC`, `RCM_VAR`, `RCM_DATA`, `RCM_CLI_ROOT`, `RCM_UNIT_DIR` and `RCM_UNIT` from the environment. Point them at the same throwaway layout when exercising `status`, `client`, `workspace` or `uninstall`.
+Every management command accepts the same `--prefix/--etc/--var/--data/--unit-name` flags, or `RCM_PREFIX`, `RCM_ETC`, `RCM_VAR`, `RCM_DATA`, `RCM_WORKSPACE_DIR`, `RCM_CLI_ROOT`, `RCM_UNIT_DIR`, `RCM_UNIT` and `RCM_BIN_DIR` from the environment. Point them at the same throwaway layout when exercising `status`, `client`, `workspace` or `uninstall`.
 
 - `setup --no-service` writes configuration and directories but creates no service user, unit or running process. Use it for every local experiment, and delete the throwaway `<etc>` directory afterwards: if a GitHub credential is available (file, `GITHUB_TOKEN`, or `gh auth token`), setup copies it into `<etc>/github-token` with mode `0600`.
 - `--non-interactive` requires `--port`, `--public-url` and `--repos`; interactive mode requires a TTY.

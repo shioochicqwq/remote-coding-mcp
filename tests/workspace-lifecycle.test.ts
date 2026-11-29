@@ -4,7 +4,8 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import test, { type TestContext } from 'node:test'
-import { setTimeout as delay } from 'node:timers/promises'
+// Keep a ref'd timer: node:timers/promises timers do not hold the event loop open on CI.
+const delay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
 import { loadConfig, type ServerConfig } from '../src/config.js'
 import { WorkspaceManager } from '../src/workspace/manager.js'
 import { StateStore, type JobRecord, type JobStatus, type WorkspaceRecord } from '../src/workspace/store.js'

@@ -62,7 +62,7 @@ jobs:
           set -euo pipefail
           version=$(node -p "require('./package.json').version")
           tarball="release-artifacts/remote-coding-mcp-$version-linux-x64.tar.gz"
-          sha256sum --check release-artifacts/SHA256SUMS
+          (cd release-artifacts && sha256sum --check SHA256SUMS)
           tar -tzf "$tarball" | grep -qx './bin/rcm.mjs'
           tar -tzf "$tarball" | grep -Eqx './(README\.md|LICENSE)'
           if tar -tzf "$tarball" | grep -Eq '(^|/)\.env$|github-token|owner-password|(^|/)\.git/'; then

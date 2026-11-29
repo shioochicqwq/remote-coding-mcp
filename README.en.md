@@ -59,7 +59,7 @@ curl -fsS https://mcp.example.com/healthz
 
 If the wizard skipped the systemd install, no unit exists and `rcm` is not linked: re-run `sudo rcm setup` and choose to install. If it is installed but stopped, run `sudo rcm start` (a no-op when already running).
 
-`/healthz` should report `deployment_profile: isolated` and `exec_backend: sandbox`. `rcm doctor` checks runtime versions, a live sandbox probe, configuration, permissions, systemd, the port, storage, the GitHub credential, the OAuth registry, the OAuth endpoints and public TLS; any `FAIL` makes it exit non-zero.
+`/healthz` should report `deployment_profile: isolated`, `exec_backend: sandbox`, and `isolation: sandbox`. `rcm doctor` checks runtime versions, a live sandbox probe, configuration, permissions, systemd, the port, storage, the GitHub credential, the OAuth registry, the OAuth endpoints and public TLS; any `FAIL` makes it exit non-zero.
 
 ### Domain and HTTPS
 
@@ -172,7 +172,7 @@ The same entry point also has `workspace list`, `workspace purge <workspace-id> 
 
 - **GitHub credential risk**: the control plane holds a GitHub token that can push to task branches and read or write issues and pull requests within `ALLOWED_REPOS`. Every approved client inherits that access. Use a least-privilege token and revoke clients you no longer use. The credential arrives as a systemd credential and never reaches the sandbox, `.git/config`, or a tool response.
 - **Network**: the sandbox has no network by default. `exec` with `network: 'dependencies'` is opt-in per call and only reaches the default npm/Yarn and PyPI package registry hosts through a controlled proxy; it never allows GitHub, the general internet, or the host network, and the sandbox network namespace stays unshared. npm is verified; the PyPI hosts are allowlisted but pip is untested.
-- **Full access mode (dangerous, not the default)**: `sudo rcm setup --full-access` disables `bubblewrap`, so commands run as the service user with host network access. OAuth, per-client workspace ownership, and the trusted Git publisher remain, but kernel-level isolation is gone. It requires explicit confirmation, `rcm doctor` reports it as `WARN` and never as a pass, and `sudo rcm setup --sandboxed` restores isolation.
+- **Full access mode (dangerous, not the default)**: `sudo rcm setup --full-access` disables `bubblewrap`, so commands, file tools, and worker-side Git all run as the service user with host network access. OAuth, per-client workspace ownership, and the trusted Git publisher remain, but kernel-level isolation is gone. It requires explicit confirmation, `rcm doctor` reports it as `WARN` and never as a pass, and `sudo rcm setup --sandboxed` restores isolation.
 - **Platform**: Linux only. Windows and macOS hosts are not supported for isolated mode; Docker Compose is experimental; the legacy `podman` backend is not an isolation mechanism for this server.
 - **Scale**: Git object handoff is capped at 32 MiB and 100,000 objects; very large repositories need a pre-seeded baseline, which is not implemented.
 - **Resources**: up to 2 concurrent jobs, a 30-minute job ceiling, and a 2 MiB retained log per job.

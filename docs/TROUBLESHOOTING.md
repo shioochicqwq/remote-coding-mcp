@@ -149,11 +149,12 @@ sudo rcm doctor --json    # public-url check
 sudo grep -E '^(EXEC_BACKEND|ALLOW_UNSANDBOXED_EXEC)=' /etc/remote-coding-mcp/isolated.env
 sudo rcm status
 sudo rcm doctor
+curl -fsS http://127.0.0.1:3101/healthz    # full access: exec_backend=local, isolation=none
 ```
 
 - `EXEC_BACKEND=local` with `ALLOW_UNSANDBOXED_EXEC=1` means every command runs as the service user with the host network. This is the opt-in full-access mode; `doctor` prints `[WARN] bubblewrap sandbox probe: full access: the bubblewrap sandbox is disabled ...` and `[WARN] service configuration: isolation: none (full access) ...`.
 - `EXEC_BACKEND=local` **without** `ALLOW_UNSANDBOXED_EXEC=1` is rejected at startup as ambiguous (`FAIL` in `configuration`).
-- Restore isolation with `sudo rcm setup --sandboxed`, then confirm `/healthz` reports `exec_backend: sandbox` and `doctor` passes the `sandbox` check.
+- Restore isolation with `sudo rcm setup --sandboxed`, then confirm `/healthz` reports `exec_backend: sandbox` / `isolation: sandbox` and `doctor` passes the `sandbox` check (this needs a working `bubblewrap`).
 - Do not run this mode on a shared or internet-facing host; it removes the kernel boundary, not just a label.
 
 ## MCP compatibility
