@@ -1,0 +1,31 @@
+# Cloudflare Tunnel example for a host without a public IP.
+#
+# cloudflared makes an outbound connection to Cloudflare, so no inbound port,
+# port forwarding, or public address is required. TLS terminates at Cloudflare.
+#
+# Install:
+#   cloudflared tunnel login
+#   cloudflared tunnel create remote-coding-mcp
+#   cloudflared tunnel route dns remote-coding-mcp mcp.example.com
+#   sudo install -d -m 0700 /etc/cloudflared
+#   sudo install -m 0600 ~/.cloudflared/<tunnel-id>.json /etc/cloudflared/<tunnel-id>.json
+#   sudo install -m 0600 cloudflared.yml /etc/cloudflared/config.yml
+#   sudo cloudflared service install
+#
+# Keep the backend on loopback. Do not put Cloudflare Access in front of /mcp or
+# the OAuth endpoints: MCP clients are not browsers and will break.
+
+tunnel: <tunnel-id>
+credentials-file: /etc/cloudflared/<tunnel-id>.json
+
+ingress:
+  - hostname: mcp.example.com
+    service: http://127.0.0.1:3101
+    originRequest:
+      # Preserve the public hostname for OAuth issuer and redirect checks.
+      httpHostHeader: mcp.example.com
+      connectTimeout: 10s
+      # MCP calls return quickly, but long tool calls must stay under Cloudflare's
+      # 100-second proxied-request limit. Use exec/job_status for long work.
+      keepAliveConnections: 16
+  - service: http_status:404

@@ -105,9 +105,36 @@ The health response must report `deployment_profile: isolated` and `exec_backend
 
 ## 6. Ingress
 
-Terminate TLS for one hostname and proxy to `127.0.0.1:3101` with flushing enabled. See `deploy/Caddyfile.example`. Keep the backend loopback-only, overwrite `X-Real-IP` at the proxy, and do not put a browser challenge in front of `/mcp` or the OAuth endpoints.
+Two supported shapes. Keep the backend loopback-only in both.
+
+### Reverse proxy with your own certificate
+
+Terminate TLS for one hostname and proxy to `127.0.0.1:3101` with flushing enabled. See `deploy/Caddyfile.example`. Overwrite `X-Real-IP` at the proxy, and do not put a browser challenge in front of `/mcp` or the OAuth endpoints.
 
 Certificate renewal: `deploy/renew-mcp-certificate.sh` takes the hostname as its first argument or `RCM_DOMAIN`, renews with the DNS-01 hook, validates the new certificate, reloads the proxy, and restores the previous certificate if the reload or health check fails.
+
+### Cloudflare Tunnel (no public IP or inbound port)
+
+`cloudflared` connects outbound to Cloudflare, so a host behind NAT works without port forwarding and TLS terminates at the edge.
+
+```bash
+cloudflared tunnel login
+cloudflared tunnel create remote-coding-mcp
+cloudflared tunnel route dns remote-coding-mcp mcp.example.com
+sudo install -d -m 0700 /etc/cloudflared
+sudo install -m 0600 ~/.cloudflared/<tunnel-id>.json /etc/cloudflared/<tunnel-id>.json
+sudo install -m 0600 deploy/cloudflared.example.yml /etc/cloudflared/config.yml
+# edit tunnel id, hostname and the 127.0.0.1:3101 origin
+sudo cloudflared service install
+```
+
+Notes:
+
+- `PUBLIC_BASE_URL` stays the public HTTPS origin; `Host` is passed through by `httpHostHeader`.
+- Cloudflare sets `CF-Connecting-IP`; the service trusts it (and `X-Real-IP`) only when the peer is loopback. No local proxy is needed.
+- Do **not** add Cloudflare Access or a browser challenge to `/mcp` or the OAuth endpoints.
+- Cloudflare caps proxied requests at 100 seconds. Keep individual MCP calls short and use `exec` + `job_status` for long work.
+- No certificate renewal timer is needed with a tunnel; skip section 6's certificate steps and the `remote-coding-mcp-certificate-renew.*` units.
 
 ## 7. OAuth client
 

@@ -26,7 +26,7 @@ The initial revision of this server ran `exec` in the control-plane process's id
 - The sandbox shares the host kernel. It is strong isolation, not a virtual machine. Keep the host patched, and keep the service user unprivileged.
 - A compromised control plane has the GitHub credential. That is inherent to a self-hosted server with push access; restrict the credential to the repositories you intend to expose.
 - Tokens are read from disk on each verification without a per-request cache, which bounds memory but costs I/O.
-- Enrollment rate limiting is per-process and in-memory. Behind a proxy it trusts one hop of `X-Real-IP`; deploy behind a proxy you control.
+- Enrollment rate limiting is per-process and in-memory. It accepts a client address from a loopback peer only (`X-Real-IP` or `CF-Connecting-IP`), so a local proxy or `cloudflared` must be the sole loopback client; anything else talking to the port can appear as any address.
 - The Chrome-based check covers only the cross-origin redirect of the legacy consent form. A live Gemini client flow is not covered by automated tests.
 - Binary files can be scanned by `grep`; control characters are escaped, but content from binary files may still be surprising.
 

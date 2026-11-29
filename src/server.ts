@@ -62,10 +62,13 @@ export async function startRemoteCodingServer(config: ServerConfig, options: {
   const enrollmentBuckets = new Map<string, { count: number; expires: number }>()
   function permitEnrollment(req: IncomingMessage): boolean {
     if (config.deploymentProfile !== 'isolated') return true
-    const forwarded = req.headers['x-real-ip']
+    // Only a loopback peer may supply the client address: a local proxy, or cloudflared
+    // (which sets CF-Connecting-IP rather than X-Real-IP).
     const peer = req.socket.remoteAddress ?? ''
-    const ip = (peer === '127.0.0.1' || peer === '::1') && typeof forwarded === 'string' && isIP(forwarded)
-      ? forwarded : peer
+    const loopbackPeer = peer === '127.0.0.1' || peer === '::1'
+    const forwarded = [req.headers['x-real-ip'], req.headers['cf-connecting-ip']]
+      .find((value): value is string => typeof value === 'string' && isIP(value) !== 0)
+    const ip = loopbackPeer && forwarded ? forwarded : peer
     const now = Date.now()
     if (enrollmentBuckets.size >= 512) {
       for (const [k, bucket] of enrollmentBuckets) if (bucket.expires <= now) enrollmentBuckets.delete(k)
