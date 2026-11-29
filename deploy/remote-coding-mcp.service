@@ -1,0 +1,26 @@
+[Unit]
+Description=Remote Coding MCP Server (v0.1)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=remote-coding-mcp
+Group=remote-coding-mcp
+WorkingDirectory=/opt/remote-coding-mcp
+EnvironmentFile=/etc/remote-coding-mcp/env
+ExecStart=/usr/bin/node /opt/remote-coding-mcp/dist/index.js
+Restart=on-failure
+RestartSec=3
+
+# Hardening (dedicated user, isolated from other services on dev-sg)
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/remote-coding-mcp
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,16 @@
+# Independent subdomain for Remote Coding MCP (do NOT modify existing production sites).
+# Note: Sharing a domain with an anonymous project (e.g., SchoolFree) exposes public DNS/CT-log
+# linkage. Use a separate personal infrastructure domain if anonymity separation is required.
+# Do NOT apply PoW / Anubis / JS challenge / 5-second shield to this subdomain.
+
+mcp.example.com {
+    encode zstd gzip
+
+    # Ensure Streamable HTTP & OAuth endpoints pass through without buffering or caching.
+    reverse_proxy 127.0.0.1:3100 {
+        flush_interval -1
+        header_up Host {host}
+        header_up X-Forwarded-Proto {scheme}
+        header_up X-Forwarded-For {remote_host}
+    }
+}

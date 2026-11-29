@@ -1,0 +1,29 @@
+name: remote-coding-mcp
+
+services:
+  remote-coding-mcp:
+    build:
+      context: ..
+      dockerfile: deploy/Containerfile
+    image: remote-coding-mcp:0.1.0
+    restart: unless-stopped
+    env_file:
+      - ../.env
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "3100"
+      DATA_DIR: /var/lib/remote-coding-mcp
+    ports:
+      - "127.0.0.1:3100:3100"
+    volumes:
+      - /var/lib/remote-coding-mcp:/var/lib/remote-coding-mcp:rw
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=128m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 1536m
+    cpus: "2.0"
