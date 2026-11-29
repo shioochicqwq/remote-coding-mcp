@@ -2,30 +2,14 @@
 
 [中文](README.md) | [English](README.en.md)
 
-一个自托管的 [Model Context Protocol](https://modelcontextprotocol.io) 服务，让 AI 客户端——Gemini 自定义应用 / Connected Apps、Gemini Enterprise，或任何支持 OAuth 的 MCP 客户端——获得**持久化的远程编码工作区**，代码托管在 GitHub。
-
-你只和模型对话；模型通过这个服务读代码、改代码、跑测试、发布分支。工作区跨会话、跨服务重启保留。
+一个自托管的 MCP.服务，让 AI 客户端——Gemini 自定义应用或任何支持 OAuth 的 MCP 客户端——获得**持久化的远程编码工作区** 并包含操作 gh 的功能。
 
 - **18 个工具**：工作区生命周期、有界文件读写、带后台作业的 shell 执行，以及一套 GitHub 控制面。
-- **执行隔离**：命令、文件操作、工作区 Git 都跑在 `bubblewrap` 沙箱里——独立网络命名空间、拿不到 GitHub 凭据、只挂载当前工作区。
+- **执行隔离**：命令、文件操作、工作区 Git 都跑在 `bubblewrap` 沙箱里。
 - **凭证与执行分离**：clone 和 push 由可信 Git 发布组件完成，不信任工作区可写的 Git 元数据；只能快进推送服务分配的任务分支。
 - **自带 OAuth 客户端**：管理员在服务器上创建 client ID/secret；生产配置不暴露公开注册端点。
 
-> **这个服务能改代码、推分支。** 批准一个 OAuth 客户端，等价于把配置凭据对应的 GitHub 权限交给它。暴露公网前请先读[安全模型](#安全模型)。
-
-## 安全模型
-
-| 边界 | 行为 |
-|---|---|
-| 传输 | 后端只监听回环地址；HTTPS 由反向代理或 Cloudflare Tunnel 终结，证书按主机名签发。 |
-| 认证 | OAuth 2.1 授权码 + PKCE（`S256`），机密客户端（`client_secret_basic` 或 `client_secret_post`）。旧模式需一次性所有者批准；生产模式使用预置客户端登记表。 |
-| 授权主体 | OAuth 客户端登记即主体。工作区和作业只对创建它们的客户端可见。 |
-| 执行 | `bubblewrap` 用户/PID/IPC/UTS/cgroup 命名空间、无网络、只读系统运行时、有大小上限的 `/tmp` 与 `/dev/shm`、`no-new-privileges`、丢弃全部 capability、限制文件描述符和 core。 |
-| Git | 工作区只导出有大小上限的对象包；可信发布端用它自己的干净 Git 配置导入并校验，再把捕获的提交推到且仅推到一个分配分支。禁止强推、保护分支、tag 和子模块。 |
-| 机密 | GitHub 凭据以 systemd credential 注入，只在控制面与发布端的单次凭据传输子进程中使用，永不进入沙箱或 `.git/config`。OAuth 客户端密钥只保存 SHA-256 散列。 |
-| 影响范围 | 拥有 `mcp:write` 的获批客户端可在工作区内执行任意命令、修改文件、向分配分支推送，受下方限额约束；它不能从沙箱访问宿主机网络，也读不到控制面状态。 |
-
-Google/Gemini 的回调白名单和 PKCE 证明的是 OAuth 流程的性质，不是持有 Bearer token 的进程身份。请保管好 token，并及时撤销不再使用的客户端。
+> **** 批准一个 OAuth 客户端，等价于把配置凭据对应的 GitHub 权限交给它。
 
 ## 工具
 
@@ -38,6 +22,16 @@ Google/Gemini 的回调白名单和 PKCE 证明的是 OAuth 流程的性质，�
 **GitHub API** — `github_list_repos`、`github_list_issues`、`github_get_issue`、`github_create_issue`、`github_comment_issue`、`github_list_prs`、`github_create_pr`、`github_ci_status`
 
 所有响应都是 MCP `TextContent`；schema 静态、扁平，并带显式 `annotations`。`read` / `grep` 返回可续读游标；`exec` / `job_status` 把作业状态和分页输出分开。
+
+## Runtime 契约
+
+| 工具 | 续读方式 |
+|---|---|
+| `read` | `next_offset_line` + `next_offset_byte` → `offset_line` + `offset_byte`。字节偏移位于首个请求行的 UTF-8 字节内。 |
+| `grep` | `next_offset_matches` → `offset_matches`，同一查询、工作区未变。`literal=true` 走定长串匹配，否则是 ripgrep 正则。 |
+| `batch_edit` | 精确字面替换，单次最多 32 条、单文件 4 MiB。任一失败则零写入，并返回 `error_code` / `edit_number`。 |
+| `write` | 默认新建；覆盖必须显式 `overwrite=true`。 |
+| `exec` / `job_status` | `sync_wait_ms` 控制首次等待，`max_output_bytes` 限制单页大小。用 `cursor=next_cursor` 续读。`has_more` 表示还有保留输出未读完；`output_capped` 表示超过 2 MiB 日志上限、有字节被丢弃。 |
 
 ## 环境要求
 
@@ -109,18 +103,6 @@ cloudflared tunnel route dns remote-coding-mcp mcp.example.com
 - 代理请求有 100 秒上限，长任务请用 `exec` + `job_status`，不要在单次调用里阻塞。
 - 改用 Tunnel 后不再需要证书续期 timer。
 
-## Runtime 契约
-
-复制游标，不要猜偏移。
-
-| 工具 | 续读方式 |
-|---|---|
-| `read` | `next_offset_line` + `next_offset_byte` → `offset_line` + `offset_byte`。字节偏移位于首个请求行的 UTF-8 字节内。 |
-| `grep` | `next_offset_matches` → `offset_matches`，同一查询、工作区未变。`literal=true` 走定长串匹配，否则是 ripgrep 正则。 |
-| `batch_edit` | 精确字面替换，单次最多 32 条、单文件 4 MiB。任一失败则零写入，并返回 `error_code` / `edit_number`。 |
-| `write` | 默认新建；覆盖必须显式 `overwrite=true`。 |
-| `exec` / `job_status` | `sync_wait_ms` 控制首次等待，`max_output_bytes` 限制单页大小。用 `cursor=next_cursor` 续读。`has_more` 表示还有保留输出未读完；`output_capped` 表示超过 2 MiB 日志上限、有字节被丢弃。 |
-
 ## 限制与非目标
 
 - 沙箱**没有网络**。依赖要在镜像或发布阶段预装，不要在工具调用里安装。
@@ -131,18 +113,3 @@ cloudflared tunnel route dns remote-coding-mcp mcp.example.com
 - 旧 `podman` 后端不作为本服务的隔离方案。
 - 不支持 Windows/macOS 宿主上的隔离模式。
 
-## 验证状态
-
-在 Linux + Node 24.22.3 + bubblewrap 0.12 上验证：22 项自动化测试（含真实沙箱编码往返、本地 Git 发布端）、HTTP/MCP 兼容检查，以及 Chromium 下授权表单跨源跳转检查。CI 在 `ubuntu-24.04` 上跑两套：常规测试和启用 `RCM_TEST_BWRAP=1` 的沙箱测试。
-
-未覆盖：真实的公网部署、真实 Gemini/自定义应用对 Google 生产流程的连接、对真实 GitHub 远端的写入，以及超大仓库。
-
-设计与残留风险见 [`docs/SECURITY.md`](docs/SECURITY.md)；复用的既有实现见 [`docs/REUSE-DECISION.md`](docs/REUSE-DECISION.md)。
-
-## 安全报告
-
-请通过 GitHub Security Advisories 私下报告漏洞，不要开公开 issue。见 [`SECURITY.md`](SECURITY.md)。
-
-## 许可
-
-MIT，见 [`LICENSE`](LICENSE)。
