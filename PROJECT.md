@@ -36,3 +36,14 @@
 
 - 全历史扫描未发现令牌或私钥；基础设施标识只出现在未推送的本地提交中。重写该提交并删除主机专用部署记录、主机名文件，其余内容改为通用示例。
 - 新增 `LICENSE`、`SECURITY.md`、`CONTRIBUTING.md`、`docs/DEPLOYMENT.md`、`docs/SECURITY.md` 与 CI 工作流；README 改为面向使用者的说明并前置安全模型。
+
+## 2026-11-29 — 0.2.0：安装器、CLI、受控依赖网络、工作区生命周期
+
+- 新增 `rcm` 管理 CLI 与一键安装器：交互/非交互 setup、start/stop/status/logs/doctor/update/uninstall、client 与 workspace 管理；发布产物带 SHA256SUMS/MANIFEST，安装器校验后才解包。
+- 受控依赖网络：`exec` 可选 `network: "dependencies"`，经每个作业独立的 unix socket 代理，只放行 npm/PyPI 等登记域名；沙箱仍无宿主网络、无凭证。实测在沙箱内完成真实 `npm install`。
+- `exec` 新增 `cwd`；工作区租约区分只读与独占写，读操作可并发；租约超时保持事件循环，修复 Node 22 下测试挂起。
+- 工作区生命周期：用量统计、先预览后清理、purge、作业日志裁剪、经可信 Git 的安全快进同步；默认拒绝删除有未提交/未发布内容或运行中作业的工作区。
+- 完整访问模式（`ALLOW_UNSANDBOXED_EXEC=1`，CLI `--full-access`）：保留 OAuth、主体隔离与 Git 发布边界，仅去掉 bubblewrap；doctor 固定 WARN，绝不作为默认。
+- 文档按路线图重排为中英双语 README、TROUBLESHOOTING、ARCHITECTURE，并更新 DEPLOYMENT/SECURITY/CONTRIBUTING；CI 增加发布包构建与内容校验。
+- 验证：60 项自动化测试（含真实沙箱编码往返、真实 npm 依赖安装、Git 发布到本地裸仓库、生命周期与租约）、MCP 协议检查、Chromium 授权回跳检查；CI 在 Node 22 上通过 test/sandbox/package 三个任务。`rcm doctor` 对线上实例 11 项检查 0 失败 1 警告（磁盘余量）。
+- 发布 v0.2.0 及三个产物，仓库改为公开。未执行：干净特权主机上的 systemd 全量安装、pip/Python 依赖实测、对真实 GitHub 远端的写入。
