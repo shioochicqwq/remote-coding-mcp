@@ -1,0 +1,146 @@
+import fs from 'node:fs/promises'
+import path from 'node:path'
+import { atomicWriteText, withFileMutationQueue } from '../runtime/pareto-edit.js'
+
+export interface WorkspaceRecord {
+  id: string
+  repository: string
+  baseCommit: string
+  baseRef: string
+  branch: string
+  task: string
+  checkoutDir: string
+  createdAt: number
+  updatedAt: number
+}
+
+export type JobStatus =
+  | 'running'
+  | 'succeeded'
+  | 'failed'
+  | 'timed_out'
+  | 'cancelled'
+  | 'interrupted'
+
+export interface JobRecord {
+  id: string
+  workspaceId: string
+  command: string
+  status: JobStatus
+  exitCode: number | null
+  signal: string | null
+  logPath: string
+  startedAt: number
+  endedAt: number | null
+  pid: number | null
+  containerName: string | null
+}
+
+export class StateStore {
+  private readonly stateDir: string
+  private readonly workspacesFile: string
+  private readonly jobsFile: string
+  private readonly workspaceLocks = new Map<string, Promise<unknown>>()
+
+  constructor(dataDir: string) {
+    this.stateDir = path.join(dataDir, 'state')
+    this.workspacesFile = path.join(this.stateDir, 'workspaces.json')
+    this.jobsFile = path.join(this.stateDir, 'jobs.json')
+  }
+
+  async init(): Promise<void> {
+    await fs.mkdir(this.stateDir, { recursive: true })
+  }
+
+  withWorkspaceLock<T>(workspaceId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.workspaceLocks.get(workspaceId) ?? Promise.resolve()
+    const next = prev.then(fn, fn)
+    const cleanup = next.then(
+      () => {
+        if (this.workspaceLocks.get(workspaceId) === cleanup) {
+          this.workspaceLocks.delete(workspaceId)
+        }
+      },
+      () => {
+        if (this.workspaceLocks.get(workspaceId) === cleanup) {
+          this.workspaceLocks.delete(workspaceId)
+        }
+      },
+    )
+    this.workspaceLocks.set(workspaceId, cleanup)
+    return next
+  }
+
+  private async readJsonMap<T>(filePath: string): Promise<Record<string, T>> {
+    try {
+      const raw = await fs.readFile(filePath, 'utf8')
+      const parsed = JSON.parse(raw)
+      return parsed && typeof parsed === 'object' ? (parsed as Record<string, T>) : {}
+    } catch (err: unknown) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return {}
+      throw err
+    }
+  }
+
+  private async writeJsonMap<T>(filePath: string, data: Record<string, T>): Promise<void> {
+    await withFileMutationQueue(filePath, async () => {
+      await atomicWriteText(filePath, JSON.stringify(data, null, 2) + '\n')
+    })
+  }
+
+  async listWorkspaces(): Promise<WorkspaceRecord[]> {
+    const map = await this.readJsonMap<WorkspaceRecord>(this.workspacesFile)
+    return Object.values(map).sort((a, b) => b.updatedAt - a.updatedAt)
+  }
+
+  async getWorkspace(id: string): Promise<WorkspaceRecord | null> {
+    const map = await this.readJsonMap<WorkspaceRecord>(this.workspacesFile)
+    return map[id] ?? null
+  }
+
+  async saveWorkspace(record: WorkspaceRecord): Promise<void> {
+    await withFileMutationQueue(this.workspacesFile, async () => {
+      const map = await this.readJsonMap<WorkspaceRecord>(this.workspacesFile)
+      map[record.id] = record
+      await atomicWriteText(this.workspacesFile, JSON.stringify(map, null, 2) + '\n')
+    })
+  }
+
+  async listJobs(workspaceId?: string): Promise<JobRecord[]> {
+    const map = await this.readJsonMap<JobRecord>(this.jobsFile)
+    const all = Object.values(map).sort((a, b) => b.startedAt - a.startedAt)
+    return workspaceId ? all.filter((j) => j.workspaceId === workspaceId) : all
+  }
+
+  async getJob(id: string): Promise<JobRecord | null> {
+    const map = await this.readJsonMap<JobRecord>(this.jobsFile)
+    return map[id] ?? null
+  }
+
+  async saveJob(record: JobRecord): Promise<void> {
+    await withFileMutationQueue(this.jobsFile, async () => {
+      const map = await this.readJsonMap<JobRecord>(this.jobsFile)
+      map[record.id] = record
+      await atomicWriteText(this.jobsFile, JSON.stringify(map, null, 2) + '\n')
+    })
+  }
+
+  async markRunningJobsInterrupted(): Promise<number> {
+    let count = 0
+    await withFileMutationQueue(this.jobsFile, async () => {
+      const map = await this.readJsonMap<JobRecord>(this.jobsFile)
+      const now = Date.now()
+      for (const job of Object.values(map)) {
+        if (job.status === 'running') {
+          job.status = 'interrupted'
+          job.endedAt = now
+          count += 1
+        }
+      }
+      if (count > 0) {
+        await atomicWriteText(this.jobsFile, JSON.stringify(map, null, 2) + '\n')
+      }
+    })
+    return count
+  }
+}
