@@ -10,6 +10,7 @@ import { isInitializeRequest, isJSONRPCRequest } from '@modelcontextprotocol/sdk
 import { OAuthService } from './auth/oauth.js'
 import { assertSafeStartup, SERVICE_VERSION, type ServerConfig } from './config.js'
 import { GitHubClient } from './github/client.js'
+import { MODEL_BROKER_MODELS, ModelBrokerClient } from './net/model-broker.js'
 import { createMcpServer } from './protocol/server.js'
 import { JobManager } from './runtime/job-manager.js'
 import type { RuntimeProviderId } from './runtime/provider.js'
@@ -60,6 +61,9 @@ export async function startRemoteCodingServer(config: ServerConfig, options: {
   const jobs = new JobManager(config, store, workspaces)
   const interruptedCount = await jobs.init()
   const runtimes = new RuntimePool(config, store, workspaces)
+  const modelBroker = config.modelBrokerSocket && config.authMode === 'oauth21' && config.deploymentProfile !== 'preview'
+    ? new ModelBrokerClient(config.modelBrokerSocket)
+    : undefined
   const SESSION_TTL_MS = 12 * 60 * 60 * 1000
   const MAX_SESSIONS = 512
   interface HarnessSession {
@@ -133,7 +137,12 @@ export async function startRemoteCodingServer(config: ServerConfig, options: {
     return true
   }
 
+  let closing = false
+  const rejectDuringShutdown = (res: ServerResponse) => {
+    res.writeHead(503, { Connection: 'close', 'Cache-Control': 'no-store' }).end()
+  }
   const handleHttp = async (req: IncomingMessage, res: ServerResponse) => {
+    if (closing) return rejectDuringShutdown(res)
     try {
       if (!req.url?.startsWith('/') || req.url.startsWith('//') || req.url.startsWith('/\\')) {
         res.writeHead(400, { Connection: 'close' }).end()
@@ -160,6 +169,7 @@ export async function startRemoteCodingServer(config: ServerConfig, options: {
             runtime_tool_mode: config.runtimeToolMode,
             enabled_runtime_providers: runtimes.enabledProviderIds(),
             allow_image_content: config.allowImageContent,
+            ...(modelBroker ? { model_broker_models: MODEL_BROKER_MODELS } : {}),
             interrupted_recovered_on_boot: interruptedCount,
           }),
         )
@@ -236,6 +246,7 @@ export async function startRemoteCodingServer(config: ServerConfig, options: {
           return
         }
 
+        if (closing) return rejectDuringShutdown(res)
         const initializeRequest = isJSONRPCRequest(body) && isInitializeRequest(body) ? body : undefined
         const now = performance.now()
         if (sessionId !== undefined && session) {
@@ -287,7 +298,7 @@ export async function startRemoteCodingServer(config: ServerConfig, options: {
         // stateless transports after the outer ownership check, so each sees the current catalog.
         const issueSession = !staticProvider && sessionId === undefined && initializeRequest !== undefined
         const mcpServer = createMcpServer(
-          { config, store, workspaces, jobs, github, runtimes, activeProvider: requestedProvider, sessionId, onMountHarness },
+          { config, store, workspaces, jobs, github, runtimes, modelBroker, activeProvider: requestedProvider, sessionId, onMountHarness },
           access,
         )
         const transport = new StreamableHTTPServerTransport({
@@ -308,6 +319,7 @@ export async function startRemoteCodingServer(config: ServerConfig, options: {
           void transport.close()
           void mcpServer.close()
         })
+        if (closing) return rejectDuringShutdown(res)
         await transport.handleRequest(req, res, body)
         return
       }
@@ -342,6 +354,7 @@ export async function startRemoteCodingServer(config: ServerConfig, options: {
   const localHost = config.host.includes(':') && !config.host.startsWith('[') ? `[${config.host}]` : config.host
   const baseUrl = `http://${localHost}:${actualPort}`
 
+  let closePromise: Promise<void> | undefined
   return {
     httpServer,
     port: actualPort,
@@ -350,10 +363,13 @@ export async function startRemoteCodingServer(config: ServerConfig, options: {
     workspaces,
     jobs,
     oauth,
-    close: async () => {
-      await jobs.shutdown()
-      await runtimes.shutdown()
-      await new Promise<void>((resolve) => httpServer.close(() => resolve()))
+    close: () => {
+      if (closePromise) return closePromise
+      closing = true
+      const drained = new Promise<void>((resolve) => httpServer.close(() => resolve()))
+      modelBroker?.close()
+      closePromise = Promise.all([drained, jobs.shutdown(), runtimes.shutdown()]).then(() => {})
+      return closePromise
     },
   }
 }
