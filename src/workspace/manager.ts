@@ -387,7 +387,7 @@ export class WorkspaceManager {  private readonly broker?: GitBroker
   constructor(
     private readonly config: ServerConfig,
     private readonly store: StateStore,
-    testLocalRemotes?: ReadonlyMap<string, string>,
+    private readonly testLocalRemotes?: ReadonlyMap<string, string>,
     testWorkerGit?: WorkerGit,
   ) {
     if (config.deploymentProfile === 'isolated') {
@@ -562,7 +562,7 @@ export class WorkspaceManager {  private readonly broker?: GitBroker
     }
 
     // Development/trusted local mode only. Remote URL never contains embedded credentials
-    const cloneUrl = input.remoteUrlOverride ?? `https://github.com/${repo}.git`
+    const cloneUrl = input.remoteUrlOverride ?? this.testLocalRemotes?.get(repo) ?? `https://github.com/${repo}.git`
     const useToken = cloneUrl.startsWith('https://') ? this.config.githubToken : ''
 
     const cloneArgs = ['clone', cloneUrl, checkoutDir]

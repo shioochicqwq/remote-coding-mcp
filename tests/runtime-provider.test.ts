@@ -487,3 +487,216 @@ test(
     }
   },
 )
+
+test(
+  'subagent auto-assignment and per-session dynamic harness mounting on a single /mcp endpoint',
+  { skip: (!piTestPath || !codexTestPath) ? 'set RCM_TEST_PI_PATH and RCM_TEST_CODEX_PATH to run auto-assign session mount E2E' : false },
+  async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'rcm-auto-mount-'))
+    const bare = await createSeedBareRepo(tmp)
+    const srv = await startRemoteCodingServer(
+      loadConfig({
+        host: '127.0.0.1',
+        port: 0,
+        dataDir: path.join(tmp, 'data'),
+        workspaceDir: path.join(tmp, 'workspaces'),
+        allowedRepos: ['demo/auto'],
+        authMode: 'none',
+        deploymentProfile: 'development',
+        execBackend: 'local',
+        runtimeProvider: 'native',
+        runtimeInstallPaths: { pi: piTestPath!, codex: codexTestPath! },
+      }),
+      { testLocalRemotes: new Map([['demo/auto', bare]]) },
+    )
+
+    try {
+      const initSession = async () => {
+        const res = await fetch(`${srv.baseUrl}/mcp`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'initialize',
+            params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'subagent', version: '1.0.0' } },
+          }),
+        })
+        assert.equal(res.status, 200)
+        const sid = res.headers.get('mcp-session-id')
+        assert.ok(sid && sid.startsWith('rcm_sess_'), `expected Mcp-Session-Id header, got ${sid}`)
+        return sid
+      }
+
+      const rpcSession = async (sid: string, method: string, params: Record<string, unknown>) => {
+        const res = await fetch(`${srv.baseUrl}/mcp`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json, text/event-stream',
+            'Mcp-Session-Id': sid,
+          },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+        })
+        assert.equal(res.status, 200)
+        return { body: (await res.json()) as any, activeHarness: res.headers.get('x-rcm-active-harness') }
+      }
+
+      // 3 subagents initialize separate sessions on the exact same /mcp URL
+      const s1 = await initSession()
+      const s2 = await initSession()
+      const s3 = await initSession()
+
+      // Each calls open_workspace(runtime_provider="auto") -> distributed across native, pi, codex & auto-mounted
+      const o1 = await rpcSession(s1, 'tools/call', { name: 'open_workspace', arguments: { repository: 'demo/auto', task: 'sub1', runtime_provider: 'auto' } })
+      const o2 = await rpcSession(s2, 'tools/call', { name: 'open_workspace', arguments: { repository: 'demo/auto', task: 'sub2', runtime_provider: 'auto' } })
+      const o3 = await rpcSession(s3, 'tools/call', { name: 'open_workspace', arguments: { repository: 'demo/auto', task: 'sub3', runtime_provider: 'auto' } })
+
+      const w1 = JSON.parse(o1.body.result.content[0].text)
+      const w2 = JSON.parse(o2.body.result.content[0].text)
+      const w3 = JSON.parse(o3.body.result.content[0].text)
+
+      assert.deepEqual([w1.runtime_provider, w2.runtime_provider, w3.runtime_provider], ['native', 'pi', 'codex'])
+      assert.equal(w1.auto_assigned, true)
+      assert.equal(w2.auto_assigned, true)
+      assert.equal(w3.auto_assigned, true)
+      assert.equal(w1.mounted_to_session, true)
+      assert.equal(w2.mounted_to_session, true)
+      assert.equal(w3.mounted_to_session, true)
+      assert.equal(w1.catalog_switched, false)
+      assert.equal(w2.catalog_switched, true)
+      assert.equal(w3.catalog_switched, true)
+
+      // Subsequent tools/list on /mcp serves ONLY each session's mounted harness catalog
+      const l1 = await rpcSession(s1, 'tools/list', {})
+      const l2 = await rpcSession(s2, 'tools/list', {})
+      const l3 = await rpcSession(s3, 'tools/list', {})
+      assert.equal(l1.activeHarness, 'native')
+      assert.equal(l2.activeHarness, 'pi')
+      assert.equal(l3.activeHarness, 'codex')
+
+      const n1 = (l1.body.result.tools as Array<{ name: string }>).map((t) => t.name)
+      const n2 = (l2.body.result.tools as Array<{ name: string }>).map((t) => t.name)
+      const n3 = (l3.body.result.tools as Array<{ name: string }>).map((t) => t.name)
+      assert.equal(n1.length, 18)
+      assert.ok(n2.includes('bash') && n2.includes('edit') && !n2.includes('batch_edit'))
+      assert.ok(n3.includes('exec_command') && n3.includes('write_stdin') && !n3.includes('exec'))
+
+      // Each subagent calls its own unprefixed native tool directly on /mcp
+      const r2 = await rpcSession(s2, 'tools/call', { name: 'bash', arguments: { workspace_id: w2.workspace_id, command: 'echo PI_MOUNT_OK' } })
+      assert.match(r2.body.result.content[0].text, /PI_MOUNT_OK/)
+      const r3 = await rpcSession(s3, 'tools/call', { name: 'exec_command', arguments: { workspace_id: w3.workspace_id, command: 'echo CODEX_MOUNT_OK' } })
+      assert.match(r3.body.result.content[0].text, /CODEX_MOUNT_OK/)
+    } finally {
+      await srv.close()
+      await fs.rm(tmp, { recursive: true, force: true })
+    }
+  },
+)
+
+test('subagent auto-assignment and per-session dynamic harness mounting on /mcp (native + dsh bridge)', async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'rcm-auto-mount-always-'))
+  const bare = await createSeedBareRepo(tmp)
+  const fakeBridge = path.join(tmp, 'fake-dsh-bridge.mjs')
+  await fs.writeFile(
+    fakeBridge,
+    `import readline from 'node:readline'
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity })
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n')
+rl.on('line', (line) => {
+  if (!line.trim()) return
+  const msg = JSON.parse(line)
+  if (msg.method === 'initialize') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2025-11-25', capabilities: { tools: {} }, serverInfo: { name: 'fake-dsh', version: '0.1.0' } } })
+  } else if (msg.method === 'tools/list') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { tools: [{
+      name: 'echo',
+      description: 'Fake DSH tool',
+      inputSchema: { type: 'object', properties: { message: { type: 'string' } }, required: ['message'] },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+    }] } })
+  } else if (msg.method === 'tools/call') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: 'DSH_MOUNTED:' + String(msg.params?.arguments?.message ?? '') }] } })
+  }
+})
+`,
+  )
+
+  const srv = await startRemoteCodingServer(
+    loadConfig({
+      host: '127.0.0.1',
+      port: 0,
+      dataDir: path.join(tmp, 'data'),
+      workspaceDir: path.join(tmp, 'workspaces'),
+      allowedRepos: ['demo/auto'],
+      authMode: 'none',
+      deploymentProfile: 'development',
+      execBackend: 'local',
+      runtimeProvider: 'native',
+      runtimeInstallPaths: { dsh: fakeBridge },
+    }),
+    { testLocalRemotes: new Map([['demo/auto', bare]]) },
+  )
+
+  try {
+    const initSession = async () => {
+      const res = await fetch(`${srv.baseUrl}/mcp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'subagent', version: '1.0.0' } },
+        }),
+      })
+      assert.equal(res.status, 200)
+      const sid = res.headers.get('mcp-session-id')
+      assert.ok(sid && sid.startsWith('rcm_sess_'))
+      return sid
+    }
+
+    const rpcSession = async (sid: string, method: string, params: Record<string, unknown>) => {
+      const res = await fetch(`${srv.baseUrl}/mcp`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+          'Mcp-Session-Id': sid,
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+      })
+      assert.equal(res.status, 200)
+      return { body: (await res.json()) as any, activeHarness: res.headers.get('x-rcm-active-harness') }
+    }
+
+    const s1 = await initSession()
+    const s2 = await initSession()
+    const o1 = await rpcSession(s1, 'tools/call', { name: 'open_workspace', arguments: { repository: 'demo/auto', task: 'sub1', runtime_provider: 'auto' } })
+    const o2 = await rpcSession(s2, 'tools/call', { name: 'open_workspace', arguments: { repository: 'demo/auto', task: 'sub2', runtime_provider: 'auto' } })
+    const w1 = JSON.parse(o1.body.result.content[0].text)
+    const w2 = JSON.parse(o2.body.result.content[0].text)
+
+    assert.deepEqual([w1.runtime_provider, w2.runtime_provider], ['native', 'dsh'])
+    assert.equal(w1.auto_assigned, true)
+    assert.equal(w2.auto_assigned, true)
+    assert.equal(w1.mounted_to_session, true)
+    assert.equal(w2.mounted_to_session, true)
+    assert.equal(w2.catalog_switched, true)
+
+    const l1 = await rpcSession(s1, 'tools/list', {})
+    const l2 = await rpcSession(s2, 'tools/list', {})
+    assert.equal(l1.activeHarness, 'native')
+    assert.equal(l2.activeHarness, 'dsh')
+    const n1 = (l1.body.result.tools as Array<{ name: string }>).map((t) => t.name)
+    const n2 = (l2.body.result.tools as Array<{ name: string }>).map((t) => t.name)
+    assert.equal(n1.length, 18)
+    assert.ok(n2.includes('echo') && !n2.includes('batch_edit') && !n2.includes('exec'))
+
+    const callDsh = await rpcSession(s2, 'tools/call', { name: 'echo', arguments: { workspace_id: w2.workspace_id, message: 'subagent-ok' } })
+    assert.equal(callDsh.body.result.content[0].text, 'DSH_MOUNTED:subagent-ok')
+  } finally {
+    await srv.close()
+    await fs.rm(tmp, { recursive: true, force: true })
+  }
+})

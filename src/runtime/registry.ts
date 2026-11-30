@@ -187,6 +187,10 @@ export interface RuntimePoolEntry {
   tools: RuntimeToolDefinition[]
 }
 
+/**
+ * Holds initialized external runtime providers for workspace-bound routing.
+ * Providers are validated against the isolation matrix at startup; no silent fallback.
+ */
 export class RuntimePool {
   private readonly entries = new Map<RuntimeProviderId, RuntimePoolEntry>()
   private codexProvider?: CodexAppServerProvider
@@ -253,6 +257,29 @@ export class RuntimePool {
     return ['native', ...this.entries.keys()]
   }
 
+  /** Automatically assign the least-loaded enabled harness for a principal (distributes subagents evenly). */
+  async selectAutoProvider(principal?: string): Promise<RuntimeProviderId> {
+    const enabled = this.enabledProviderIds()
+    if (enabled.length <= 1) return 'native'
+    const counts = new Map<RuntimeProviderId, number>(enabled.map((id) => [id, 0]))
+    const workspaces = (await this.store.listWorkspaces()).filter((ws) => !principal || ws.principal === principal)
+    for (const ws of workspaces) {
+      const bound = (ws.runtimeProvider ?? 'native') as RuntimeProviderId
+      if (counts.has(bound)) counts.set(bound, (counts.get(bound) ?? 0) + 1)
+    }
+    let best: RuntimeProviderId = enabled[0]!
+    let bestCount = counts.get(best) ?? 0
+    for (const id of enabled.slice(1)) {
+      const count = counts.get(id) ?? 0
+      if (count < bestCount) {
+        best = id
+        bestCount = count
+      }
+    }
+    return best
+  }
+
+  /** Pre-clone validation called by openWorkspace; refuses unavailable/disallowed providers without fallback. */
   async assertProviderAvailable(id: RuntimeProviderId): Promise<void> {
     if (id === 'native') return
     if (!this.entries.has(id)) {

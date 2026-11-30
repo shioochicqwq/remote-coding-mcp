@@ -141,8 +141,12 @@ export interface McpAppDeps {
   jobs: JobManager
   github: GitHubClient
   runtimes?: RuntimePool
-  /** Active harness for this MCP endpoint; exposes only this harness's tool catalog. */
+  /** Active harness for this MCP endpoint or session; exposes only this harness's tool catalog. */
   activeProvider?: RuntimeProviderId
+  /** Optional MCP session ID for per-session dynamic harness mounting. */
+  sessionId?: string
+  /** Callback to mount a harness onto the current dynamic MCP session when opening a workspace. */
+  onMountHarness?: (provider: RuntimeProviderId, workspaceId: string) => { mounted: boolean; catalogSwitched: boolean }
 }
 
 export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): McpServer {
@@ -193,7 +197,10 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
         task: z.string().min(1).describe('Short description of the coding task for this workspace.'),
         base_ref: z.string().optional().describe('Optional base branch, tag, or commit SHA.'),
         branch: z.string().optional().describe('Optional task branch slug. Isolated deployments assign task/<workspace_id>[/<slug>].'),
-        runtime_provider: z.enum(['native', 'pi', 'dsh', 'codex']).optional().describe('Optional coding harness provider to bind to this workspace (defaults to server default; cannot be changed in place).'),
+        runtime_provider: z
+          .enum(['auto', 'native', 'pi', 'dsh', 'codex'])
+          .optional()
+          .describe('Optional coding harness to bind to this workspace ("auto" assigns the least-loaded enabled harness and mounts it onto the current session; defaults to the active endpoint/session harness; cannot be changed in place).'),
       },
       annotations: {
         readOnlyHint: false,
@@ -204,19 +211,27 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
     },
     async (args) => {
       try {
+        const autoAssigned = args.runtime_provider === 'auto'
+        const resolvedProvider: RuntimeProviderId = autoAssigned
+          ? deps.runtimes
+            ? await deps.runtimes.selectAutoProvider(access.principal)
+            : 'native'
+          : ((args.runtime_provider as RuntimeProviderId | undefined) ?? activeProvider)
         const ws = await deps.workspaces.openWorkspace({
           repository: args.repository,
           task: args.task,
           baseRef: args.base_ref,
           branch: args.branch,
           principal: access.principal,
-          runtimeProvider: (args.runtime_provider as RuntimeProviderId | undefined) ?? activeProvider,
+          runtimeProvider: resolvedProvider,
           validateRuntimeProvider: deps.runtimes
             ? (provider) => deps.runtimes!.assertProviderAvailable(provider)
             : async (provider) => {
                 if (provider !== 'native') throw new Error(`Runtime provider "${provider}" is not enabled on this server.`)
               },
         })
+        const bound = (ws.runtimeProvider ?? 'native') as RuntimeProviderId
+        const mountResult = deps.onMountHarness?.(bound, ws.id)
         return textOk(
           JSON.stringify(
             {
@@ -226,7 +241,14 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
               base_commit: ws.baseCommit,
               branch: ws.branch,
               task: ws.task,
-              runtime_provider: ws.runtimeProvider ?? 'native',
+              runtime_provider: bound,
+              auto_assigned: autoAssigned,
+              mcp_endpoint: `/mcp/${bound}`,
+              mounted_to_session: mountResult?.mounted ?? false,
+              catalog_switched: mountResult?.catalogSwitched ?? false,
+              ...(mountResult?.catalogSwitched
+                ? { hint: `Session mounted to "${bound}". Refresh tools/list on this session (or use /mcp/${bound}) to call its unprefixed native tools.` }
+                : {}),
               created_at: new Date(ws.createdAt).toISOString(),
             },
             null,

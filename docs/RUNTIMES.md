@@ -20,6 +20,10 @@ Each MCP endpoint exposes **only the single active harness's unprefixed native t
 | `/mcp/codex` | `codex` | Codex `exec_command`, `write_stdin` plus RCM file tools (`read`, `grep`, `batch_edit`, `write`, since `codex-cli 0.172.0` has no standalone model-free `apply_patch`) plus workspace & GitHub tools (no RCM `exec`/`job_status`) |
 | `/mcp/dsh` | `dsh` | Unprefixed DSH registry tools (with `sandbox_permissions`/`justification` stripped) plus workspace & GitHub tools (no RCM coding tools) |
 
+- **Auto-assignment & per-session dynamic mounting (for subagents sharing `/mcp`)**:
+  - Calling `initialize` on `/mcp` (or `/mcp/v1`) returns a `Mcp-Session-Id` header (while remaining fully compatible with stateless clients that omit it).
+  - Calling `open_workspace(runtime_provider="auto")` automatically assigns the least-loaded enabled harness for the principal (distributing concurrent subagents evenly across `native`, `pi`, `codex`, `dsh`) and **automatically mounts** that harness onto the caller's session (`mounted_to_session: true`, `X-RCM-Active-Harness: <provider>`).
+  - Subsequent `tools/list` and `tools/call` requests on `/mcp` with that `Mcp-Session-Id` immediately serve **only** that session's mounted harness's unprefixed native tool catalog; sessions are strictly bound to the OAuth principal.
 - Requesting `/mcp/<provider>` for a provider that is not enabled on the server returns HTTP `404` (`runtime_provider_unavailable`).
 - Calling any coding tool against a workspace bound to a different provider returns a clear error directing the caller to `/mcp/<bound>`.
 - Image responses (`read(encoding="image")`) are **opt-in** via `ALLOW_IMAGE_CONTENT=1` (default `false`); default compatibility keeps `TextContent` and chunked `base64`.

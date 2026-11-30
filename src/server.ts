@@ -1,4 +1,4 @@
-import { webcrypto } from 'node:crypto'
+import { randomBytes, webcrypto } from 'node:crypto'
 if (typeof globalThis.crypto === 'undefined') {
   Object.defineProperty(globalThis, 'crypto', { value: webcrypto })
 }
@@ -58,6 +58,26 @@ export async function startRemoteCodingServer(config: ServerConfig, options: {
   const jobs = new JobManager(config, store, workspaces)
   const interruptedCount = await jobs.init()
   const runtimes = new RuntimePool(config, store, workspaces)
+  const SESSION_TTL_MS = 12 * 60 * 60 * 1000
+  const MAX_SESSION_MOUNTS = 512
+  const sessionMounts = new Map<string, { principal: string; provider: RuntimeProviderId; workspaceId?: string; updatedAt: number }>()
+  function getHeaderSessionId(req: IncomingMessage): string | undefined {
+    const raw = req.headers['mcp-session-id'] ?? req.headers['x-rcm-session-id']
+    const val = Array.isArray(raw) ? raw[0] : raw
+    if (typeof val !== 'string') return undefined
+    const trimmed = val.trim()
+    return /^[a-zA-Z0-9._-]{1,128}$/.test(trimmed) ? trimmed : undefined
+  }
+  function pruneSessionMounts(now: number): void {
+    for (const [k, v] of sessionMounts) {
+      if (now - v.updatedAt > SESSION_TTL_MS) sessionMounts.delete(k)
+    }
+    while (sessionMounts.size > MAX_SESSION_MOUNTS) {
+      const oldest = sessionMounts.keys().next().value
+      if (!oldest) break
+      sessionMounts.delete(oldest)
+    }
+  }
   await runtimes.init()
 
   const github = new GitHubClient(config)
@@ -119,7 +139,7 @@ export async function startRemoteCodingServer(config: ServerConfig, options: {
 
       const mcpMatch = /^\/mcp(?:\/v1)?(?:\/(native|pi|dsh|codex))?$/.exec(url.pathname)
       const isMcpPath = mcpMatch !== null
-      const requestedProvider = (mcpMatch?.[1] as RuntimeProviderId | undefined) ?? config.runtimeProvider
+      const staticProvider = mcpMatch?.[1] as RuntimeProviderId | undefined
 
       if (((req.method === 'POST' && (url.pathname === '/oauth/register' || url.pathname === '/oauth/authorize')) ||
            (req.method === 'GET' && config.oauthClientRegistry && url.pathname === '/oauth/authorize')) &&
@@ -179,6 +199,25 @@ export async function startRemoteCodingServer(config: ServerConfig, options: {
           return
         }
 
+        const now = Date.now()
+        pruneSessionMounts(now)
+        let sessionId = getHeaderSessionId(req)
+        const isInitialize =
+          body !== null &&
+          typeof body === 'object' &&
+          !Array.isArray(body) &&
+          (body as { method?: unknown }).method === 'initialize'
+        if (!staticProvider && !sessionId && isInitialize) {
+          sessionId = `rcm_sess_${randomBytes(12).toString('hex')}`
+        }
+        if (sessionId) {
+          res.setHeader('Mcp-Session-Id', sessionId)
+        }
+        const existingMount = sessionId ? sessionMounts.get(sessionId) : undefined
+        const mountedProvider =
+          existingMount && existingMount.principal === (access.principal ?? '') ? existingMount.provider : undefined
+        const requestedProvider: RuntimeProviderId = staticProvider ?? mountedProvider ?? config.runtimeProvider
+
         if (requestedProvider !== 'native' && !runtimes.get(requestedProvider)) {
           res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' })
           res.end(
@@ -190,9 +229,29 @@ export async function startRemoteCodingServer(config: ServerConfig, options: {
           return
         }
 
-        // Fresh stateless McpServer + StreamableHTTPServerTransport per request:
-        // each endpoint serves the single tool catalog for its active harness.
-        const mcpServer = createMcpServer({ config, store, workspaces, jobs, github, runtimes, activeProvider: requestedProvider }, access)
+        res.setHeader('X-RCM-Active-Harness', requestedProvider)
+
+        const onMountHarness =
+          !staticProvider && sessionId
+            ? (provider: RuntimeProviderId, workspaceId: string) => {
+                const prev = sessionMounts.get(sessionId!)?.provider ?? requestedProvider
+                sessionMounts.set(sessionId!, {
+                  principal: access.principal ?? '',
+                  provider,
+                  workspaceId,
+                  updatedAt: Date.now(),
+                })
+                res.setHeader('X-RCM-Active-Harness', provider)
+                return { mounted: true, catalogSwitched: prev !== provider }
+              }
+            : undefined
+
+        // Fresh McpServer + StreamableHTTPServerTransport per request:
+        // static /mcp/<provider> or session-mounted /mcp serves only that single harness's unprefixed catalog.
+        const mcpServer = createMcpServer(
+          { config, store, workspaces, jobs, github, runtimes, activeProvider: requestedProvider, sessionId, onMountHarness },
+          access,
+        )
         const transport = new StreamableHTTPServerTransport({
           sessionIdGenerator: undefined,
           enableJsonResponse: true,
