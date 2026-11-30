@@ -30,6 +30,7 @@ import {
 import { evaluateRuntimeMatrix, type RuntimeProviderId, type RuntimeToolMode } from '../runtime/provider.js'
 import { probeRuntimeProvider } from '../runtime/registry.js'
 import {
+  dshBridgeEnv,
   fetchHealth,
   isFullAccess,
   loadServerEnv,
@@ -143,7 +144,7 @@ function checkRuntime(layout: Layout, tools: Awaited<ReturnType<typeof detectToo
 async function checkRuntimeProvider(env: ReturnType<typeof loadServerEnv>, fullAccess: boolean): Promise<Check> {
   const provider = (env.values.RUNTIME_PROVIDER || 'native') as RuntimeProviderId
   const mode = (env.values.RUNTIME_TOOL_MODE || (provider === 'native' ? 'compatible' : 'native')) as RuntimeToolMode
-  const installPath = env.values.RUNTIME_INSTALL_PATH || ''
+  const installPath = (provider === 'dsh' && env.values.DSH_INSTALL_PATH) || env.values.RUNTIME_INSTALL_PATH || ''
   const execBackend = (env.execBackend || 'sandbox') as 'local' | 'podman' | 'sandbox'
   const deploymentProfile = (env.profile || 'isolated') as 'development' | 'preview' | 'isolated'
   const matrix = evaluateRuntimeMatrix({
@@ -157,6 +158,8 @@ async function checkRuntimeProvider(env: ReturnType<typeof loadServerEnv>, fullA
   const probe = await probeRuntimeProvider(provider, {
     installPath: installPath || undefined,
     config: { execBackend, deploymentProfile, maxJobTimeoutMs: 120_000 },
+    runtimePreset: env.values.RUNTIME_PRESET,
+    dshBridgeEnv: dshBridgeEnv(env.values),
   })
   const summary = `provider=${provider} mode=${mode} isolation=${matrix.effectiveIsolation}${probe.version ? ` version=${probe.version}` : ''}${installPath ? ` path=${installPath}` : ''}`
   if (!matrix.allowed) {

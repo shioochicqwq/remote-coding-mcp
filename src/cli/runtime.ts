@@ -3,7 +3,7 @@ import path from 'node:path'
 import { booleanFlag, parseFlags, stringFlag, unknownPositionals } from './args.js'
 import { LAYOUT_FLAGS, layoutFromFlags } from './flags.js'
 import { mergeEnvText, readEnvFile } from './layout.js'
-import { isFullAccess, loadServerEnv } from './serverenv.js'
+import { dshBridgeEnv, isFullAccess, loadServerEnv } from './serverenv.js'
 import { CliError, createOutput, readFileSyncOrNull } from './util.js'
 import {
   evaluateRuntimeMatrix,
@@ -102,7 +102,7 @@ export async function runRuntime(argv: readonly string[]): Promise<number> {
     const env = loadServerEnv(layout)
     const provider = (env.values.RUNTIME_PROVIDER || 'native') as RuntimeProviderId
     const mode = (env.values.RUNTIME_TOOL_MODE || (provider === 'native' ? 'compatible' : 'native')) as RuntimeToolMode
-    const installPath = env.values.RUNTIME_INSTALL_PATH || ''
+    const installPath = (provider === 'dsh' && env.values.DSH_INSTALL_PATH) || env.values.RUNTIME_INSTALL_PATH || ''
     const preset = env.values.RUNTIME_PRESET || ''
     const execBackend = (env.execBackend || 'local') as 'local' | 'podman' | 'sandbox'
     const deploymentProfile = (env.profile || 'development') as 'development' | 'preview' | 'isolated'
@@ -117,6 +117,8 @@ export async function runRuntime(argv: readonly string[]): Promise<number> {
     const probe = await probeRuntimeProvider(provider, {
       installPath: installPath || undefined,
       config: { execBackend, deploymentProfile, maxJobTimeoutMs: 120_000 },
+      runtimePreset: preset,
+      dshBridgeEnv: dshBridgeEnv(env.values),
     })
     const summary = {
       provider,
@@ -185,8 +187,10 @@ export async function runRuntime(argv: readonly string[]): Promise<number> {
     const execBackend = (env.execBackend || 'local') as 'local' | 'podman' | 'sandbox'
     const deploymentProfile = (env.profile || 'isolated') as 'development' | 'preview' | 'isolated'
     const probe = await probeRuntimeProvider(provider, {
-      installPath: explicitPath || undefined,
+      installPath: (provider === 'dsh' && env.values.DSH_INSTALL_PATH) || explicitPath || undefined,
       config: { execBackend, deploymentProfile, maxJobTimeoutMs: 120_000 },
+      runtimePreset: preset,
+      dshBridgeEnv: dshBridgeEnv(env.values),
     })
 
     const resolvedInstallPath = provider === 'native' ? '' : (probe.installPath ?? explicitPath)

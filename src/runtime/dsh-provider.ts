@@ -23,6 +23,8 @@ import type {
 } from './provider.js'
 
 const ESCALATION_FIELDS = new Set(['sandbox_permissions', 'justification'])
+const BRIDGE_READY_TIMEOUT_MS = 15_000
+const ISOLATION_MODES = ['development', 'full-access'] as const
 
 interface DshBridgeSession {
   workspaceId: string
@@ -59,7 +61,7 @@ export class DshBridgeProvider implements RuntimeProvider {
     private readonly config: Pick<
       ServerConfig,
       'runtimeInstallPath' | 'runtimeInstallPaths' | 'runtimePreset' | 'execBackend' | 'deploymentProfile'
-    >,
+    > & Partial<Pick<ServerConfig, 'dshBridgeEnv'>>,
   ) {}
 
   private get installPath(): string {
@@ -100,6 +102,9 @@ export class DshBridgeProvider implements RuntimeProvider {
         HOME: workspaceDir,
         DSH_HOME: dshHome,
         DSH_WORKSPACE: workspaceDir,
+        ...(this.config.dshBridgeEnv?.DSH_CLI_PATH ? { DSH_CLI_PATH: this.config.dshBridgeEnv.DSH_CLI_PATH } : {}),
+        ...(this.config.dshBridgeEnv?.DSH_PARETO_PATH ? { DSH_PARETO_PATH: this.config.dshBridgeEnv.DSH_PARETO_PATH } : {}),
+        ...(this.config.dshBridgeEnv?.DSH_NODE_PATH ? { DSH_NODE_PATH: this.config.dshBridgeEnv.DSH_NODE_PATH } : {}),
         ...(this.config.runtimePreset ? { DSH_PRESET: this.config.runtimePreset } : {}),
       },
     })
@@ -112,7 +117,7 @@ export class DshBridgeProvider implements RuntimeProvider {
       }
     }
     try {
-      await client.connect(transport)
+      await client.connect(transport, { timeout: BRIDGE_READY_TIMEOUT_MS })
       this.sessions.set(workspaceId, session)
       return session
     } catch (err) {
@@ -140,7 +145,7 @@ export class DshBridgeProvider implements RuntimeProvider {
         version: null,
         installPath: this.installPath || null,
         supportedModes: ['native'],
-        isolationModes: ['development'],
+        isolationModes: [...ISOLATION_MODES],
         reason: 'DSH coding bridge executable not found.',
         warnings: [],
       }
@@ -149,7 +154,7 @@ export class DshBridgeProvider implements RuntimeProvider {
     const probeKey = `__probe_${Date.now()}`
     try {
       const session = await this.connectSession(probeKey, tmp)
-      const listed = await session.client.listTools()
+      const listed = await session.client.listTools(undefined, { timeout: BRIDGE_READY_TIMEOUT_MS })
       const ready = listed.tools.length > 0
       return {
         id: 'dsh',
@@ -158,9 +163,9 @@ export class DshBridgeProvider implements RuntimeProvider {
         version: 'bridge-stdio',
         installPath: this.installPath,
         supportedModes: ['native'],
-        isolationModes: ['development'],
+        isolationModes: [...ISOLATION_MODES],
         ...(ready ? {} : { reason: 'DSH coding bridge completed initialize but returned zero tools.' }),
-        warnings: ['DSH coding bridge is experimental; live dsh + Pareto preset verification is required before production use.'],
+        warnings: ['DSH runs local tools without bubblewrap; the preview bridge exposes foreground commands only.'],
       }
     } catch (err) {
       return {
@@ -170,7 +175,7 @@ export class DshBridgeProvider implements RuntimeProvider {
         version: null,
         installPath: this.installPath,
         supportedModes: ['native'],
-        isolationModes: ['development'],
+        isolationModes: [...ISOLATION_MODES],
         reason: err instanceof Error ? err.message : String(err),
         warnings: [],
       }
@@ -187,7 +192,8 @@ export class DshBridgeProvider implements RuntimeProvider {
     const descKey = `__desc_${Date.now()}`
     try {
       const session = await this.connectSession(descKey, tmp)
-      const listed = await session.client.listTools()
+      const listed = await session.client.listTools(undefined, { timeout: BRIDGE_READY_TIMEOUT_MS })
+      if (listed.tools.length === 0) throw new Error('DSH coding bridge returned no tools.')
       this.cachedTools = listed.tools.map((t) => ({
         name: t.name,
         title: t.title ?? t.name,
@@ -197,7 +203,7 @@ export class DshBridgeProvider implements RuntimeProvider {
           readOnlyHint: t.annotations?.readOnlyHint === true,
           destructiveHint: t.annotations?.destructiveHint !== false,
           idempotentHint: t.annotations?.idempotentHint === true,
-          openWorldHint: false,
+          openWorldHint: t.annotations?.openWorldHint === true,
         },
         sourceProvider: 'dsh',
         sourceVersion: this.config.runtimePreset ? `bridge(${this.config.runtimePreset})` : 'bridge',

@@ -45,7 +45,19 @@ export const ENV_FALLBACK_KEYS = [
   'RUNTIME_TOOL_MODE',
   'RUNTIME_INSTALL_PATH',
   'RUNTIME_PRESET',
+  'DSH_INSTALL_PATH',
+  'DSH_CLI_PATH',
+  'DSH_PARETO_PATH',
+  'DSH_NODE_PATH',
 ] as const
+
+export function dshBridgeEnv(values: Record<string, string>) {
+  return {
+    DSH_CLI_PATH: values.DSH_CLI_PATH,
+    DSH_PARETO_PATH: values.DSH_PARETO_PATH,
+    DSH_NODE_PATH: values.DSH_NODE_PATH,
+  }
+}
 
 export function loadServerEnv(layout: Layout): ServerEnv {
   let envFileExists = false

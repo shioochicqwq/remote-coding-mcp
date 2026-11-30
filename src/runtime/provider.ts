@@ -187,11 +187,11 @@ export function evaluateRuntimeMatrix(input: {
         reason: 'DSH coding bridge requires an administrator-selected absolute RUNTIME_INSTALL_PATH.',
       }
     }
-    if (input.deploymentProfile !== 'development') {
+    if (input.execBackend !== 'local' || (input.deploymentProfile === 'isolated' && !input.allowUnsandboxedExec)) {
       return {
         allowed: false,
         effectiveIsolation,
-        reason: 'DSH coding bridge is experimental and currently restricted to development profile until live dsh + Pareto preset verification is complete.',
+        reason: 'DSH coding bridge requires the local backend: development or explicit full access (EXEC_BACKEND=local + ALLOW_UNSANDBOXED_EXEC=1). Sandboxed DSH is not supported.',
       }
     }
     return { allowed: true, effectiveIsolation }

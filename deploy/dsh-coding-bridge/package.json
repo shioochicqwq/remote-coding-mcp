@@ -1,0 +1,15 @@
+{
+  "name": "dsh-coding-mcp-bridge",
+  "version": "0.3.0-preview.1",
+  "description": "Model-free stdio MCP projection of reviewed DeepSeek Harness and Pareto coding tools.",
+  "private": true,
+  "type": "module",
+  "engines": { "dsh": "0.2.3-alpha.2", "node": "^24.22.3 || >=26.13.1" },
+  "exports": {
+    ".": "./index.mjs",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": ["index.mjs", "launch", "launch.mjs", "cordis.patch.yml", "locale/*.json", "icon.svg", "README.md"],
+  "dsh": { "bundle": { "patch": "./cordis.patch.yml", "platforms": ["linux"] } }
+}

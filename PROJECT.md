@@ -79,3 +79,8 @@
 - 撤回上一轮“始终保留 18 个原有工具”和“外部工具加 `pi_*`/`codex_*`/`dsh_*` 前缀混挂”两条，改为按 MCP 端点隔离单 harness 工具目录：`/mcp`（及 `/mcp/v1`）服务默认 `RUNTIME_PROVIDER`，`/mcp/<provider>`（`native|pi|codex|dsh`）只暴露该 harness 对应的无前缀原生工具 + 工作区/GitHub 控制工具，未启用的 provider 返回 `404 runtime_provider_unavailable`。
 - 保留工作区级 `runtime_provider` 绑定（`open_workspace` 缺省时取当前端点的 active provider，克隆前校验，持久化不随默认值变更，跨 harness 调用明确提示切换到 `/mcp/<bound>`）以及上一轮全部适配器加固与 `0.2.3` 修复。
 - 支持子代理场景下的**自动分配与按会话动态挂载**：`open_workspace` 支持 `runtime_provider="auto"`（按主体当前工作区负载最少原则自动分配已启用的 harness）；`/mcp` 在 `initialize` 时签发 `Mcp-Session-Id`（兼容无状态客户端），开工作区后自动把对应 harness 挂载到当前会话并仅暴露该 harness 的无前缀工具目录，同时支持直接连接 `/mcp/<provider>`。
+
+## 2026-11-30 — v0.3.0-preview.1：会话归属与真实 DSH coding bridge
+
+- 动态会话 ID 在 MCP 初始化时由服务端签发并绑定 OAuth 主体；未知、过期或不属于当前主体的 ID 不能读取或改写挂载。无会话请求与固定 harness 端点保持无状态。
+- 新增独立 DSH stdio 启动器和无模型 profile，在新的私有 `DSH_HOME` 加载 DSH `0.2.3-alpha.2` 与真实 Pareto 批量编辑。只投影 `read`、`write`、`edit`、`batch_edit` 和前台 `bash`。允许显式 full access，不宣称 sandbox 支持；不复用 Web profile、凭据或用户级扩展。

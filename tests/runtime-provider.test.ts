@@ -84,7 +84,15 @@ test('runtime capability matrix enforces explicit rules and never silently downg
     allowUnsandboxedExec: false,
   })
   assert.equal(dshIsolated.allowed, false)
-  assert.match(dshIsolated.reason ?? '', /experimental/i)
+  assert.match(dshIsolated.reason ?? '', /sandbox/i)
+  for (const [execBackend, allowUnsandboxedExec, expected] of [
+    ['local', true, true], ['local', false, false], ['podman', true, false],
+  ] as const) {
+    assert.equal(evaluateRuntimeMatrix({
+      runtimeProvider: 'dsh', runtimeToolMode: 'native', runtimeInstallPath: '/opt/dsh/launch',
+      deploymentProfile: 'isolated', execBackend, allowUnsandboxedExec,
+    }).allowed, expected)
+  }
 
   const codexSandbox = evaluateRuntimeMatrix({
     runtimeProvider: 'codex',

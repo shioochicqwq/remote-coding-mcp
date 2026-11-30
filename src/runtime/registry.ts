@@ -63,7 +63,12 @@ function discoverPiCandidatePaths(explicitPath?: string): string[] {
 
 export async function probeRuntimeProvider(
   id: RuntimeProviderId,
-  options: { installPath?: string; config?: Pick<ServerConfig, 'execBackend' | 'deploymentProfile' | 'maxJobTimeoutMs'> } = {},
+  options: {
+    installPath?: string
+    config?: Pick<ServerConfig, 'execBackend' | 'deploymentProfile' | 'maxJobTimeoutMs'>
+    dshBridgeEnv?: ServerConfig['dshBridgeEnv']
+    runtimePreset?: string
+  } = {},
 ): Promise<RuntimeProbe> {
   if (id === 'native') {
     return {
@@ -108,7 +113,12 @@ export async function probeRuntimeProvider(
   }
 
   if (id === 'dsh') {
-    const bin = findBinary('dsh', options.installPath)
+    const bin = options.installPath || process.env.DSH_INSTALL_PATH
+    const dshBridgeEnv = options.dshBridgeEnv ?? {
+      DSH_CLI_PATH: process.env.DSH_CLI_PATH,
+      DSH_PARETO_PATH: process.env.DSH_PARETO_PATH,
+      DSH_NODE_PATH: process.env.DSH_NODE_PATH,
+    }
     if (!bin) {
       return {
         id: 'dsh',
@@ -117,15 +127,16 @@ export async function probeRuntimeProvider(
         version: null,
         installPath: options.installPath ?? null,
         supportedModes: ['native'],
-        isolationModes: ['development'],
-        reason: 'dsh coding bridge not detected on PATH.',
+        isolationModes: ['development', 'full-access'],
+        reason: 'DSH coding bridge launcher not found; configure DSH_INSTALL_PATH.',
         warnings: [],
       }
     }
     const provider = new DshBridgeProvider({
       runtimeInstallPath: bin,
       runtimeInstallPaths: { dsh: bin },
-      runtimePreset: '',
+      runtimePreset: options.runtimePreset ?? process.env.RUNTIME_PRESET ?? '',
+      dshBridgeEnv,
       execBackend: options.config?.execBackend ?? 'local',
       deploymentProfile: options.config?.deploymentProfile ?? 'development',
     })

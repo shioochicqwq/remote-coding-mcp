@@ -46,6 +46,8 @@ export interface ServerConfig {
   runtimeInstallPath: string
   /** Optional harness preset name (e.g., 'pareto'). */
   runtimePreset: string
+  /** Trusted inputs to the DSH coding bridge launcher, not MCP tool arguments. */
+  dshBridgeEnv: { DSH_CLI_PATH?: string; DSH_PARETO_PATH?: string; DSH_NODE_PATH?: string }
   /** Administrator-enabled runtime providers selectable at workspace creation time. */
   enabledRuntimeProviders: RuntimeProviderId[]
   /** Per-provider administrator-selected absolute install paths. */
@@ -214,6 +216,11 @@ export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig 
     runtimeToolMode,
     runtimeInstallPath,
     runtimePreset,
+    dshBridgeEnv: {
+      DSH_CLI_PATH: process.env.DSH_CLI_PATH?.trim() || undefined,
+      DSH_PARETO_PATH: process.env.DSH_PARETO_PATH?.trim() || undefined,
+      DSH_NODE_PATH: process.env.DSH_NODE_PATH?.trim() || undefined,
+    },
     allowImageContent,
     ...overrides,
     runtimeInstallPaths: {
