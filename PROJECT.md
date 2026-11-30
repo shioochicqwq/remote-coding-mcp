@@ -73,3 +73,8 @@
 - 加固三套适配器：Pi 明确拒绝 `isolated + sandbox`（不把宿主执行报成 sandbox）；Codex 异步作业接入 RCM 写租约、并发限额、`StateStore` 持久化与 2 MiB 磁盘日志、`job_id` 直达路由、确认进程退出后才标 `cancelled` 并释放租约、15 s 控制 RPC 超时；DSH 就绪探针要求完成 `initialize` + `tools/list` 并按工作区复用持久 stdio 桥接。
 - 图片契约默认关闭 `ImageContent`（`ALLOW_IMAGE_CONTENT=1` 可选开启），保留文本与分段 base64 兼容路径；扩展 `tests/verify-mcp-compat.ts` 覆盖真实 `read`/`base64`/`image` 与 `exec`/`job_status` 管道 stdin。
 - 验证：Node v22.21.1 下 `npm test` 59/59 通过（含 Native + Pi 1.7.0 + Codex 0.172.0 同连接跨工作区端到端测试、写租约与重启绑定保持测试，以及 DSH 持久假桥接契约测试），`npm run verify:mcp` PASS。宿主机未预装 `pi`/`codex`/`dsh` 二进制，真机 DSH + Pareto 与真实 Gemini 客户端仍列为待验证。
+
+## 2026-11-30 — v0.3.0-preview.1 修订：按 Harness 独立暴露无前缀工具目录
+
+- 撤回上一轮“始终保留 18 个原有工具”和“外部工具加 `pi_*`/`codex_*`/`dsh_*` 前缀混挂”两条，改为按 MCP 端点隔离单 harness 工具目录：`/mcp`（及 `/mcp/v1`）服务默认 `RUNTIME_PROVIDER`，`/mcp/<provider>`（`native|pi|codex|dsh`）只暴露该 harness 对应的无前缀原生工具 + 工作区/GitHub 控制工具，未启用的 provider 返回 `404 runtime_provider_unavailable`。
+- 保留工作区级 `runtime_provider` 绑定（`open_workspace` 缺省时取当前端点的 active provider，克隆前校验，持久化不随默认值变更，跨 harness 调用明确提示切换到 `/mcp/<bound>`）以及上一轮全部适配器加固与 `0.2.3` 修复。

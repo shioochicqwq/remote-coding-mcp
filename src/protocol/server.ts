@@ -141,6 +141,8 @@ export interface McpAppDeps {
   jobs: JobManager
   github: GitHubClient
   runtimes?: RuntimePool
+  /** Active harness for this MCP endpoint; exposes only this harness's tool catalog. */
+  activeProvider?: RuntimeProviderId
 }
 
 export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): McpServer {
@@ -150,6 +152,8 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
       ? 'Read-only deployment preview. Only workspace listing is available; command execution and GitHub operations are disabled.'
       : SERVER_INSTRUCTIONS },
   )
+  const activeProvider: RuntimeProviderId = deps.activeProvider ?? deps.config.runtimeProvider
+  const activeExternal = activeProvider === 'native' ? undefined : deps.runtimes?.get(activeProvider)
   function addTool(name: string, meta: ToolMeta, handler: ToolHandler): void {
     if (deps.config.deploymentProfile === 'preview' && name !== 'list_workspaces') return
     if (!access.canWrite && !meta.annotations.readOnlyHint) return
@@ -157,6 +161,10 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
   }
   async function fileOperationResult(workspaceId: string, input: WorkspaceFileOperation): Promise<WorkspaceFileResult> {
     const ws = await deps.workspaces.requireWorkspace(workspaceId, access.principal)
+    const bound = ws.runtimeProvider ?? 'native'
+    if (bound !== activeProvider) {
+      throw new Error(`Workspace "${ws.id}" is bound to runtime_provider="${bound}", not "${activeProvider}". Connect to /mcp/${bound} to use its tool catalog.`)
+    }
     if (deps.config.deploymentProfile === 'isolated' && deps.config.execBackend === 'sandbox') {
       return deps.workspaces.withWorkspaceLock(ws.id, () => runWorkspaceFileOperationResult(ws.checkoutDir, input))
     }
@@ -202,7 +210,7 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
           baseRef: args.base_ref,
           branch: args.branch,
           principal: access.principal,
-          runtimeProvider: args.runtime_provider as RuntimeProviderId | undefined,
+          runtimeProvider: (args.runtime_provider as RuntimeProviderId | undefined) ?? activeProvider,
           validateRuntimeProvider: deps.runtimes
             ? (provider) => deps.runtimes!.assertProviderAvailable(provider)
             : async (provider) => {
@@ -303,8 +311,131 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
     },
   )
 
-  // ── 2. Core 18 Coding Toolset (Always Preserved, Workspace-Routed) ───────
+  // ── 2. Single-Harness Coding Toolset (Unprefixed, Bound to activeProvider) ─
+  if (activeExternal) {
+    for (const extTool of activeExternal.tools) {
+      if (activeExternal.id === 'codex' && extTool.name === 'exec_command') {
+        addTool(
+          extTool.name,
+          {
+            title: extTool.title,
+            description: extTool.description,
+            inputSchema: buildExternalToolInputSchema(extTool),
+            annotations: extTool.annotations,
+          },
+          async (args) => {
+            try {
+              const ws = await deps.workspaces.requireWorkspace(args.workspace_id, access.principal)
+              const bound = ws.runtimeProvider ?? 'native'
+              if (bound !== 'codex') {
+                throw new Error(`Workspace "${ws.id}" is bound to runtime_provider="${bound}", not "codex". Connect to /mcp/${bound}.`)
+              }
+              const codex = deps.runtimes!.getCodex()
+              if (!codex) throw new Error('Codex provider is not enabled.')
+              const res = await codex.execCommand({
+                workspaceId: ws.id,
+                command: String(args.command ?? ''),
+                cwd: typeof args.cwd === 'string' ? args.cwd : undefined,
+                stdinOpen: args.stdin_open === true,
+                timeoutMs: typeof args.timeout_ms === 'number' ? args.timeout_ms : undefined,
+                syncWaitMs: typeof args.sync_wait_ms === 'number' ? args.sync_wait_ms : undefined,
+                maxBytes: typeof args.max_output_bytes === 'number' ? args.max_output_bytes : undefined,
+                principal: access.principal,
+              })
+              return textOk(formatExecResult(res))
+            } catch (err) {
+              return textErr(err)
+            }
+          },
+        )
+        continue
+      }
+      if (activeExternal.id === 'codex' && extTool.name === 'write_stdin') {
+        const schema = buildExternalToolInputSchema(extTool)
+        delete schema.workspace_id
+        addTool(
+          extTool.name,
+          {
+            title: extTool.title,
+            description: extTool.description,
+            inputSchema: schema,
+            annotations: extTool.annotations,
+          },
+          async (args) => {
+            try {
+              const codex = deps.runtimes!.getCodex()
+              if (!codex) throw new Error('Codex provider is not enabled.')
+              if (args.terminate && (args.stdin !== undefined || args.close_stdin)) {
+                throw new Error('Cannot combine terminate=true with stdin or close_stdin.')
+              }
+              const res = args.terminate
+                ? await codex.cancelJob(args.job_id, access.principal, args.cursor, args.max_output_bytes)
+                : args.stdin !== undefined || args.close_stdin
+                  ? await codex.writeJobStdin({
+                      jobId: args.job_id,
+                      stdin: args.stdin,
+                      closeStdin: args.close_stdin,
+                      waitMs: args.wait_ms,
+                      cursor: args.cursor,
+                      maxBytes: args.max_output_bytes,
+                      principal: access.principal,
+                    })
+                  : await codex.readJobWindow(args.job_id, args.cursor, args.max_output_bytes, access.principal)
+              return textOk(formatExecResult(res))
+            } catch (err) {
+              return textErr(err)
+            }
+          },
+        )
+        continue
+      }
 
+      addTool(
+        extTool.name,
+        {
+          title: extTool.title,
+          description: extTool.description,
+          inputSchema: buildExternalToolInputSchema(extTool),
+          annotations: extTool.annotations,
+        },
+        async (args) => {
+          try {
+            const ws = await deps.workspaces.requireWorkspace(args.workspace_id, access.principal)
+            const bound = ws.runtimeProvider ?? 'native'
+            if (bound !== activeExternal.id) {
+              throw new Error(`Workspace "${ws.id}" is bound to runtime_provider="${bound}", not "${activeExternal.id}". Connect to /mcp/${bound}.`)
+            }
+            return await deps.workspaces.withWorkspaceLock(ws.id, async () => {
+              const handle = await activeExternal.provider.openWorkspace({
+                principal: access.principal,
+                workspaceId: ws.id,
+                checkoutDir: ws.checkoutDir,
+                readOnly: !access.canWrite,
+              })
+              try {
+                const res = await activeExternal.provider.call(handle, { name: extTool.name, arguments: args })
+                const filteredContent = deps.config.allowImageContent
+                  ? res.content
+                  : res.content.map((b) =>
+                      b.type === 'image'
+                        ? { type: 'text' as const, text: `[image omitted: ${b.mimeType}; enable ALLOW_IMAGE_CONTENT=1 for ImageContent]` }
+                        : b,
+                    )
+                return { content: filteredContent, ...(res.isError ? { isError: true } : {}) } as any
+              } finally {
+                await activeExternal.provider.close(handle)
+              }
+            })
+          } catch (err) {
+            return textErr(err)
+          }
+        },
+      )
+    }
+  }
+
+  // Codex has no standalone model-free apply_patch, so /mcp/codex keeps RCM file tools alongside exec_command/write_stdin.
+  if (!activeExternal || activeExternal.id === 'codex') {
   addTool(
     'read',
     {
@@ -465,6 +596,9 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
     },
   )
 
+  }
+
+  if (!activeExternal) {
   addTool(
     'exec',
     {
@@ -502,23 +636,8 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
       try {
         const ws = await deps.workspaces.requireWorkspace(args.workspace_id, access.principal)
         const bound = ws.runtimeProvider ?? 'native'
-        if (bound === 'codex') {
-          const codex = deps.runtimes?.getCodex()
-          if (!codex) throw new Error('Workspace is bound to runtime_provider="codex", which is not enabled on this server.')
-          if (args.network && args.network !== 'off') {
-            throw new Error('network="dependencies" is only supported by the native bubblewrap backend.')
-          }
-          const res = await codex.execCommand({
-            workspaceId: args.workspace_id,
-            command: args.command,
-            cwd: args.cwd,
-            stdinOpen: args.stdin_open,
-            timeoutMs: args.timeout_ms,
-            syncWaitMs: args.sync_wait_ms,
-            maxBytes: args.max_output_bytes,
-            principal: access.principal,
-          })
-          return textOk(formatExecResult(res))
+        if (bound !== 'native') {
+          throw new Error(`Workspace "${ws.id}" is bound to runtime_provider="${bound}", not "native". Connect to /mcp/${bound} to use its tool catalog.`)
         }
         const res = await deps.jobs.execCommand({
           workspaceId: args.workspace_id,
@@ -587,6 +706,8 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
       }
     },
   )
+
+  }
 
   // ── 3. Controlled Git Push & GitHub API Control Plane ────────────────────
 
@@ -856,132 +977,6 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
       }
     },
   )
-
-  // ── 4. Fixed-Prefix Native Harness Tools (for enabled external providers) ─
-  if (deps.runtimes) {
-    for (const entry of deps.runtimes.listExternal()) {
-      for (const extTool of entry.tools) {
-        const prefixedName = `${entry.id}_${extTool.name}`
-        if (entry.id === 'codex' && extTool.name === 'exec_command') {
-          addTool(
-            prefixedName,
-            {
-              title: extTool.title,
-              description: extTool.description,
-              inputSchema: buildExternalToolInputSchema(extTool),
-              annotations: extTool.annotations,
-            },
-            async (args) => {
-              try {
-                const ws = await deps.workspaces.requireWorkspace(args.workspace_id, access.principal)
-                const bound = ws.runtimeProvider ?? 'native'
-                if (bound !== 'codex') {
-                  throw new Error(`Workspace "${ws.id}" is bound to runtime_provider="${bound}", not "codex".`)
-                }
-                const codex = deps.runtimes!.getCodex()
-                if (!codex) throw new Error('Codex provider is not enabled.')
-                const res = await codex.execCommand({
-                  workspaceId: ws.id,
-                  command: String(args.command ?? ''),
-                  cwd: typeof args.cwd === 'string' ? args.cwd : undefined,
-                  stdinOpen: args.stdin_open === true,
-                  timeoutMs: typeof args.timeout_ms === 'number' ? args.timeout_ms : undefined,
-                  syncWaitMs: typeof args.sync_wait_ms === 'number' ? args.sync_wait_ms : undefined,
-                  maxBytes: typeof args.max_output_bytes === 'number' ? args.max_output_bytes : undefined,
-                  principal: access.principal,
-                })
-                return textOk(formatExecResult(res))
-              } catch (err) {
-                return textErr(err)
-              }
-            },
-          )
-          continue
-        }
-        if (entry.id === 'codex' && extTool.name === 'write_stdin') {
-          const schema = buildExternalToolInputSchema(extTool)
-          delete schema.workspace_id
-          addTool(
-            prefixedName,
-            {
-              title: extTool.title,
-              description: extTool.description,
-              inputSchema: schema,
-              annotations: extTool.annotations,
-            },
-            async (args) => {
-              try {
-                const codex = deps.runtimes!.getCodex()
-                if (!codex) throw new Error('Codex provider is not enabled.')
-                if (args.terminate && (args.stdin !== undefined || args.close_stdin)) {
-                  throw new Error('Cannot combine terminate=true with stdin or close_stdin.')
-                }
-                const res = args.terminate
-                  ? await codex.cancelJob(args.job_id, access.principal, args.cursor, args.max_output_bytes)
-                  : args.stdin !== undefined || args.close_stdin
-                    ? await codex.writeJobStdin({
-                        jobId: args.job_id,
-                        stdin: args.stdin,
-                        closeStdin: args.close_stdin,
-                        waitMs: args.wait_ms,
-                        cursor: args.cursor,
-                        maxBytes: args.max_output_bytes,
-                        principal: access.principal,
-                      })
-                    : await codex.readJobWindow(args.job_id, args.cursor, args.max_output_bytes, access.principal)
-                return textOk(formatExecResult(res))
-              } catch (err) {
-                return textErr(err)
-              }
-            },
-          )
-          continue
-        }
-
-        addTool(
-          prefixedName,
-          {
-            title: extTool.title,
-            description: extTool.description,
-            inputSchema: buildExternalToolInputSchema(extTool),
-            annotations: extTool.annotations,
-          },
-          async (args) => {
-            try {
-              const ws = await deps.workspaces.requireWorkspace(args.workspace_id, access.principal)
-              const bound = ws.runtimeProvider ?? 'native'
-              if (bound !== entry.id) {
-                throw new Error(`Workspace "${ws.id}" is bound to runtime_provider="${bound}", not "${entry.id}".`)
-              }
-              return await deps.workspaces.withWorkspaceLock(ws.id, async () => {
-                const handle = await entry.provider.openWorkspace({
-                  principal: access.principal,
-                  workspaceId: ws.id,
-                  checkoutDir: ws.checkoutDir,
-                  readOnly: !access.canWrite,
-                })
-                try {
-                  const res = await entry.provider.call(handle, { name: extTool.name, arguments: args })
-                  const filteredContent = deps.config.allowImageContent
-                    ? res.content
-                    : res.content.map((b) =>
-                        b.type === 'image'
-                          ? { type: 'text' as const, text: `[image omitted: ${b.mimeType}; enable ALLOW_IMAGE_CONTENT=1 for ImageContent]` }
-                          : b,
-                      )
-                  return { content: filteredContent, ...(res.isError ? { isError: true } : {}) } as any
-                } finally {
-                  await entry.provider.close(handle)
-                }
-              })
-            } catch (err) {
-              return textErr(err)
-            }
-          },
-        )
-      }
-    }
-  }
 
   return server
 }

@@ -10,6 +10,7 @@ import { assertSafeStartup, SERVICE_VERSION, type ServerConfig } from './config.
 import { GitHubClient } from './github/client.js'
 import { createMcpServer } from './protocol/server.js'
 import { JobManager } from './runtime/job-manager.js'
+import type { RuntimeProviderId } from './runtime/provider.js'
 import { RuntimePool } from './runtime/registry.js'
 import { WorkspaceManager } from './workspace/manager.js'
 import { StateStore } from './workspace/store.js'
@@ -116,7 +117,9 @@ export async function startRemoteCodingServer(config: ServerConfig, options: {
         return
       }
 
-      const isMcpPath = url.pathname === '/mcp' || url.pathname === '/mcp/v1'
+      const mcpMatch = /^\/mcp(?:\/v1)?(?:\/(native|pi|dsh|codex))?$/.exec(url.pathname)
+      const isMcpPath = mcpMatch !== null
+      const requestedProvider = (mcpMatch?.[1] as RuntimeProviderId | undefined) ?? config.runtimeProvider
 
       if (((req.method === 'POST' && (url.pathname === '/oauth/register' || url.pathname === '/oauth/authorize')) ||
            (req.method === 'GET' && config.oauthClientRegistry && url.pathname === '/oauth/authorize')) &&
@@ -176,9 +179,20 @@ export async function startRemoteCodingServer(config: ServerConfig, options: {
           return
         }
 
+        if (requestedProvider !== 'native' && !runtimes.get(requestedProvider)) {
+          res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' })
+          res.end(
+            JSON.stringify({
+              error: 'runtime_provider_unavailable',
+              message: `Runtime provider "${requestedProvider}" is not enabled on this server (enabled: ${runtimes.enabledProviderIds().join(', ')}).`,
+            }),
+          )
+          return
+        }
+
         // Fresh stateless McpServer + StreamableHTTPServerTransport per request:
-        // zero dependency on MCP transport session IDs; all state lives in durable workspaces.
-        const mcpServer = createMcpServer({ config, store, workspaces, jobs, github, runtimes }, access)
+        // each endpoint serves the single tool catalog for its active harness.
+        const mcpServer = createMcpServer({ config, store, workspaces, jobs, github, runtimes, activeProvider: requestedProvider }, access)
         const transport = new StreamableHTTPServerTransport({
           sessionIdGenerator: undefined,
           enableJsonResponse: true,
