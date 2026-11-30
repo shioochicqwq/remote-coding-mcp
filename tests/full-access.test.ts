@@ -10,7 +10,7 @@ import { startRemoteCodingServer } from '../src/server.js'
 
 const repo = 'demo/full-access-fixture'
 
-test('full access keeps OAuth and workspace ownership but runs commands without the sandbox', async () => {
+test('full access runs host commands and publishes binary Git objects through the authenticated broker', async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'rcm-full-access-'))
   const seed = path.join(root, 'seed')
   const bare = path.join(root, 'remote.git')
@@ -72,12 +72,25 @@ test('full access keeps OAuth and workspace ownership but runs commands without 
 
     const created = await rpc('open_workspace', { repository: repo, task: 'full access smoke' })
     assert.equal(created.isError, undefined, created.content[0].text)
-    const { workspace_id } = JSON.parse(created.content[0].text)
+    const { workspace_id, branch } = JSON.parse(created.content[0].text)
     assert.match((await rpc('read', { workspace_id, file_path: 'note.txt' })).content[0].text, /full access/)
     const job = await rpc('exec', { workspace_id, command: 'echo host-network-ok && test -z "${GITHUB_TOKEN:-}" && id -un' })
     assert.match(job.content[0].text, /status: succeeded/)
     assert.match(job.content[0].text, /host-network-ok/)
     assert.equal((await rpc('exec', { workspace_id, command: 'true', network: 'dependencies' })).isError, true)
+
+    const checkout = path.join(root, 'workspaces', workspace_id, 'checkout')
+    const blob = Buffer.from(Array.from({ length: 256 }, (_, byte) => byte))
+    await fs.writeFile(path.join(checkout, 'bytes.bin'), blob)
+    git(checkout, 'add', 'bytes.bin')
+    git(checkout, 'commit', '-m', 'add binary fixture')
+    const commit = git(checkout, 'rev-parse', 'HEAD')
+
+    const push = await rpc('push_branch', { workspace_id, branch })
+    assert.equal(push.isError, undefined, push.content[0].text)
+    assert.equal(git(bare, 'rev-parse', `refs/heads/${branch}`), commit)
+    assert.deepEqual(execFileSync('/usr/bin/git', ['show', `refs/heads/${branch}:bytes.bin`], { cwd: bare }), blob)
+    assert.equal(git(bare, 'rev-parse', 'refs/heads/main'), git(seed, 'rev-parse', 'HEAD'))
   } finally {
     await app?.close()
     await fs.rm(root, { recursive: true, force: true })

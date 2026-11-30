@@ -48,6 +48,11 @@
 - 验证：60 项自动化测试（含真实沙箱编码往返、真实 npm 依赖安装、Git 发布到本地裸仓库、生命周期与租约）、MCP 协议检查、Chromium 授权回跳检查；CI 在 Node 22 上通过 test/sandbox/package 三个任务。`rcm doctor` 对线上实例 11 项检查 0 失败 1 警告（磁盘余量）。
 - 发布 v0.2.0 及三个产物，仓库改为公开。未执行：干净特权主机上的 systemd 全量安装、pip/Python 依赖实测、对真实 GitHub 远端的写入。
 
+## 2026-11-30 — 修复 full access 的 Git 发布
+
+- 宿主 Git worker 曾把二进制 pack 解码为 UTF-8 再转回 Buffer，导致 broker 的 `index-pack --strict` 在连接远端前拒绝有效的 pack。现在 worker 始终返回原始字节，只由文本调用方解码；broker 校验与分支限制不变。
+- 回归测试走 OAuth 与 `push_branch` 调用，以本地裸仓库验证任务分支提交、二进制文件内容和未变更的 `main`。
+
 ## 2026-11-30 — v0.3.0-preview：二进制/图片回传、纯管道 stdin 与可插拔 Harness Runtime（Phase 0–2）
 
 - 能力 1（二进制/图片回传）：`read` 新增可选 `encoding: "utf8" | "base64" | "image"` 与 `max_bytes`，支持 PNG/JPEG/GIF/WebP 魔数校验（1 MiB 上限，返回 `TextContent` + `ImageContent`）与分块 Base64 二进制读取，并透传至沙箱 `file-worker`。

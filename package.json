@@ -1,6 +1,6 @@
 {
   "name": "remote-coding-mcp",
-  "version": "0.2.0",
+  "version": "0.3.0-preview.1",
   "description": "Self-hosted MCP server providing persistent, sandboxed remote coding workspaces backed by GitHub, with a manual OAuth client registry.",
   "type": "module",
   "private": true,

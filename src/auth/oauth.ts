@@ -361,7 +361,8 @@ export class OAuthService {
     const state = await this.readState()
     const rec = state.tokens[sha256Base64Url(token)]
     const now = Date.now()
-    if (!rec || now >= rec.accessExpiresAt || now >= rec.refreshExpiresAt) return null
+    // A revoked client must invalidate its tokens immediately, not only at the next prune.
+    if (!rec || !state.clients[rec.clientId] || now >= rec.accessExpiresAt || now >= rec.refreshExpiresAt) return null
     return { principal: rec.clientId, canWrite: this.config.deploymentProfile !== 'preview' && rec.scope.split(' ').includes('mcp:write') }
   }
 
