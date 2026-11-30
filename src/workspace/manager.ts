@@ -334,8 +334,8 @@ async function runHostWorkerGit(
   args: readonly string[],
   stdin: Buffer | undefined,
   maxOutputBytes: number,
-): Promise<GitResult> {
-  return await new Promise<GitResult>((resolve, reject) => {
+): ReturnType<WorkerGit> {
+  return new Promise((resolve, reject) => {
     const env: NodeJS.ProcessEnv = {
       PATH: '/usr/bin:/bin',
       HOME: checkoutDir,
@@ -369,7 +369,8 @@ async function runHostWorkerGit(
     })
     proc.once('close', (code) => {
       clearTimeout(timer)
-      resolve({ code: code ?? 1, stdout: Buffer.concat(out).toString('utf8'), stderr: Buffer.concat(err).toString('utf8') })
+      // stdout can be a binary Git pack; decode only at callers that expect text.
+      resolve({ code: code ?? 1, stdout: Buffer.concat(out), stderr: Buffer.concat(err) })
     })
     proc.stdin.end(stdin)
   })
@@ -390,17 +391,11 @@ export class WorkspaceManager {  private readonly broker?: GitBroker
   ) {
     if (config.deploymentProfile === 'isolated') {
       const sandboxed = config.execBackend === 'sandbox'
-      const asBufferResult = (result: GitResult): { code: number; stdout: Buffer; stderr: Buffer } => ({
-        code: result.code, stdout: Buffer.from(result.stdout), stderr: Buffer.from(result.stderr),
-      })
       const workerGit: WorkerGit = testWorkerGit ?? (sandboxed
         ? ((checkoutDir, args, stdin, maxOutputBytes, mode = 'rw') => runSandbox({
           workspaceDir: checkoutDir, workspaceMode: mode, command: '/usr/bin/git', args, stdin, maxOutputBytes,
         }))
-        // Full-access mode keeps the trusted broker and its pack handoff, but the worker-side
-        // Git invocation runs on the host with a clean environment and no credential.
-        : ((checkoutDir, args, stdin, maxOutputBytes) =>
-          runHostWorkerGit(checkoutDir, args, stdin, maxOutputBytes).then(asBufferResult)))
+        : runHostWorkerGit)
       this.workerGit = workerGit
       this.sandboxProbe = testWorkerGit === undefined && sandboxed
       this.broker = new GitBroker({
