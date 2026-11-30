@@ -1,20 +1,19 @@
 import fs from 'node:fs/promises'
-import readline from 'node:readline'
 import { pathToFileURL } from 'node:url'
 import { resolveJailedPath } from './pareto-edit.js'
+import { encodePiFrame, PI_MAX_REQUEST_BYTES, PI_MAX_RESPONSE_BYTES, readPiFrames } from './pi-ipc.js'
 
 type PiWorkerRequest =
-  | { id?: string | number; action: 'describe'; piEntry: string; workspaceRoot: string }
+  | { id: number; action: 'describe'; piEntry: string; workspaceRoot: string }
   | {
-      id?: string | number
+      id: number
       action: 'call'
       piEntry: string
       workspaceRoot: string
       toolName: string
       args: Record<string, unknown>
-      readOnly?: boolean
+      readOnly: boolean
     }
-  | { id?: string | number; action: 'shutdown' }
 
 interface PiToolLike {
   name: string
@@ -109,17 +108,14 @@ async function sanitizeToolArgs(
   return args
 }
 
-function writeResponse(payload: Record<string, unknown>): void {
-  process.stdout.write(`${JSON.stringify(payload)}\n`)
+function writeResponse(id: number, payload: Record<string, unknown>): void {
+  const frame = encodePiFrame({ id, ...payload }, PI_MAX_RESPONSE_BYTES)
+  process.stdout.write(frame ?? `${JSON.stringify({ id, ok: false, error: 'Pi worker output exceeded 2 MiB cap.' })}\n`)
 }
 
-async function handleRequest(req: PiWorkerRequest): Promise<boolean> {
-  if (req.action === 'shutdown') {
-    writeResponse({ ...(req.id !== undefined ? { id: req.id } : {}), ok: true })
-    return false
-  }
-
+async function handleRequest(req: PiWorkerRequest, signal: AbortSignal): Promise<Record<string, unknown>> {
   const workspaceRoot = await fs.realpath(req.workspaceRoot)
+  signal.throwIfAborted()
 
   if (req.action === 'describe') {
     const tools = await loadPiTools(req.piEntry, workspaceRoot)
@@ -134,92 +130,89 @@ async function handleRequest(req: PiWorkerRequest): Promise<boolean> {
       },
       annotations: toolAnnotations(t.name),
     }))
-    writeResponse({ ...(req.id !== undefined ? { id: req.id } : {}), ok: true, tools: defs })
-    return true
+    return { ok: true, tools: defs }
   }
 
-  if (req.action === 'call') {
-    if (!ALLOWED_PI_TOOLS.has(req.toolName)) {
-      throw new Error(`Pi tool "${req.toolName}" is not permitted.`)
-    }
-    if (req.readOnly && !READ_ONLY_PI_TOOLS.has(req.toolName)) {
-      throw new Error(`Pi tool "${req.toolName}" requires write scope.`)
-    }
-    const tools = await loadPiTools(req.piEntry, workspaceRoot)
-    const target = tools.find((t) => t.name === req.toolName)
-    if (!target) {
-      throw new Error(`Pi tool "${req.toolName}" is unavailable in this installation.`)
-    }
-    const safeArgs = await sanitizeToolArgs(workspaceRoot, req.toolName, req.args ?? {})
-    const controller = new AbortController()
-    const raw = await target.execute(`rcm_pi_${Date.now()}`, safeArgs, controller.signal)
-    const content: Array<{ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string }> = []
-    for (const block of raw.content ?? []) {
-      if (block.type === 'text' && typeof block.text === 'string') {
-        content.push({ type: 'text', text: block.text })
-      } else if (block.type === 'image' && typeof block.data === 'string' && typeof block.mimeType === 'string') {
-        content.push({ type: 'image', data: block.data, mimeType: block.mimeType })
-      }
-    }
-    if (content.length === 0) {
-      content.push({ type: 'text', text: '(empty output)' })
-    }
-    writeResponse({
-      ...(req.id !== undefined ? { id: req.id } : {}),
-      ok: true,
-      result: { content, ...(raw.isError ? { isError: true } : {}) },
-    })
-    return true
+  if (!ALLOWED_PI_TOOLS.has(req.toolName)) throw new Error(`Pi tool "${req.toolName}" is not permitted.`)
+  if (req.readOnly && !READ_ONLY_PI_TOOLS.has(req.toolName)) {
+    throw new Error(`Pi tool "${req.toolName}" requires write scope.`)
   }
-
-  throw new Error('Unsupported Pi worker action.')
+  const tools = await loadPiTools(req.piEntry, workspaceRoot)
+  const target = tools.find((t) => t.name === req.toolName)
+  if (!target) throw new Error(`Pi tool "${req.toolName}" is unavailable in this installation.`)
+  const safeArgs = await sanitizeToolArgs(workspaceRoot, req.toolName, req.args)
+  signal.throwIfAborted()
+  const raw = await target.execute(`rcm_pi_${req.id}`, safeArgs, signal)
+  const content: Array<{ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string }> = []
+  for (const block of raw.content ?? []) {
+    if (block.type === 'text' && typeof block.text === 'string') {
+      content.push({ type: 'text', text: block.text })
+    } else if (block.type === 'image' && typeof block.data === 'string' && typeof block.mimeType === 'string') {
+      content.push({ type: 'image', data: block.data, mimeType: block.mimeType })
+    }
+  }
+  if (content.length === 0) content.push({ type: 'text', text: '(empty output)' })
+  return { ok: true, result: { content, ...(raw.isError ? { isError: true } : {}) } }
 }
 
-async function main(): Promise<void> {
+function isObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function main(): void {
   process.umask(0o077)
-  // Keep stdout strictly reserved for JSON-line responses.
+  // These APIs commonly log SDK diagnostics; arbitrary stderr is not returned to clients.
   console.log = (...args: unknown[]) => console.error(...args)
+  console.info = (...args: unknown[]) => console.error(...args)
+  console.debug = (...args: unknown[]) => console.error(...args)
 
-  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity })
-  let queue: Promise<void> = Promise.resolve()
-
-  rl.on('line', (line) => {
-    const trimmed = line.trim()
-    if (!trimmed) return
-    if (Buffer.byteLength(trimmed, 'utf8') > 4 * 1024 * 1024) {
-      writeResponse({ ok: false, error: 'Pi worker input exceeded 4 MiB limit.' })
+  const input = process.stdin
+  let active: { id: number; controller: AbortController } | undefined
+  let closing = false
+  const stop = (code = 0) => {
+    if (closing) return
+    closing = true
+    stopReading()
+    input.pause()
+    process.exitCode = code
+    // The SDK gets a chance to stop its subprocesses before the parent escalates.
+    active?.controller.abort()
+    if (!active) process.exit(code)
+  }
+  const invalidFrame = () => stop(1)
+  const stopReading = readPiFrames(input, PI_MAX_REQUEST_BYTES, (frame) => {
+    let req: unknown
+    try { req = JSON.parse(frame) } catch { /* invalid frame */ }
+    if (!isObject(req)) return invalidFrame()
+    if (req.action === 'shutdown') return stop()
+    if (typeof req.id !== 'number' || !Number.isSafeInteger(req.id) || req.id < 1) return invalidFrame()
+    if (req.action === 'cancel') {
+      if (active?.id === req.id) active.controller.abort()
       return
     }
-    queue = queue.then(async () => {
-      let reqId: string | number | undefined
-      try {
-        const req = JSON.parse(trimmed) as PiWorkerRequest
-        reqId = req.id
-        const keepAlive = await handleRequest(req)
-        if (!keepAlive) {
-          rl.close()
-        }
-      } catch (error: unknown) {
-        writeResponse({
-          ...(reqId !== undefined ? { id: reqId } : {}),
-          ok: false,
-          error: error instanceof Error ? error.message : String(error),
-        })
-      }
-    })
-  })
+    if (active || typeof req.piEntry !== 'string' || typeof req.workspaceRoot !== 'string' ||
+      (req.action !== 'describe' && (req.action !== 'call' || typeof req.toolName !== 'string' ||
+        typeof req.readOnly !== 'boolean' || !isObject(req.args)))) return invalidFrame()
 
-  await new Promise<void>((resolve) => {
-    rl.once('close', () => {
-      void queue.finally(resolve)
-    })
-  })
+    const request = req as PiWorkerRequest
+    const controller = new AbortController()
+    active = { id: request.id, controller }
+    const complete = (payload: Record<string, unknown>) => {
+      active = undefined
+      if (closing) process.exit(process.exitCode ?? 0)
+      writeResponse(request.id, payload)
+    }
+    void handleRequest(request, controller.signal).then(
+      complete,
+      (error: unknown) => complete({ ok: false, error: error instanceof Error ? error.message : String(error) }),
+    ).catch(invalidFrame)
+  }, invalidFrame)
+  input.on('end', () => stop())
+  input.on('close', () => stop())
+  input.on('error', invalidFrame)
+  process.stdout.on('error', invalidFrame)
+  process.on('SIGTERM', () => stop())
+  process.on('SIGINT', () => stop())
 }
 
-void main().catch((error: unknown) => {
-  writeResponse({
-    ok: false,
-    error: error instanceof Error ? error.message : String(error),
-  })
-  process.exitCode = 1
-})
+main()

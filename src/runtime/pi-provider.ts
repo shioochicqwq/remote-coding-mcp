@@ -1,10 +1,11 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
-import readline from 'node:readline'
+import { performance } from 'node:perf_hooks'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { ServerConfig } from '../config.js'
+import { encodePiFrame, PI_MAX_REQUEST_BYTES, PI_MAX_RESPONSE_BYTES, readPiFrames } from './pi-ipc.js'
 import type {
   AuthorizedWorkspaceContext,
   RuntimeHandle,
@@ -29,7 +30,14 @@ const KNOWN_PI_PACKAGES = new Set([
 ])
 
 const PI_WORKER_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), 'pi-worker.js')
-const MAX_WORKER_STDOUT = 2 * 1024 * 1024
+const DEFAULT_MAX_WORKERS = 4
+const DEFAULT_IDLE_MS = 60_000
+const CANCEL_GRACE_MS = 1_500
+const TERM_GRACE_MS = 500
+
+type PiProviderConfig = Pick<ServerConfig, 'runtimeInstallPath' | 'execBackend' | 'deploymentProfile' | 'maxJobTimeoutMs'>
+type PiProviderOptions = { maxWorkers?: number; idleMs?: number }
+type PiWorkerReply = Record<string, unknown> & { id: number; ok: boolean }
 
 function parseNodeMajorMinor(versionStr: string): [number, number] {
   const m = /^v?(\d+)\.(\d+)/.exec(versionStr)
@@ -111,150 +119,220 @@ function buildScrubbedWorkerEnv(workspaceRoot: string): NodeJS.ProcessEnv {
   }
 }
 
+type PendingPiRequest = {
+  id: number
+  finish: (error?: Error, reply?: PiWorkerReply) => void
+  failure?: Error
+}
+
 class PersistentPiWorker {
   private readonly child: ChildProcessWithoutNullStreams
-  private readonly rl: readline.Interface
-  private readonly pending = new Map<
-    number,
-    { resolve: (v: Record<string, unknown>) => void; reject: (err: Error) => void; timer: NodeJS.Timeout; cleanup: () => void }
-  >()
-  private readonly stderrTail: string[] = []
+  private readonly stopped: Promise<void>
+  private pending?: PendingPiRequest
   private nextId = 1
-  private closed = false
+  private stopping = false
+  private exited = false
+  private termTimer?: NodeJS.Timeout
+  private killTimer?: NodeJS.Timeout
 
-  constructor(
-    readonly workspaceRoot: string,
-    private readonly onExit: () => void,
-  ) {
+  constructor(readonly workspaceRoot: string, onExit: () => void) {
     this.child = spawn(process.execPath, [PI_WORKER_PATH], {
       cwd: workspaceRoot,
       env: buildScrubbedWorkerEnv(workspaceRoot),
       stdio: ['pipe', 'pipe', 'pipe'],
     })
-    this.rl = readline.createInterface({ input: this.child.stdout, crlfDelay: Infinity })
-    this.rl.on('line', (line) => {
-      const trimmed = line.trim()
-      if (!trimmed) return
-      if (Buffer.byteLength(trimmed, 'utf8') > MAX_WORKER_STDOUT) {
-        this.destroy(new Error('Pi worker output exceeded 2 MiB cap.'))
-        return
+    const stopReading = readPiFrames(
+      this.child.stdout,
+      PI_MAX_RESPONSE_BYTES,
+      (line) => this.receive(line),
+      () => void this.shutdown(new Error('Pi worker output exceeded 2 MiB cap.')),
+    )
+    const pipeError = () => void this.shutdown(new Error('Pi worker IPC failed.'))
+    this.child.stdin.on('error', pipeError)
+    this.child.stdout.on('error', pipeError)
+    this.child.stderr.on('error', pipeError)
+    // Drain SDK diagnostics, but never reflect arbitrary stderr back to an MCP client.
+    this.child.stderr.resume()
+    this.stopped = new Promise<void>((resolve) => {
+      const finish = () => {
+        if (this.exited) return
+        this.exited = true
+        clearTimeout(this.termTimer)
+        clearTimeout(this.killTimer)
+        stopReading()
+        this.child.stdin.destroy()
+        this.child.stdout.destroy()
+        this.child.stderr.destroy()
+        this.pending?.finish(new Error('Pi worker exited unexpectedly.'))
+        onExit()
+        resolve()
       }
-      let msg: Record<string, unknown>
-      try {
-        msg = JSON.parse(trimmed) as Record<string, unknown>
-      } catch {
-        return
-      }
-      const id = typeof msg.id === 'number' ? msg.id : undefined
-      if (id === undefined) return
-      const entry = this.pending.get(id)
-      if (!entry) return
-      this.pending.delete(id)
-      clearTimeout(entry.timer)
-      entry.cleanup()
-      entry.resolve(msg)
-    })
-    this.child.stderr.on('data', (buf: Buffer) => {
-      if (this.stderrTail.length < 16) {
-        this.stderrTail.push(buf.toString('utf8'))
-      }
-    })
-    this.child.stdin.on('error', () => { /* ignore */ })
-    this.child.once('error', (err) => this.destroy(err))
-    this.child.once('close', () => {
-      const detail = this.stderrTail.join('').trim()
-      this.destroy(new Error(detail || 'Pi worker exited unexpectedly.'))
+      this.child.once('exit', finish)
+      this.child.once('close', finish)
+      this.child.on('error', () => {
+        if (this.child.pid === undefined) finish()
+        else pipeError()
+      })
     })
   }
 
-  get isAlive(): boolean {
-    return !this.closed
+  get isStopping(): boolean {
+    return this.exited || this.stopping
   }
 
-  request(
-    payload: Record<string, unknown>,
-    timeoutMs = 120_000,
-    signal?: AbortSignal,
-  ): Promise<Record<string, unknown>> {
-    if (this.closed) {
-      return Promise.reject(new Error('Pi worker is closed.'))
+  private receive(line: string): void {
+    if (this.isStopping) return
+    let value: unknown
+    try { value = JSON.parse(line) } catch { /* invalid frame */ }
+    const pending = this.pending
+    if (!value || typeof value !== 'object' || !pending ||
+      !('id' in value) || value.id !== pending.id || !('ok' in value) || typeof value.ok !== 'boolean') {
+      void this.shutdown(new Error('Pi worker returned an invalid response frame.'))
+      return
     }
-    if (signal?.aborted) {
-      return Promise.reject(new Error('Pi tool execution aborted.'))
-    }
+    pending.finish(undefined, value as PiWorkerReply)
+  }
+
+  request(payload: Record<string, unknown>, timeoutMs: number, signal?: AbortSignal): Promise<PiWorkerReply> {
+    if (this.isStopping) return Promise.reject(new Error('Pi worker is closed.'))
+    if (this.pending) return Promise.reject(new Error('Pi worker is busy.'))
+    if (signal?.aborted) return Promise.reject(new Error('Pi tool execution aborted.'))
+
     const id = this.nextId++
+    const frame = encodePiFrame({ ...payload, id }, PI_MAX_REQUEST_BYTES)
+    if (!frame) return Promise.reject(new Error('Pi worker input exceeded 4 MiB limit.'))
+
     return new Promise((resolve, reject) => {
-      const onAbort = () => {
-        if (!this.pending.has(id)) return
-        this.pending.delete(id)
-        clearTimeout(timer)
-        this.destroy(new Error('Pi tool execution aborted.'))
-        reject(new Error('Pi tool execution aborted.'))
+      let cancelTimer: NodeJS.Timeout | undefined
+      const cancel = (failure: Error) => {
+        if (this.pending !== pending || pending.failure) return
+        pending.failure = failure
+        clearTimeout(timeout)
+        // Cancellation is an out-of-band frame: it does not wait for the active SDK tool.
+        this.child.stdin.write(`${JSON.stringify({ action: 'cancel', id })}\n`)
+        cancelTimer = setTimeout(() => void this.shutdown(failure), CANCEL_GRACE_MS)
       }
-      const cleanup = () => {
-        signal?.removeEventListener('abort', onAbort)
+      const onAbort = () => cancel(new Error('Pi tool execution aborted.'))
+      const timeout = setTimeout(() => cancel(new Error('Pi worker timed out.')), timeoutMs)
+      const pending: PendingPiRequest = {
+        id,
+        finish: (error, reply) => {
+          this.pending = undefined
+          clearTimeout(timeout)
+          clearTimeout(cancelTimer)
+          signal?.removeEventListener('abort', onAbort)
+          const failure = pending.failure ?? error
+          if (failure) reject(failure)
+          else resolve(reply!)
+        },
       }
-      const timer = setTimeout(() => {
-        if (!this.pending.has(id)) return
-        this.pending.delete(id)
-        cleanup()
-        this.destroy(new Error('Pi worker timed out.'))
-        reject(new Error('Pi worker timed out.'))
-      }, timeoutMs)
+      this.pending = pending
       signal?.addEventListener('abort', onAbort, { once: true })
-      this.pending.set(id, { resolve, reject, timer, cleanup })
-      this.child.stdin.write(`${JSON.stringify({ ...payload, id })}\n`)
+      this.child.stdin.write(frame)
     })
   }
 
-  async shutdown(): Promise<void> {
-    if (this.closed) return
-    try {
-      await Promise.race([
-        this.request({ action: 'shutdown' }, 1500),
-        new Promise((r) => setTimeout(r, 1500)),
-      ])
-    } catch {
-      // ignore
+  shutdown(reason = new Error('Pi worker shut down.')): Promise<void> {
+    if (!this.isStopping) {
+      this.stopping = true
+      if (this.pending) this.pending.failure ??= reason
+      // The worker aborts the active SDK tool before exiting, including Pi's bash process group.
+      this.child.stdin.end('{"action":"shutdown"}\n')
+      this.termTimer = setTimeout(() => {
+        this.child.kill('SIGTERM')
+        this.killTimer = setTimeout(() => this.child.kill('SIGKILL'), TERM_GRACE_MS)
+      }, CANCEL_GRACE_MS)
     }
-    this.destroy(new Error('Pi worker shut down.'))
-  }
-
-  private destroy(err: Error): void {
-    if (this.closed) return
-    this.closed = true
-    this.onExit()
-    this.rl.close()
-    for (const [id, entry] of this.pending) {
-      this.pending.delete(id)
-      clearTimeout(entry.timer)
-      entry.cleanup()
-      entry.reject(err)
-    }
-    try { this.child.kill('SIGKILL') } catch { /* ignore */ }
+    return this.stopped
   }
 }
 
 async function runPiWorker(
   payload: Record<string, unknown>,
   workspaceRoot: string,
-  timeoutMs = 120_000,
-  signal?: AbortSignal,
-): Promise<Record<string, unknown>> {
+  timeoutMs: number,
+): Promise<PiWorkerReply> {
   const worker = new PersistentPiWorker(workspaceRoot, () => {})
   try {
-    return await worker.request(payload, timeoutMs, signal)
+    return await worker.request(payload, timeoutMs)
   } finally {
     await worker.shutdown()
   }
 }
 
+type PiWorkerEntry = {
+  worker: PersistentPiWorker
+  borrowed: boolean
+  idleTimer?: NodeJS.Timeout
+  lastUsed: number
+}
+
+const PI_ISOLATION_MODES = ['development', 'full-access'] as const
+
 export class PiRuntimeProvider implements RuntimeProvider {
   readonly id = 'pi' as const
   private cachedTools: RuntimeToolDefinition[] | null = null
-  private readonly sessions = new Map<string, PersistentPiWorker>()
+  private readonly sessions = new Map<string, PiWorkerEntry>()
+  private readonly maxWorkers: number
+  private readonly idleMs: number
+  private stopping = false
+  private shutdownTask?: Promise<void>
 
-  constructor(private readonly config: Pick<ServerConfig, 'runtimeInstallPath' | 'execBackend' | 'deploymentProfile' | 'maxJobTimeoutMs'>) {}
+  constructor(private readonly config: PiProviderConfig, options: PiProviderOptions = {}) {
+    this.maxWorkers = options.maxWorkers ?? DEFAULT_MAX_WORKERS
+    this.idleMs = options.idleMs ?? DEFAULT_IDLE_MS
+    if (!Number.isSafeInteger(this.maxWorkers) || this.maxWorkers < 1 ||
+      !Number.isSafeInteger(this.idleMs) || this.idleMs < 1 || this.idleMs > 2 ** 31 - 1) {
+      throw new Error('Invalid Pi worker pool limits.')
+    }
+  }
+
+  private async borrow(key: string, workspaceRoot: string): Promise<PiWorkerEntry> {
+    for (;;) {
+      if (this.stopping) throw new Error('Pi runtime is shutting down.')
+      const existing = this.sessions.get(key)
+      if (existing) {
+        if (existing.worker.isStopping) {
+          await existing.worker.shutdown()
+          continue
+        }
+        if (existing.borrowed) throw new Error('Pi workspace worker is busy; retry later.')
+        if (existing.worker.workspaceRoot !== workspaceRoot) {
+          await existing.worker.shutdown()
+          continue
+        }
+        clearTimeout(existing.idleTimer)
+        existing.borrowed = true
+        return existing
+      }
+      if (this.sessions.size >= this.maxWorkers) {
+        let oldest: PiWorkerEntry | undefined
+        for (const entry of this.sessions.values()) {
+          if (!entry.borrowed && !entry.worker.isStopping && (!oldest || entry.lastUsed < oldest.lastUsed)) oldest = entry
+        }
+        if (!oldest) throw new Error('Pi worker pool is full; retry later.')
+        // Stopping workers keep their slots until confirmed exit, so a burst cannot exceed the cap.
+        await oldest.worker.shutdown()
+        continue
+      }
+      const worker = new PersistentPiWorker(workspaceRoot, () => {
+        if (this.sessions.get(key) === entry) this.sessions.delete(key)
+        clearTimeout(entry.idleTimer)
+      })
+      const entry: PiWorkerEntry = { worker, borrowed: true, lastUsed: performance.now() }
+      this.sessions.set(key, entry)
+      return entry
+    }
+  }
+
+  private release(entry: PiWorkerEntry): void {
+    entry.borrowed = false
+    entry.lastUsed = performance.now()
+    if (!this.stopping && !entry.worker.isStopping) {
+      entry.idleTimer = setTimeout(() => void entry.worker.shutdown(), this.idleMs)
+      entry.idleTimer.unref()
+    }
+  }
 
   async probe(): Promise<RuntimeProbe> {
     const resolved = resolvePiInstall(this.config.runtimeInstallPath)
@@ -267,7 +345,7 @@ export class PiRuntimeProvider implements RuntimeProvider {
         installPath: this.config.runtimeInstallPath || null,
         packageName: null,
         supportedModes: ['native'],
-        isolationModes: ['development', 'full-access'],
+        isolationModes: [...PI_ISOLATION_MODES],
         reason: this.config.runtimeInstallPath
           ? `Could not resolve a Pi SDK installation at "${this.config.runtimeInstallPath}".`
           : 'RUNTIME_INSTALL_PATH is not set for Pi.',
@@ -286,7 +364,7 @@ export class PiRuntimeProvider implements RuntimeProvider {
         installPath: resolved.entryPath,
         packageName: resolved.packageName,
         supportedModes: ['native'],
-        isolationModes: ['development', 'full-access'],
+        isolationModes: [...PI_ISOLATION_MODES],
         reason: `@earendil-works/pi-coding-agent@${resolved.version} requires Node >= 22.19.0 (current: ${process.version}).`,
         warnings,
       }
@@ -308,13 +386,13 @@ export class PiRuntimeProvider implements RuntimeProvider {
           installPath: resolved.entryPath,
           packageName: resolved.packageName,
           supportedModes: ['native'],
-          isolationModes: ['development', 'full-access'],
+          isolationModes: [...PI_ISOLATION_MODES],
           reason: typeof response.error === 'string' ? response.error : 'Pi SDK probe returned no coding tools.',
           warnings,
         }
       }
       if (this.config.deploymentProfile === 'isolated' && this.config.execBackend === 'sandbox') {
-        warnings.push('Pi worker currently runs with scrubbed env & path jail; bubblewrap-wrapped Pi worker requires host verification.')
+        warnings.push('Pi does not support isolated sandbox mode; a scrubbed environment and file path checks do not sandbox commands.')
       }
       return {
         id: 'pi',
@@ -324,7 +402,7 @@ export class PiRuntimeProvider implements RuntimeProvider {
         installPath: resolved.entryPath,
         packageName: resolved.packageName,
         supportedModes: ['native'],
-        isolationModes: ['development', 'full-access', 'sandbox'],
+        isolationModes: [...PI_ISOLATION_MODES],
         warnings,
       }
     } catch (err) {
@@ -336,7 +414,7 @@ export class PiRuntimeProvider implements RuntimeProvider {
         installPath: resolved.entryPath,
         packageName: resolved.packageName,
         supportedModes: ['native'],
-        isolationModes: ['development', 'full-access'],
+        isolationModes: [...PI_ISOLATION_MODES],
         reason: err instanceof Error ? err.message : String(err),
         warnings,
       }
@@ -394,17 +472,11 @@ export class PiRuntimeProvider implements RuntimeProvider {
         content: [{ type: 'text', text: `Error: Pi SDK installation not found at "${this.config.runtimeInstallPath}".` }],
       }
     }
+    let entry: PiWorkerEntry | undefined
     try {
-      const key = handle.workspaceId || handle.checkoutDir
-      let worker = this.sessions.get(key)
-      if (!worker || !worker.isAlive || worker.workspaceRoot !== handle.checkoutDir) {
-        if (worker) await worker.shutdown()
-        worker = new PersistentPiWorker(handle.checkoutDir, () => {
-          if (this.sessions.get(key) === worker) this.sessions.delete(key)
-        })
-        this.sessions.set(key, worker)
-      }
-      const response = await worker.request(
+      if (signal?.aborted) throw new Error('Pi tool execution aborted.')
+      entry = await this.borrow(handle.workspaceId, handle.checkoutDir)
+      const response = await entry.worker.request(
         {
           action: 'call',
           piEntry: resolved.entryPath,
@@ -428,14 +500,21 @@ export class PiRuntimeProvider implements RuntimeProvider {
         isError: true,
         content: [{ type: 'text', text: `Error: ${err instanceof Error ? err.message : String(err)}` }],
       }
+    } finally {
+      if (entry) this.release(entry)
     }
   }
 
   async close(_handle: RuntimeHandle): Promise<void> {}
 
-  async shutdown(): Promise<void> {
-    const all = [...this.sessions.values()]
-    this.sessions.clear()
-    await Promise.all(all.map((w) => w.shutdown().catch(() => {})))
+  shutdown(): Promise<void> {
+    if (!this.shutdownTask) {
+      this.stopping = true
+      this.shutdownTask = Promise.all([...this.sessions.values()].map((entry) => {
+        clearTimeout(entry.idleTimer)
+        return entry.worker.shutdown()
+      })).then(() => undefined)
+    }
+    return this.shutdownTask
   }
 }
