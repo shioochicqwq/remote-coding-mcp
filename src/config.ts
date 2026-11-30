@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import { parseDependencyAllowHosts } from './net/host-policy.js'
 
-export const SERVICE_VERSION = '0.2.0'
+export const SERVICE_VERSION = '0.2.1'
 
 export type AuthMode = 'oauth21' | 'bearer' | 'none'
 export type ExecBackend = 'local' | 'podman' | 'sandbox'

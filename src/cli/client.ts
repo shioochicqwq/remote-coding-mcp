@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { CLIENT_ID, validManualRedirect } from '../auth/client-registry.js'
+import { loadServerEnv } from './serverenv.js'
 import { booleanFlag, parseFlags, stringFlag, unknownPositionals } from './args.js'
 import { LAYOUT_FLAGS, layoutFromFlags } from './flags.js'
 import { isSystemPath, type Layout } from './layout.js'
@@ -17,7 +18,18 @@ import {
   slugify,
   statOrNull,
 } from './util.js'
-import { loadServerEnv } from './serverenv.js'
+
+/** Prefer the registry configured for the running service; fall back to <etc>/clients. */
+function registryDir(layout: Layout): string {
+  try {
+    const configured = loadServerEnv(layout).clientsDir
+    if (configured) return configured
+  } catch {
+    // A missing or unreadable env file falls back to the layout default below.
+  }
+  return layout.clientsDir
+}
+
 
 export interface CreateClientResult {
   clientId: string
@@ -77,12 +89,12 @@ export async function createClient(options: {
       'The redirect URI must be an exact HTTPS callback or an explicit-port HTTP loopback callback, without userinfo, fragment or OAuth callback parameters.',
     )
   }
-  const registryStat = statOrNull(layout.clientsDir)
+  const registryStat = statOrNull(registryDir(layout))
   if (!registryStat || !registryStat.isDirectory()) {
-    throw new CliError(`OAuth client registry ${layout.clientsDir} does not exist.`, 'Run "sudo rcm setup" to create it.')
+    throw new CliError(`OAuth client registry ${registryDir(layout)} does not exist.`, 'Run "sudo rcm setup" to create it.')
   }
-  if (!isRoot() && (isSystemPath(layout.etc) || isSystemPath(layout.clientsDir))) {
-    throw new CliError(`Managing ${layout.clientsDir} requires root.`, 'Re-run with sudo.')
+  if (!isRoot() && (isSystemPath(layout.etc) || isSystemPath(registryDir(layout)))) {
+    throw new CliError(`Managing ${registryDir(layout)} requires root.`, 'Re-run with sudo.')
   }
   if (options.outFile !== undefined && !path.isAbsolute(options.outFile)) {
     throw new CliError('--out must be an absolute path.')
@@ -104,7 +116,7 @@ export async function createClient(options: {
   }
   const result = await run(
     process.execPath,
-    [entry, 'oauth-client', 'create', layout.clientsDir, name, options.redirectUri, outputFile],
+    [entry, 'oauth-client', 'create', registryDir(layout), name, options.redirectUri, outputFile],
     { timeoutMs: 30_000, env: childEnv },
   )
   if (result.code !== 0) {
@@ -217,9 +229,9 @@ interface ListedClient {
 }
 
 async function delegatedList(layout: Layout): Promise<ListedClient[]> {
-  const registry = statOrNull(layout.clientsDir)
+  const registry = statOrNull(registryDir(layout))
   if (!registry || !registry.isDirectory()) {
-    throw new CliError(`OAuth client registry ${layout.clientsDir} does not exist.`, 'Run "sudo rcm setup" to create it, or create a client first.')
+    throw new CliError(`OAuth client registry ${registryDir(layout)} does not exist.`, 'Run "sudo rcm setup" to create it, or create a client first.')
   }
   const entry = path.join(layout.root, 'dist', 'src', 'index.js')
   if (!fs.existsSync(entry)) throw new CliError(`Build output not found at ${entry}.`, 'Run "npm run build" or reinstall the release.')
@@ -227,7 +239,7 @@ async function delegatedList(layout: Layout): Promise<ListedClient[]> {
   for (const key of ['GITHUB_TOKEN', 'GH_TOKEN', 'OAUTH_ADMIN_PASSWORD', 'MCP_BEARER_TOKEN', 'CREDENTIALS_DIRECTORY']) {
     delete childEnv[key]
   }
-  const result = await run(process.execPath, [entry, 'oauth-client', 'list', layout.clientsDir], { timeoutMs: 20_000, env: childEnv })
+  const result = await run(process.execPath, [entry, 'oauth-client', 'list', registryDir(layout)], { timeoutMs: 20_000, env: childEnv })
   if (result.code !== 0) {
     throw new CliError(
       `Listing OAuth clients failed: ${firstLine(result.stderr) || `exit ${result.code}`}`,
@@ -263,7 +275,7 @@ async function runClientList(argv: readonly string[]): Promise<number> {
     return 0
   }
   if (rows.length === 0) {
-    output.line(`No OAuth clients registered in ${layout.clientsDir}.`)
+    output.line(`No OAuth clients registered in ${registryDir(layout)}.`)
     output.line('Create one with: rcm client create "<name>" "<redirect-uri>"')
     return 0
   }
@@ -290,7 +302,7 @@ async function runClientRevoke(argv: readonly string[]): Promise<number> {
   if (!CLIENT_ID.test(clientId)) throw new CliError(`Invalid OAuth client ID "${clientId}".`)
   const layout = layoutFromFlags(parsed.flags)
   if (!isRoot() && isSystemPath(layout.etc)) {
-    throw new CliError(`Revoking clients in ${layout.clientsDir} requires root.`, 'Re-run with sudo.')
+    throw new CliError(`Revoking clients in ${registryDir(layout)} requires root.`, 'Re-run with sudo.')
   }
   const confirmed = await confirmAction(`Revoke OAuth client ${clientId}? Existing grants may need re-approval.`, booleanFlag(parsed.flags, 'yes'))
   if (!confirmed) {
@@ -303,7 +315,7 @@ async function runClientRevoke(argv: readonly string[]): Promise<number> {
   for (const key of ['GITHUB_TOKEN', 'GH_TOKEN', 'OAUTH_ADMIN_PASSWORD', 'MCP_BEARER_TOKEN', 'CREDENTIALS_DIRECTORY']) {
     delete childEnv[key]
   }
-  const result = await run(process.execPath, [entry, 'oauth-client', 'revoke', layout.clientsDir, clientId], { timeoutMs: 20_000, env: childEnv })
+  const result = await run(process.execPath, [entry, 'oauth-client', 'revoke', registryDir(layout), clientId], { timeoutMs: 20_000, env: childEnv })
   if (result.code !== 0) {
     throw new CliError(`Revoking ${clientId} failed: ${firstLine(result.stderr) || `exit ${result.code}`}`)
   }
