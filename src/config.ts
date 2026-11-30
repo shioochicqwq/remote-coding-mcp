@@ -1,11 +1,13 @@
 import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import { parseDependencyAllowHosts } from './net/host-policy.js'
+import { evaluateRuntimeMatrix, type RuntimeProviderId, type RuntimeToolMode } from './runtime/provider.js'
 
 export const SERVICE_VERSION = '0.2.0'
 
 export type AuthMode = 'oauth21' | 'bearer' | 'none'
 export type ExecBackend = 'local' | 'podman' | 'sandbox'
+export type { RuntimeProviderId, RuntimeToolMode } from './runtime/provider.js'
 
 export interface ServerConfig {
   host: string
@@ -36,6 +38,14 @@ export interface ServerConfig {
   podmanNetwork: string
   /** Package registry hosts reachable through `exec` with network: 'dependencies'. Empty disables it. */
   dependencyAllowHosts: string[]
+  /** Pluggable tool runtime provider (default 'native'). Kept separate from execBackend. */
+  runtimeProvider: RuntimeProviderId
+  /** MCP tool contract mode ('compatible' or 'native'). */
+  runtimeToolMode: RuntimeToolMode
+  /** Administrator-selected absolute path to an external harness SDK or binary. */
+  runtimeInstallPath: string
+  /** Optional harness preset name (e.g., 'pareto'). */
+  runtimePreset: string
 }
 
 function parseIntEnv(name: string, fallback: number, min = 1): number {
@@ -89,6 +99,17 @@ export function assertSafeStartup(config: ServerConfig): void {
       !config.githubToken || (!config.oauthClientRegistry && !config.oauthRedirectUri) || config.workspaceDir === config.dataDir || config.workspaceDir === '/')) {
     throw new Error('Isolated mode requires the sandbox (or ALLOW_UNSANDBOXED_EXEC=1 for full access), separate workspace storage, a repository policy and a GitHub credential.')
   }
+  const matrix = evaluateRuntimeMatrix({
+    runtimeProvider: config.runtimeProvider,
+    runtimeToolMode: config.runtimeToolMode,
+    runtimeInstallPath: config.runtimeInstallPath,
+    deploymentProfile: config.deploymentProfile,
+    execBackend: config.execBackend,
+    allowUnsandboxedExec: config.allowUnsandboxedExec,
+  })
+  if (!matrix.allowed) {
+    throw new Error(matrix.reason ?? 'Unsupported runtime provider configuration.')
+  }
 }
 
 export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig {
@@ -110,6 +131,18 @@ export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig 
 
   const execBackendRaw = (process.env.EXEC_BACKEND ?? 'local').trim().toLowerCase()
   const execBackend: ExecBackend = execBackendRaw === 'podman' || execBackendRaw === 'sandbox' ? execBackendRaw : 'local'
+  const runtimeProviderRaw = (process.env.RUNTIME_PROVIDER ?? 'native').trim().toLowerCase()
+  if (runtimeProviderRaw !== 'native' && runtimeProviderRaw !== 'pi' && runtimeProviderRaw !== 'dsh' && runtimeProviderRaw !== 'codex') {
+    throw new Error(`Invalid RUNTIME_PROVIDER "${runtimeProviderRaw}".`)
+  }
+  const runtimeProvider: RuntimeProviderId = runtimeProviderRaw
+  const runtimeToolModeRaw = (process.env.RUNTIME_TOOL_MODE ?? (runtimeProvider === 'native' ? 'compatible' : 'native')).trim().toLowerCase()
+  if (runtimeToolModeRaw !== 'compatible' && runtimeToolModeRaw !== 'native') {
+    throw new Error(`Invalid RUNTIME_TOOL_MODE "${runtimeToolModeRaw}".`)
+  }
+  const runtimeToolMode: RuntimeToolMode = runtimeToolModeRaw
+  const runtimeInstallPath = process.env.RUNTIME_INSTALL_PATH?.trim() ?? ''
+  const runtimePreset = process.env.RUNTIME_PRESET?.trim() ?? ''
   const profile = process.env.DEPLOYMENT_PROFILE ?? 'development'
   if (profile !== 'development' && profile !== 'preview' && profile !== 'isolated') throw new Error('Invalid DEPLOYMENT_PROFILE.')
   const workspaceDir = path.resolve(process.env.WORKSPACE_DIR ?? path.join(overrides.dataDir ?? dataDir, 'workspaces'))
@@ -152,6 +185,10 @@ export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig 
     podmanImage: process.env.PODMAN_IMAGE ?? 'docker.io/library/node:22-bookworm',
     podmanNetwork: process.env.PODMAN_NETWORK ?? 'slirp4netns',
     dependencyAllowHosts: parseDependencyAllowHosts(process.env.DEPENDENCY_ALLOW_HOSTS),
+    runtimeProvider,
+    runtimeToolMode,
+    runtimeInstallPath,
+    runtimePreset,
     ...overrides,
   }
 }

@@ -1,20 +1,27 @@
 import { SANDBOX_WORKSPACE } from './sandbox.js'
-import { batchEditWorkspaceFile, grepWorkspace, readWorkspaceFile, writeWorkspaceFile } from './local-tools.js'
+import {
+  batchEditWorkspaceFile,
+  grepWorkspace,
+  type ReadEncoding,
+  type ReadFileResult,
+  readWorkspaceFileContent,
+  writeWorkspaceFile,
+} from './local-tools.js'
 import { EditError, type EditOperation } from './pareto-edit.js'
 
 export type WorkspaceFileOperation =
-  | { kind: 'read'; filePath: string; offsetLine?: number; limitLines: number; maxBytes: number; offsetByte?: number }
+  | { kind: 'read'; filePath: string; offsetLine?: number; limitLines: number; maxBytes: number; offsetByte?: number; encoding?: ReadEncoding }
   | { kind: 'grep'; pattern: string; subpath?: string; caseSensitive?: boolean; maxMatches?: number; maxBytes: number; offsetMatches?: number; literal?: boolean }
   | { kind: 'edit'; filePath: string; edits: EditOperation[] }
   | { kind: 'write'; filePath: string; content: string; overwrite?: boolean }
 
-async function run(operation: WorkspaceFileOperation): Promise<string> {
+async function run(operation: WorkspaceFileOperation): Promise<ReadFileResult> {
   const input = { ...operation, workspaceRoot: SANDBOX_WORKSPACE }
   switch (input.kind) {
-    case 'read': return readWorkspaceFile(input)
-    case 'grep': return grepWorkspace(input)
-    case 'edit': return batchEditWorkspaceFile(input)
-    case 'write': return writeWorkspaceFile(input)
+    case 'read': return readWorkspaceFileContent(input)
+    case 'grep': return { text: await grepWorkspace(input) }
+    case 'edit': return { text: await batchEditWorkspaceFile(input) }
+    case 'write': return { text: await writeWorkspaceFile(input) }
     default: throw new Error('Unsupported workspace operation')
   }
 }
@@ -29,7 +36,8 @@ async function main(): Promise<void> {
     chunks.push(chunk)
   }
   const operation = JSON.parse(Buffer.concat(chunks).toString('utf8')) as WorkspaceFileOperation
-  process.stdout.write(JSON.stringify({ ok: true, text: await run(operation) }))
+  const result = await run(operation)
+  process.stdout.write(JSON.stringify({ ok: true, text: result.text, ...(result.image ? { image: result.image } : {}) }))
 }
 
 void main().catch((error: unknown) => {

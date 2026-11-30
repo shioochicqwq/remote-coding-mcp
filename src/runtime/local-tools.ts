@@ -11,6 +11,8 @@ import {
   withFileMutationQueue,
 } from './pareto-edit.js'
 
+export type ReadEncoding = 'utf8' | 'base64' | 'image'
+
 export interface ReadOptions {
   workspaceRoot: string
   filePath: string
@@ -18,6 +20,124 @@ export interface ReadOptions {
   offsetByte?: number
   limitLines?: number
   maxBytes?: number
+  encoding?: ReadEncoding
+}
+
+export interface ReadFileResult {
+  text: string
+  image?: { data: string; mimeType: string }
+}
+
+const MAX_IMAGE_BYTES = 1024 * 1024
+const DEFAULT_BASE64_BYTES = 64 * 1024
+const MAX_BASE64_BYTES = 256 * 1024
+const SUPPORTED_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp'])
+
+export function detectBinaryMimeType(header: Buffer): string {
+  if (header.length >= 8 &&
+      header[0] === 0x89 && header[1] === 0x50 && header[2] === 0x4e && header[3] === 0x47 &&
+      header[4] === 0x0d && header[5] === 0x0a && header[6] === 0x1a && header[7] === 0x0a) {
+    return 'image/png'
+  }
+  if (header.length >= 3 && header[0] === 0xff && header[1] === 0xd8 && header[2] === 0xff) {
+    return 'image/jpeg'
+  }
+  if (header.length >= 6 &&
+      (header.subarray(0, 6).toString('ascii') === 'GIF87a' ||
+       header.subarray(0, 6).toString('ascii') === 'GIF89a')) {
+    return 'image/gif'
+  }
+  if (header.length >= 12 &&
+      header.subarray(0, 4).toString('ascii') === 'RIFF' &&
+      header.subarray(8, 12).toString('ascii') === 'WEBP') {
+    return 'image/webp'
+  }
+  if (header.length >= 5 && header.subarray(0, 5).toString('ascii') === '%PDF-') {
+    return 'application/pdf'
+  }
+  return 'application/octet-stream'
+}
+
+export async function readWorkspaceFileContent(opts: ReadOptions): Promise<ReadFileResult> {
+  const encoding = opts.encoding ?? 'utf8'
+  if (encoding === 'utf8') {
+    return { text: await readWorkspaceFile(opts) }
+  }
+  if (encoding !== 'base64' && encoding !== 'image') {
+    throw new EditError(`Unsupported read encoding "${String(opts.encoding)}". Use "utf8", "base64", or "image".`, 'INVALID_READ_ENCODING')
+  }
+  const { absPath, relPath } = await resolveJailedPath(opts.workspaceRoot, opts.filePath)
+  const startByte = opts.offsetByte ?? 0
+  if (!Number.isSafeInteger(startByte) || startByte < 0) {
+    throw new EditError('Invalid read range.', 'READ_RANGE')
+  }
+  if (encoding === 'image' && startByte > 0) {
+    throw new EditError('encoding="image" does not support offset_byte > 0; use encoding="base64" for chunked reads.', 'READ_RANGE')
+  }
+  const file = await fs.open(absPath, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0))
+  try {
+    const stat = await file.stat()
+    if (!stat.isFile()) throw new EditError(`Path "${relPath}" is not a regular file.`, 'NOT_A_FILE')
+    const headBuf = Buffer.alloc(Math.min(16, stat.size))
+    if (headBuf.length > 0) {
+      await file.read(headBuf, 0, headBuf.length, 0)
+    }
+    const mimeType = detectBinaryMimeType(headBuf)
+    if (encoding === 'image') {
+      if (!SUPPORTED_IMAGE_MIMES.has(mimeType)) {
+        throw new EditError(
+          `File "${relPath}" is not a supported image (detected ${mimeType}; supported: png, jpeg, gif, webp). Use encoding="base64" for arbitrary binary files.`,
+          'UNSUPPORTED_IMAGE_TYPE',
+        )
+      }
+      if (stat.size > MAX_IMAGE_BYTES) {
+        throw new EditError(
+          `Image "${relPath}" (${stat.size} bytes) exceeds the ${MAX_IMAGE_BYTES} byte limit for encoding="image". Use encoding="base64" with offset_byte to read in chunks.`,
+          'IMAGE_TOO_LARGE',
+        )
+      }
+      const data = Buffer.allocUnsafe(stat.size)
+      let pos = 0
+      while (pos < stat.size) {
+        const { bytesRead } = await file.read(data, pos, stat.size - pos, pos)
+        if (!bytesRead) break
+        pos += bytesRead
+      }
+      const slice = data.subarray(0, pos)
+      return {
+        text: `File: ${relPath} (${pos} bytes, ${mimeType})`,
+        image: { data: slice.toString('base64'), mimeType },
+      }
+    }
+    if (stat.size > 0 && startByte >= stat.size) {
+      return { text: `File: ${relPath} (${stat.size} bytes, ${mimeType}, encoding=base64)\nRequested offset_byte=${startByte} is past EOF.` }
+    }
+    const requestedBytes = opts.maxBytes ?? DEFAULT_BASE64_BYTES
+    const limit = Number.isFinite(requestedBytes)
+      ? Math.max(512, Math.min(MAX_BASE64_BYTES, Math.trunc(requestedBytes)))
+      : DEFAULT_BASE64_BYTES
+    const toRead = Math.min(limit, Math.max(0, stat.size - startByte))
+    const data = Buffer.allocUnsafe(toRead)
+    let pos = 0
+    while (pos < toRead) {
+      const { bytesRead } = await file.read(data, pos, toRead - pos, startByte + pos)
+      if (!bytesRead) break
+      pos += bytesRead
+    }
+    const endByte = startByte + pos
+    const lines = [
+      `File: ${relPath} (${stat.size} bytes, ${mimeType}, encoding=base64)`,
+      `bytes: ${startByte}-${endByte} of ${stat.size}`,
+    ]
+    if (endByte < stat.size) {
+      lines.push(`next_offset_byte: ${endByte}`)
+    }
+    lines.push('--- base64 ---')
+    lines.push(data.subarray(0, pos).toString('base64'))
+    return { text: lines.join('\n') }
+  } finally {
+    await file.close()
+  }
 }
 
 export async function readWorkspaceFile(opts: ReadOptions): Promise<string> {

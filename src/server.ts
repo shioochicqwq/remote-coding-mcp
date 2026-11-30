@@ -10,6 +10,8 @@ import { assertSafeStartup, SERVICE_VERSION, type ServerConfig } from './config.
 import { GitHubClient } from './github/client.js'
 import { createMcpServer } from './protocol/server.js'
 import { JobManager } from './runtime/job-manager.js'
+import { createExternalRuntimeProvider } from './runtime/registry.js'
+import type { RuntimeToolDefinition } from './runtime/provider.js'
 import { WorkspaceManager } from './workspace/manager.js'
 import { StateStore } from './workspace/store.js'
 
@@ -55,6 +57,11 @@ export async function startRemoteCodingServer(config: ServerConfig, options: {
 
   const jobs = new JobManager(config, store, workspaces)
   const interruptedCount = await jobs.init()
+  const externalRuntime = createExternalRuntimeProvider(config)
+  let externalTools: RuntimeToolDefinition[] | undefined
+  if (externalRuntime) {
+    externalTools = await externalRuntime.describeTools(config.runtimeToolMode)
+  }
 
   const github = new GitHubClient(config)
   const oauth = new OAuthService(config)
@@ -103,6 +110,8 @@ export async function startRemoteCodingServer(config: ServerConfig, options: {
             deployment_profile: config.deploymentProfile,
             exec_backend: config.deploymentProfile === 'preview' ? 'disabled' : config.execBackend,
             isolation: config.deploymentProfile === 'isolated' && config.execBackend === 'sandbox' ? 'sandbox' : 'none',
+            runtime_provider: config.runtimeProvider,
+            runtime_tool_mode: config.runtimeToolMode,
             interrupted_recovered_on_boot: interruptedCount,
           }),
         )
@@ -171,7 +180,7 @@ export async function startRemoteCodingServer(config: ServerConfig, options: {
 
         // Fresh stateless McpServer + StreamableHTTPServerTransport per request:
         // zero dependency on MCP transport session IDs; all state lives in durable workspaces.
-        const mcpServer = createMcpServer({ config, workspaces, jobs, github }, access)
+        const mcpServer = createMcpServer({ config, workspaces, jobs, github, externalRuntime: externalRuntime ?? undefined, externalTools }, access)
         const transport = new StreamableHTTPServerTransport({
           sessionIdGenerator: undefined,
           enableJsonResponse: true,

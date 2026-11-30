@@ -41,6 +41,10 @@ export const ENV_FALLBACK_KEYS = [
   'ALLOWED_REPOS',
   'DATA_DIR',
   'WORKSPACE_DIR',
+  'RUNTIME_PROVIDER',
+  'RUNTIME_TOOL_MODE',
+  'RUNTIME_INSTALL_PATH',
+  'RUNTIME_PRESET',
 ] as const
 
 export function loadServerEnv(layout: Layout): ServerEnv {
