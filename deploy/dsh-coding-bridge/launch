@@ -1,0 +1,8 @@
+#!/bin/sh
+# Start the provisioning helper without inherited Node loader or credential variables.
+node=${DSH_NODE_PATH:-/usr/local/bin/node}
+case "$node" in /*) ;; *) printf '%s\n' 'DSH_NODE_PATH must be absolute' >&2; exit 2 ;; esac
+exec /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 \
+  DSH_HOME="${DSH_HOME-}" DSH_WORKSPACE="${DSH_WORKSPACE-}" \
+  DSH_CLI_PATH="${DSH_CLI_PATH-}" DSH_PARETO_PATH="${DSH_PARETO_PATH-}" \
+  "$node" "${0%/*}/launch.mjs" "$@"

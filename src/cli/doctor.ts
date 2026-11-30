@@ -27,7 +27,10 @@ import {
   nodeVersionOk,
   probeSandbox,
 } from './probe.js'
+import { evaluateRuntimeMatrix, type RuntimeProviderId, type RuntimeToolMode } from '../runtime/provider.js'
+import { probeRuntimeProvider } from '../runtime/registry.js'
 import {
+  dshBridgeEnv,
   fetchHealth,
   isFullAccess,
   loadServerEnv,
@@ -66,6 +69,7 @@ export async function runDoctor(layout: Layout, options: DoctorOptions = {}): Pr
   const fullAccess = isFullAccess(env)
 
   checks.push(checkRuntime(layout, tools, checks))
+  checks.push(await checkRuntimeProvider(env, fullAccess))
   checks.push(await checkSandbox(serviceUser, passwd !== null && isRoot(), fullAccess))
   checks.push(checkConfiguration(layout, env))
   checks.push(checkPermissions(layout, env, serviceUser, passwd))
@@ -135,6 +139,39 @@ function checkRuntime(layout: Layout, tools: Awaited<ReturnType<typeof detectToo
         ? 'Upgrade Git/bubblewrap, or run "sudo rcm setup" to install the release runtime.'
         : undefined
   return makeCheck('runtime', 'runtime versions', state.status, details.join('; '), hint)
+}
+
+async function checkRuntimeProvider(env: ReturnType<typeof loadServerEnv>, fullAccess: boolean): Promise<Check> {
+  const provider = (env.values.RUNTIME_PROVIDER || 'native') as RuntimeProviderId
+  const mode = (env.values.RUNTIME_TOOL_MODE || (provider === 'native' ? 'compatible' : 'native')) as RuntimeToolMode
+  const installPath = (provider === 'dsh' && env.values.DSH_INSTALL_PATH) || env.values.RUNTIME_INSTALL_PATH || ''
+  const execBackend = (env.execBackend || 'sandbox') as 'local' | 'podman' | 'sandbox'
+  const deploymentProfile = (env.profile || 'isolated') as 'development' | 'preview' | 'isolated'
+  const matrix = evaluateRuntimeMatrix({
+    runtimeProvider: provider,
+    runtimeToolMode: mode,
+    runtimeInstallPath: installPath,
+    deploymentProfile,
+    execBackend,
+    allowUnsandboxedExec: fullAccess,
+  })
+  const probe = await probeRuntimeProvider(provider, {
+    installPath: installPath || undefined,
+    config: { execBackend, deploymentProfile, maxJobTimeoutMs: 120_000 },
+    runtimePreset: env.values.RUNTIME_PRESET,
+    dshBridgeEnv: dshBridgeEnv(env.values),
+  })
+  const summary = `provider=${provider} mode=${mode} isolation=${matrix.effectiveIsolation}${probe.version ? ` version=${probe.version}` : ''}${installPath ? ` path=${installPath}` : ''}`
+  if (!matrix.allowed) {
+    return makeCheck('runtime-provider', 'coding runtime provider', 'FAIL', `${summary}; ${matrix.reason}`, 'Run "rcm runtime use native" or fix RUNTIME_* configuration.')
+  }
+  if (!probe.available) {
+    return makeCheck('runtime-provider', 'coding runtime provider', 'FAIL', `${summary}; ${probe.reason ?? 'unavailable'}`, 'Verify the harness installation or switch back with "rcm runtime use native".')
+  }
+  if (probe.warnings.length > 0) {
+    return makeCheck('runtime-provider', 'coding runtime provider', 'WARN', `${summary}; ${probe.warnings.join('; ')}`)
+  }
+  return makeCheck('runtime-provider', 'coding runtime provider', 'PASS', summary)
 }
 
 async function checkSandbox(serviceUser: string, runAsServiceUser: boolean, fullAccess: boolean): Promise<Check> {

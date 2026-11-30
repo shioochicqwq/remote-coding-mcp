@@ -134,3 +134,30 @@ test('the cap requires discarded bytes, persists while running, and survives res
   assert.equal(legacy.outputCapped, false)
   assert.equal(legacy.truncated, false)
 })
+
+test('stdin_open enables pure piped stdin writes and EOF close without PTY', async (t) => {
+  const { jobs, ws } = await fixture(t)
+  const closed = await jobs.execCommand({ workspaceId: ws.id, syncWaitMs: 50, command: 'sleep 2' })
+  assert.equal(closed.job.status, 'running')
+  await assert.rejects(jobs.writeJobStdin({ jobId: closed.job.id, stdin: 'hi\n' }), /not started with stdin_open=true/)
+  await jobs.cancelJob(closed.job.id)
+
+  const interactive = await jobs.execCommand({
+    workspaceId: ws.id,
+    syncWaitMs: 50,
+    stdinOpen: true,
+    command: `node -e 'process.stdin.setEncoding("utf8"); process.stdin.on("data", d => process.stdout.write("GOT:" + d.trim() + "\\n")); process.stdin.on("end", () => process.stdout.write("EOF\\n"))'`,
+  })
+  assert.equal(interactive.job.status, 'running')
+  const step1 = await jobs.writeJobStdin({ jobId: interactive.job.id, stdin: 'hello\n', waitMs: 300, cursor: interactive.nextCursor })
+  assert.equal(step1.job.status, 'running')
+  assert.match(step1.output, /GOT:hello/)
+
+  const step2 = await jobs.writeJobStdin({ jobId: interactive.job.id, stdin: 'world\n', closeStdin: true, waitMs: 500, cursor: step1.nextCursor })
+  assert.equal(step2.job.status, 'succeeded')
+  assert.equal(step2.job.exitCode, 0)
+  assert.match(step2.output, /GOT:world/)
+  assert.match(step2.output, /EOF/)
+
+  await assert.rejects(jobs.writeJobStdin({ jobId: interactive.job.id, stdin: 'late\n' }), /is not running/)
+})

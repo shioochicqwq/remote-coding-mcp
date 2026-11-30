@@ -3,16 +3,19 @@ import { z } from 'zod'
 import { SERVICE_VERSION, type ServerConfig } from '../config.js'
 import type { McpAuthorization } from '../auth/oauth.js'
 import type { WorkspaceFileOperation } from '../runtime/file-worker.js'
-import { runWorkspaceFileOperation } from '../runtime/sandbox-runner.js'
+import { runWorkspaceFileOperationResult, type WorkspaceFileResult } from '../runtime/sandbox-runner.js'
 import { GitHubClient } from '../github/client.js'
 import { type ExecResult, JobManager } from '../runtime/job-manager.js'
 import {
   batchEditWorkspaceFile,
   grepWorkspace,
-  readWorkspaceFile,
+  readWorkspaceFileContent,
   writeWorkspaceFile,
 } from '../runtime/local-tools.js'
 import { EditError } from '../runtime/pareto-edit.js'
+import type { RuntimeProviderId, RuntimeToolDefinition } from '../runtime/provider.js'
+import type { RuntimePool } from '../runtime/registry.js'
+import type { StateStore } from '../workspace/store.js'
 import { WorkspaceManager } from '../workspace/manager.js'
 
 export const SERVER_INSTRUCTIONS = [
@@ -25,6 +28,18 @@ export const SERVER_INSTRUCTIONS = [
 
 function textOk(text: string) {
   return { content: [{ type: 'text' as const, text }] }
+}
+
+function fileResultOk(result: WorkspaceFileResult) {
+  if (result.image) {
+    return {
+      content: [
+        { type: 'text' as const, text: result.text },
+        { type: 'image' as const, data: result.image.data, mimeType: result.image.mimeType },
+      ],
+    }
+  }
+  return textOk(result.text)
 }
 
 function textErr(err: unknown) {
@@ -72,13 +87,66 @@ type ToolMeta = {
   }
 }
 
-type ToolHandler = (args: any) => Promise<ReturnType<typeof textOk> | ReturnType<typeof textErr>>
+type ToolHandler = (args: any) => Promise<ReturnType<typeof textOk> | ReturnType<typeof fileResultOk> | ReturnType<typeof textErr>>
+
+function jsonSchemaPropertyToZod(schema: Record<string, unknown>, required: boolean): z.ZodTypeAny {
+  const desc = typeof schema.description === 'string' ? schema.description : undefined
+  let base: z.ZodTypeAny
+  if (Array.isArray(schema.enum) && schema.enum.length > 0 && schema.enum.every((v) => typeof v === 'string')) {
+    base = z.enum(schema.enum as [string, ...string[]])
+  } else if (schema.type === 'string') {
+    base = z.string()
+  } else if (schema.type === 'number') {
+    base = z.number()
+  } else if (schema.type === 'integer') {
+    base = z.number().int()
+  } else if (schema.type === 'boolean') {
+    base = z.boolean()
+  } else if (schema.type === 'array') {
+    const items = (schema.items && typeof schema.items === 'object' ? schema.items : { type: 'string' }) as Record<string, unknown>
+    base = z.array(jsonSchemaPropertyToZod(items, true))
+  } else if (schema.type === 'object') {
+    const props = (schema.properties && typeof schema.properties === 'object' ? schema.properties : {}) as Record<string, Record<string, unknown>>
+    const reqSet = new Set(Array.isArray(schema.required) ? schema.required.filter((r): r is string => typeof r === 'string') : [])
+    const shape: Record<string, z.ZodTypeAny> = {}
+    for (const [k, v] of Object.entries(props)) {
+      shape[k] = jsonSchemaPropertyToZod(v, reqSet.has(k))
+    }
+    base = z.object(shape)
+  } else {
+    base = z.string()
+  }
+  const withOpt = required ? base : base.optional()
+  return desc ? withOpt.describe(desc) : withOpt
+}
+
+function buildExternalToolInputSchema(def: RuntimeToolDefinition): Record<string, z.ZodTypeAny> {
+  const shape: Record<string, z.ZodTypeAny> = {
+    workspace_id: z.string().min(1).describe('Target workspace ID.'),
+  }
+  const reqSet = new Set(def.parameters.required ?? [])
+  for (const [key, rawProp] of Object.entries(def.parameters.properties ?? {})) {
+    if (key === 'workspace_id') continue
+    if (rawProp && typeof rawProp === 'object') {
+      shape[key] = jsonSchemaPropertyToZod(rawProp as Record<string, unknown>, reqSet.has(key))
+    }
+  }
+  return shape
+}
 
 export interface McpAppDeps {
   config: ServerConfig
+  store?: StateStore
   workspaces: WorkspaceManager
   jobs: JobManager
   github: GitHubClient
+  runtimes?: RuntimePool
+  /** Active harness for this MCP endpoint or session; exposes only this harness's tool catalog. */
+  activeProvider?: RuntimeProviderId
+  /** Optional MCP session ID for per-session dynamic harness mounting. */
+  sessionId?: string
+  /** Callback to mount a harness onto the current dynamic MCP session when opening a workspace. */
+  onMountHarness?: (provider: RuntimeProviderId, workspaceId: string) => { mounted: boolean; catalogSwitched: boolean }
 }
 
 export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): McpServer {
@@ -88,23 +156,32 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
       ? 'Read-only deployment preview. Only workspace listing is available; command execution and GitHub operations are disabled.'
       : SERVER_INSTRUCTIONS },
   )
+  const activeProvider: RuntimeProviderId = deps.activeProvider ?? deps.config.runtimeProvider
+  const activeExternal = activeProvider === 'native' ? undefined : deps.runtimes?.get(activeProvider)
   function addTool(name: string, meta: ToolMeta, handler: ToolHandler): void {
     if (deps.config.deploymentProfile === 'preview' && name !== 'list_workspaces') return
     if (!access.canWrite && !meta.annotations.readOnlyHint) return
     ;(server.registerTool as Function)(name, meta, handler)
   }
-  async function fileOperation(workspaceId: string, input: WorkspaceFileOperation): Promise<string> {
+  async function fileOperationResult(workspaceId: string, input: WorkspaceFileOperation): Promise<WorkspaceFileResult> {
     const ws = await deps.workspaces.requireWorkspace(workspaceId, access.principal)
+    const bound = ws.runtimeProvider ?? 'native'
+    if (bound !== activeProvider) {
+      throw new Error(`Workspace "${ws.id}" is bound to runtime_provider="${bound}", not "${activeProvider}". Connect to /mcp/${bound} to use its tool catalog.`)
+    }
     if (deps.config.deploymentProfile === 'isolated' && deps.config.execBackend === 'sandbox') {
-      return deps.workspaces.withWorkspaceLock(ws.id, () => runWorkspaceFileOperation(ws.checkoutDir, input))
+      return deps.workspaces.withWorkspaceLock(ws.id, () => runWorkspaceFileOperationResult(ws.checkoutDir, input))
     }
     const operation = { ...input, workspaceRoot: ws.checkoutDir }
     switch (operation.kind) {
-      case 'read': return readWorkspaceFile(operation)
-      case 'grep': return grepWorkspace(operation)
-      case 'edit': return batchEditWorkspaceFile(operation)
-      case 'write': return writeWorkspaceFile(operation)
+      case 'read': return readWorkspaceFileContent(operation)
+      case 'grep': return { text: await grepWorkspace(operation) }
+      case 'edit': return { text: await batchEditWorkspaceFile(operation) }
+      case 'write': return { text: await writeWorkspaceFile(operation) }
     }
+  }
+  async function fileOperation(workspaceId: string, input: WorkspaceFileOperation): Promise<string> {
+    return (await fileOperationResult(workspaceId, input)).text
   }
 
   // ── 1. Workspace Management ──────────────────────────────────────────────
@@ -120,6 +197,10 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
         task: z.string().min(1).describe('Short description of the coding task for this workspace.'),
         base_ref: z.string().optional().describe('Optional base branch, tag, or commit SHA.'),
         branch: z.string().optional().describe('Optional task branch slug. Isolated deployments assign task/<workspace_id>[/<slug>].'),
+        runtime_provider: z
+          .enum(['auto', 'native', 'pi', 'dsh', 'codex'])
+          .optional()
+          .describe('Optional coding harness to bind to this workspace ("auto" assigns the least-loaded enabled harness and mounts it onto the current session; defaults to the active endpoint/session harness; cannot be changed in place).'),
       },
       annotations: {
         readOnlyHint: false,
@@ -130,13 +211,27 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
     },
     async (args) => {
       try {
+        const autoAssigned = args.runtime_provider === 'auto'
+        const resolvedProvider: RuntimeProviderId = autoAssigned
+          ? deps.runtimes
+            ? await deps.runtimes.selectAutoProvider(access.principal)
+            : 'native'
+          : ((args.runtime_provider as RuntimeProviderId | undefined) ?? activeProvider)
         const ws = await deps.workspaces.openWorkspace({
           repository: args.repository,
           task: args.task,
           baseRef: args.base_ref,
           branch: args.branch,
           principal: access.principal,
+          runtimeProvider: resolvedProvider,
+          validateRuntimeProvider: deps.runtimes
+            ? (provider) => deps.runtimes!.assertProviderAvailable(provider)
+            : async (provider) => {
+                if (provider !== 'native') throw new Error(`Runtime provider "${provider}" is not enabled on this server.`)
+              },
         })
+        const bound = (ws.runtimeProvider ?? 'native') as RuntimeProviderId
+        const mountResult = deps.onMountHarness?.(bound, ws.id)
         return textOk(
           JSON.stringify(
             {
@@ -146,6 +241,14 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
               base_commit: ws.baseCommit,
               branch: ws.branch,
               task: ws.task,
+              runtime_provider: bound,
+              auto_assigned: autoAssigned,
+              mcp_endpoint: `/mcp/${bound}`,
+              mounted_to_session: mountResult?.mounted ?? false,
+              catalog_switched: mountResult?.catalogSwitched ?? false,
+              ...(mountResult?.catalogSwitched
+                ? { hint: `Session mounted to "${bound}". Refresh tools/list on this session (or use /mcp/${bound}) to call its unprefixed native tools.` }
+                : {}),
               created_at: new Date(ws.createdAt).toISOString(),
             },
             null,
@@ -180,6 +283,7 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
           branch: ws.branch,
           base_commit: ws.baseCommit.slice(0, 10),
           task: ws.task,
+          runtime_provider: ws.runtimeProvider ?? 'native',
           updated_at: new Date(ws.updatedAt).toISOString(),
         }))
         return textOk(JSON.stringify({ count: summary.length, workspaces: summary }, null, 2))
@@ -213,6 +317,7 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
             `workspace_id: ${st.workspace.id}`,
             `repository: ${st.workspace.repository}`,
             `task: ${st.workspace.task}`,
+            `runtime_provider: ${st.workspace.runtimeProvider ?? 'native'}`,
             `branch: ${st.currentBranch} (assigned: ${st.workspace.branch})`,
             `head: ${st.headCommit} | base: ${st.workspace.baseCommit.slice(0, 10)} (${st.aheadBehind})`,
             `dirty: ${st.dirty}`,
@@ -228,20 +333,145 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
     },
   )
 
-  // ── 2. Reused Pareto Local Toolset ───────────────────────────────────────
+  // ── 2. Single-Harness Coding Toolset (Unprefixed, Bound to activeProvider) ─
+  if (activeExternal) {
+    for (const extTool of activeExternal.tools) {
+      if (activeExternal.id === 'codex' && extTool.name === 'exec_command') {
+        addTool(
+          extTool.name,
+          {
+            title: extTool.title,
+            description: extTool.description,
+            inputSchema: buildExternalToolInputSchema(extTool),
+            annotations: extTool.annotations,
+          },
+          async (args) => {
+            try {
+              const ws = await deps.workspaces.requireWorkspace(args.workspace_id, access.principal)
+              const bound = ws.runtimeProvider ?? 'native'
+              if (bound !== 'codex') {
+                throw new Error(`Workspace "${ws.id}" is bound to runtime_provider="${bound}", not "codex". Connect to /mcp/${bound}.`)
+              }
+              const codex = deps.runtimes!.getCodex()
+              if (!codex) throw new Error('Codex provider is not enabled.')
+              const res = await codex.execCommand({
+                workspaceId: ws.id,
+                command: String(args.command ?? ''),
+                cwd: typeof args.cwd === 'string' ? args.cwd : undefined,
+                stdinOpen: args.stdin_open === true,
+                timeoutMs: typeof args.timeout_ms === 'number' ? args.timeout_ms : undefined,
+                syncWaitMs: typeof args.sync_wait_ms === 'number' ? args.sync_wait_ms : undefined,
+                maxBytes: typeof args.max_output_bytes === 'number' ? args.max_output_bytes : undefined,
+                principal: access.principal,
+              })
+              return textOk(formatExecResult(res))
+            } catch (err) {
+              return textErr(err)
+            }
+          },
+        )
+        continue
+      }
+      if (activeExternal.id === 'codex' && extTool.name === 'write_stdin') {
+        const schema = buildExternalToolInputSchema(extTool)
+        delete schema.workspace_id
+        addTool(
+          extTool.name,
+          {
+            title: extTool.title,
+            description: extTool.description,
+            inputSchema: schema,
+            annotations: extTool.annotations,
+          },
+          async (args) => {
+            try {
+              const codex = deps.runtimes!.getCodex()
+              if (!codex) throw new Error('Codex provider is not enabled.')
+              if (args.terminate && (args.stdin !== undefined || args.close_stdin)) {
+                throw new Error('Cannot combine terminate=true with stdin or close_stdin.')
+              }
+              const res = args.terminate
+                ? await codex.cancelJob(args.job_id, access.principal, args.cursor, args.max_output_bytes)
+                : args.stdin !== undefined || args.close_stdin
+                  ? await codex.writeJobStdin({
+                      jobId: args.job_id,
+                      stdin: args.stdin,
+                      closeStdin: args.close_stdin,
+                      waitMs: args.wait_ms,
+                      cursor: args.cursor,
+                      maxBytes: args.max_output_bytes,
+                      principal: access.principal,
+                    })
+                  : await codex.readJobWindow(args.job_id, args.cursor, args.max_output_bytes, access.principal)
+              return textOk(formatExecResult(res))
+            } catch (err) {
+              return textErr(err)
+            }
+          },
+        )
+        continue
+      }
 
+      addTool(
+        extTool.name,
+        {
+          title: extTool.title,
+          description: extTool.description,
+          inputSchema: buildExternalToolInputSchema(extTool),
+          annotations: extTool.annotations,
+        },
+        async (args) => {
+          try {
+            const ws = await deps.workspaces.requireWorkspace(args.workspace_id, access.principal)
+            const bound = ws.runtimeProvider ?? 'native'
+            if (bound !== activeExternal.id) {
+              throw new Error(`Workspace "${ws.id}" is bound to runtime_provider="${bound}", not "${activeExternal.id}". Connect to /mcp/${bound}.`)
+            }
+            return await deps.workspaces.withWorkspaceLock(ws.id, async () => {
+              const handle = await activeExternal.provider.openWorkspace({
+                principal: access.principal,
+                workspaceId: ws.id,
+                checkoutDir: ws.checkoutDir,
+                readOnly: !access.canWrite,
+              })
+              try {
+                const res = await activeExternal.provider.call(handle, { name: extTool.name, arguments: args })
+                const filteredContent = deps.config.allowImageContent
+                  ? res.content
+                  : res.content.map((b) =>
+                      b.type === 'image'
+                        ? { type: 'text' as const, text: `[image omitted: ${b.mimeType}; enable ALLOW_IMAGE_CONTENT=1 for ImageContent]` }
+                        : b,
+                    )
+                return { content: filteredContent, ...(res.isError ? { isError: true } : {}) } as any
+              } finally {
+                await activeExternal.provider.close(handle)
+              }
+            })
+          } catch (err) {
+            return textErr(err)
+          }
+        },
+      )
+    }
+  }
+
+  // Codex has no standalone model-free apply_patch, so /mcp/codex keeps RCM file tools alongside exec_command/write_stdin.
+  if (!activeExternal || activeExternal.id === 'codex') {
   addTool(
     'read',
     {
       title: 'Read File',
       description:
-        'Read numbered UTF-8 lines from one file. Resume with next_offset_line and next_offset_byte when returned.',
+        'Read numbered UTF-8 lines from one file (default), chunked base64 bytes (encoding="base64"), or an image up to 1 MiB (encoding="image"). Resume with next_offset_line / next_offset_byte when returned.',
       inputSchema: {
         workspace_id: z.string().min(1).describe('Target workspace ID.'),
         file_path: z.string().min(1).describe('Path relative to workspace root.'),
-        offset_line: z.number().int().min(1).optional().describe('First line (1-based, default 1).'),
-        offset_byte: z.number().int().min(0).optional().describe('Byte offset within the first line (default 0). Use next_offset_byte from read.'),
-        limit_lines: z.number().int().min(1).max(2000).optional().describe('Maximum lines to return (default 500).'),
+        offset_line: z.number().int().min(1).optional().describe('First line (1-based, default 1, UTF-8 mode only).'),
+        offset_byte: z.number().int().min(0).optional().describe('Byte offset (within the first line in UTF-8 mode, or from file start in base64 mode; default 0).'),
+        limit_lines: z.number().int().min(1).max(2000).optional().describe('Maximum lines to return (default 500, UTF-8 mode only).'),
+        encoding: z.enum(['utf8', 'base64', 'image']).optional().describe('Output encoding (default "utf8"). Use "base64" for chunked binary reads or "image" for PNG/JPEG/GIF/WebP up to 1 MiB.'),
+        max_bytes: z.number().int().min(512).max(262144).optional().describe('Optional raw byte limit for base64 reads (default 65536, max 262144).'),
       },
       annotations: {
         readOnlyHint: true,
@@ -252,15 +482,19 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
     },
     async (args) => {
       try {
-        const text = await fileOperation(args.workspace_id, {
+        if (args.encoding === 'image' && !deps.config.allowImageContent) {
+          throw new Error('encoding="image" is disabled by default (TextContent-compatible mode). Use encoding="base64" or enable ALLOW_IMAGE_CONTENT=1 for clients that support MCP ImageContent.')
+        }
+        const result = await fileOperationResult(args.workspace_id, {
           kind: 'read',
           filePath: args.file_path,
           offsetLine: args.offset_line,
           offsetByte: args.offset_byte,
           limitLines: args.limit_lines ?? deps.config.defaultReadLines,
-          maxBytes: deps.config.maxOutputBytes,
+          maxBytes: args.encoding === 'base64' ? (args.max_bytes ?? 65536) : deps.config.maxOutputBytes,
+          encoding: args.encoding,
         })
-        return textOk(text)
+        return fileResultOk(result)
       } catch (err) {
         return textErr(err)
       }
@@ -384,6 +618,9 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
     },
   )
 
+  }
+
+  if (!activeExternal) {
   addTool(
     'exec',
     {
@@ -408,6 +645,7 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
         timeout_ms: z.number().int().min(1000).max(1800000).optional().describe('Optional execution timeout in milliseconds.'),
         sync_wait_ms: z.number().int().min(50).max(30000).optional().describe('Initial wait in ms (default 3000). Does not stop the job.'),
         max_output_bytes: z.number().int().min(512).max(262144).optional().describe('Limit this output page in bytes, up to the server cap.'),
+        stdin_open: z.boolean().optional().describe('Keep stdin pipe open so subsequent job_status calls can write stdin or send EOF (default false).'),
       },
       annotations: {
         readOnlyHint: false,
@@ -418,6 +656,11 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
     },
     async (args) => {
       try {
+        const ws = await deps.workspaces.requireWorkspace(args.workspace_id, access.principal)
+        const bound = ws.runtimeProvider ?? 'native'
+        if (bound !== 'native') {
+          throw new Error(`Workspace "${ws.id}" is bound to runtime_provider="${bound}", not "native". Connect to /mcp/${bound} to use its tool catalog.`)
+        }
         const res = await deps.jobs.execCommand({
           workspaceId: args.workspace_id,
           command: args.command,
@@ -426,6 +669,7 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
           timeoutMs: args.timeout_ms,
           syncWaitMs: args.sync_wait_ms,
           maxBytes: args.max_output_bytes,
+          stdinOpen: args.stdin_open,
           principal: access.principal,
         })
         return textOk(formatExecResult(res))
@@ -440,31 +684,52 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
     {
       title: 'Job Status & Logs',
       description:
-        'Read job state and output from a byte cursor. Set cancel=true only to stop the job.',
+        'Read job state and output from a byte cursor, optionally write piped stdin or close EOF (for jobs started with stdin_open=true), or set cancel=true to stop the job.',
       inputSchema: {
         job_id: z.string().min(1).describe('Job ID returned by exec.'),
         cursor: z.number().int().min(0).optional().describe('Byte offset (default 0). Use the previous next_cursor.'),
         max_output_bytes: z.number().int().min(512).max(262144).optional().describe('Limit this output page in bytes, up to the server cap.'),
+        stdin: z.string().optional().describe('Optional UTF-8 text to write to a running job started with stdin_open=true (max 64 KiB).'),
+        close_stdin: z.boolean().optional().describe('Close the job stdin pipe (send EOF) after any stdin write.'),
+        wait_ms: z.number().int().min(0).max(5000).optional().describe('Optional ms to wait for new output after writing/closing stdin (default 200, max 5000).'),
         cancel: z.boolean().optional().describe('Set true to terminate the running job process group.'),
       },
       annotations: {
         readOnlyHint: false,
         destructiveHint: false,
-        idempotentHint: true,
+        idempotentHint: false,
         openWorldHint: false,
       },
     },
     async (args) => {
       try {
+        if (args.cancel && (args.stdin !== undefined || args.close_stdin)) {
+          throw new Error('Cannot combine cancel=true with stdin or close_stdin.')
+        }
+        const storedJob = deps.store ? await deps.store.getJob(args.job_id) : null
+        const target = storedJob?.runtimeProvider === 'codex' ? deps.runtimes?.getCodex() : undefined
+        const runner = target ?? deps.jobs
         const res = args.cancel
-          ? await deps.jobs.cancelJob(args.job_id, access.principal, args.cursor, args.max_output_bytes)
-          : await deps.jobs.readJobWindow(args.job_id, args.cursor, args.max_output_bytes, access.principal)
+          ? await runner.cancelJob(args.job_id, access.principal, args.cursor, args.max_output_bytes)
+          : args.stdin !== undefined || args.close_stdin
+            ? await runner.writeJobStdin({
+                jobId: args.job_id,
+                stdin: args.stdin,
+                closeStdin: args.close_stdin,
+                waitMs: args.wait_ms,
+                cursor: args.cursor,
+                maxBytes: args.max_output_bytes,
+                principal: access.principal,
+              })
+            : await runner.readJobWindow(args.job_id, args.cursor, args.max_output_bytes, access.principal)
         return textOk(formatExecResult(res))
       } catch (err) {
         return textErr(err)
       }
     },
   )
+
+  }
 
   // ── 3. Controlled Git Push & GitHub API Control Plane ────────────────────
 

@@ -1,15 +1,19 @@
-import { webcrypto } from 'node:crypto'
+import { randomBytes, webcrypto } from 'node:crypto'
 if (typeof globalThis.crypto === 'undefined') {
   Object.defineProperty(globalThis, 'crypto', { value: webcrypto })
 }
 import http, { type IncomingMessage, type ServerResponse } from 'node:http'
 import { isIP } from 'node:net'
+import { performance } from 'node:perf_hooks'
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
+import { isInitializeRequest, isJSONRPCRequest } from '@modelcontextprotocol/sdk/types.js'
 import { OAuthService } from './auth/oauth.js'
 import { assertSafeStartup, SERVICE_VERSION, type ServerConfig } from './config.js'
 import { GitHubClient } from './github/client.js'
 import { createMcpServer } from './protocol/server.js'
 import { JobManager } from './runtime/job-manager.js'
+import type { RuntimeProviderId } from './runtime/provider.js'
+import { RuntimePool } from './runtime/registry.js'
 import { WorkspaceManager } from './workspace/manager.js'
 import { StateStore } from './workspace/store.js'
 
@@ -55,6 +59,55 @@ export async function startRemoteCodingServer(config: ServerConfig, options: {
 
   const jobs = new JobManager(config, store, workspaces)
   const interruptedCount = await jobs.init()
+  const runtimes = new RuntimePool(config, store, workspaces)
+  const SESSION_TTL_MS = 12 * 60 * 60 * 1000
+  const MAX_SESSIONS = 512
+  interface HarnessSession {
+    readonly principal: string | undefined
+    provider: RuntimeProviderId
+    workspaceId?: string
+    lastActiveAt: number
+  }
+  const sessions = new Map<string, HarnessSession>()
+  function getHeaderSessionId(req: IncomingMessage): string | null | undefined {
+    const standard = req.headers['mcp-session-id']
+    const legacy = req.headers['x-rcm-session-id']
+    if (standard !== undefined && legacy !== undefined && standard !== legacy) return null
+    const value = standard ?? legacy
+    if (value === undefined) return undefined
+    return typeof value === 'string' && /^[a-zA-Z0-9._-]{1,128}$/.test(value) ? value : null
+  }
+  function getOwnedSession(id: string, principal: string | undefined, now: number): HarnessSession | undefined {
+    const session = sessions.get(id)
+    if (!session) return undefined
+    if (now - session.lastActiveAt >= SESSION_TTL_MS) {
+      sessions.delete(id)
+      return undefined
+    }
+    return session.principal === principal ? session : undefined
+  }
+  function touchSession(id: string, session: HarnessSession, now: number): void {
+    session.lastActiveAt = now
+    // Keep the least recently active session first for capacity eviction.
+    sessions.delete(id)
+    sessions.set(id, session)
+  }
+  function bindSession(id: string, principal: string | undefined, provider: RuntimeProviderId): void {
+    const now = performance.now()
+    for (const [key, session] of sessions) {
+      if (now - session.lastActiveAt >= SESSION_TTL_MS) sessions.delete(key)
+    }
+    if (sessions.size >= MAX_SESSIONS) {
+      const oldest = sessions.keys().next().value
+      if (oldest !== undefined) sessions.delete(oldest)
+    }
+    sessions.set(id, { principal, provider, lastActiveAt: now })
+  }
+  function sessionNotFound(res: ServerResponse): void {
+    res.writeHead(404, { 'Cache-Control': 'no-store', Connection: 'close', 'Content-Type': 'application/json; charset=utf-8' })
+    res.end(JSON.stringify({ jsonrpc: '2.0', error: { code: -32001, message: 'Session not found' }, id: null }))
+  }
+  await runtimes.init()
 
   const github = new GitHubClient(config)
   const oauth = new OAuthService(config)
@@ -103,13 +156,19 @@ export async function startRemoteCodingServer(config: ServerConfig, options: {
             deployment_profile: config.deploymentProfile,
             exec_backend: config.deploymentProfile === 'preview' ? 'disabled' : config.execBackend,
             isolation: config.deploymentProfile === 'isolated' && config.execBackend === 'sandbox' ? 'sandbox' : 'none',
+            runtime_provider: config.runtimeProvider,
+            runtime_tool_mode: config.runtimeToolMode,
+            enabled_runtime_providers: runtimes.enabledProviderIds(),
+            allow_image_content: config.allowImageContent,
             interrupted_recovered_on_boot: interruptedCount,
           }),
         )
         return
       }
 
-      const isMcpPath = url.pathname === '/mcp' || url.pathname === '/mcp/v1'
+      const mcpMatch = /^\/mcp(?:\/v1)?(?:\/(native|pi|dsh|codex))?$/.exec(url.pathname)
+      const isMcpPath = mcpMatch !== null
+      const staticProvider = mcpMatch?.[1] as RuntimeProviderId | undefined
 
       if (((req.method === 'POST' && (url.pathname === '/oauth/register' || url.pathname === '/oauth/authorize')) ||
            (req.method === 'GET' && config.oauthClientRegistry && url.pathname === '/oauth/authorize')) &&
@@ -133,6 +192,14 @@ export async function startRemoteCodingServer(config: ServerConfig, options: {
             'WWW-Authenticate': oauth.getUnauthorizedHeader(),
           })
           res.end(JSON.stringify({ error: 'unauthorized', message: 'Valid Bearer token required.' }))
+          return
+        }
+
+        // Static harness endpoints never take part in dynamic session routing.
+        const sessionId = staticProvider ? undefined : getHeaderSessionId(req)
+        const session = typeof sessionId === 'string' ? getOwnedSession(sessionId, access.principal, performance.now()) : undefined
+        if (sessionId === null || (sessionId !== undefined && !session)) {
+          sessionNotFound(res)
           return
         }
 
@@ -169,11 +236,71 @@ export async function startRemoteCodingServer(config: ServerConfig, options: {
           return
         }
 
-        // Fresh stateless McpServer + StreamableHTTPServerTransport per request:
-        // zero dependency on MCP transport session IDs; all state lives in durable workspaces.
-        const mcpServer = createMcpServer({ config, workspaces, jobs, github }, access)
+        const initializeRequest = isJSONRPCRequest(body) && isInitializeRequest(body) ? body : undefined
+        const now = performance.now()
+        if (sessionId !== undefined && session) {
+          // Body reads can outlive the idle timeout or the session's eviction.
+          if (getOwnedSession(sessionId, access.principal, now) !== session) {
+            sessionNotFound(res)
+            return
+          }
+          if (initializeRequest) {
+            res.writeHead(400, { 'Cache-Control': 'no-store', 'Content-Type': 'application/json; charset=utf-8' })
+            res.end(JSON.stringify({ jsonrpc: '2.0', error: { code: -32600, message: 'Session already initialized' }, id: initializeRequest.id }))
+            return
+          }
+          touchSession(sessionId, session, now)
+        }
+        const requestedProvider: RuntimeProviderId = staticProvider ?? session?.provider ?? config.runtimeProvider
+
+        if (requestedProvider !== 'native' && !runtimes.get(requestedProvider)) {
+          res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' })
+          res.end(
+            JSON.stringify({
+              error: 'runtime_provider_unavailable',
+              message: `Runtime provider "${requestedProvider}" is not enabled on this server (enabled: ${runtimes.enabledProviderIds().join(', ')}).`,
+            }),
+          )
+          return
+        }
+
+        res.setHeader('X-RCM-Active-Harness', requestedProvider)
+
+        const onMountHarness =
+          sessionId !== undefined && session
+            ? (provider: RuntimeProviderId, workspaceId: string) => {
+                const mountedAt = performance.now()
+                // An asynchronous workspace open must not restore a session that expired or was evicted.
+                if (getOwnedSession(sessionId, access.principal, mountedAt) !== session) {
+                  return { mounted: false, catalogSwitched: false }
+                }
+                const catalogSwitched = session.provider !== provider
+                session.provider = provider
+                session.workspaceId = workspaceId
+                touchSession(sessionId, session, mountedAt)
+                if (!res.headersSent) res.setHeader('X-RCM-Active-Harness', provider)
+                return { mounted: true, catalogSwitched }
+              }
+            : undefined
+
+        // Only a fresh dynamic initialize uses SDK session creation. Subsequent requests use fresh
+        // stateless transports after the outer ownership check, so each sees the current catalog.
+        const issueSession = !staticProvider && sessionId === undefined && initializeRequest !== undefined
+        const mcpServer = createMcpServer(
+          { config, store, workspaces, jobs, github, runtimes, activeProvider: requestedProvider, sessionId, onMountHarness },
+          access,
+        )
         const transport = new StreamableHTTPServerTransport({
-          sessionIdGenerator: undefined,
+          sessionIdGenerator: issueSession
+            ? () => {
+                let id: string
+                do {
+                  id = `rcm_sess_${randomBytes(16).toString('hex')}`
+                } while (sessions.has(id))
+                return id
+              }
+            : undefined,
+          onsessioninitialized: issueSession ? (id) => bindSession(id, access.principal, requestedProvider) : undefined,
           enableJsonResponse: true,
         })
         await mcpServer.connect(transport)
@@ -225,6 +352,7 @@ export async function startRemoteCodingServer(config: ServerConfig, options: {
     oauth,
     close: async () => {
       await jobs.shutdown()
+      await runtimes.shutdown()
       await new Promise<void>((resolve) => httpServer.close(() => resolve()))
     },
   }

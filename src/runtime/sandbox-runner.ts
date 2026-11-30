@@ -65,23 +65,43 @@ export async function runSandbox(input: {
   })
 }
 
-export async function runWorkspaceFileOperation(workspaceDir: string, operation: WorkspaceFileOperation): Promise<string> {
+export interface WorkspaceFileResult {
+  text: string
+  image?: { data: string; mimeType: string }
+}
+
+export async function runWorkspaceFileOperationResult(workspaceDir: string, operation: WorkspaceFileOperation): Promise<WorkspaceFileResult> {
+  const isBinaryRead = operation.kind === 'read' && (operation.encoding === 'image' || operation.encoding === 'base64')
   const result = await runSandbox({
     workspaceDir,
     workspaceMode: operation.kind === 'read' || operation.kind === 'grep' ? 'ro' : 'rw',
     command: SANDBOX_NODE,
     args: ['--input-type=module', '-e', `await import('${SANDBOX_MODULES}/file-worker.js')`],
     stdin: Buffer.from(JSON.stringify(operation)),
-    maxOutputBytes: 512 * 1024,
+    maxOutputBytes: isBinaryRead ? 2 * 1024 * 1024 : 512 * 1024,
     timeoutMs: 10_000,
     withNode: true,
   })
   if (result.code !== 0) throw new Error('Isolated file operation failed')
-  const parsed = JSON.parse(result.stdout.toString()) as { ok?: boolean; text?: string; code?: string; opIndex?: number }
+  const parsed = JSON.parse(result.stdout.toString()) as {
+    ok?: boolean
+    text?: string
+    image?: { data?: unknown; mimeType?: unknown }
+    code?: string
+    opIndex?: number
+  }
   if (typeof parsed.text !== 'string') throw new Error('Invalid file worker result')
   if (!parsed.ok) {
     if (typeof parsed.code === 'string') throw new EditError(parsed.text, parsed.code, parsed.opIndex)
     throw new Error(parsed.text)
   }
-  return parsed.text
+  const image =
+    parsed.image && typeof parsed.image.data === 'string' && typeof parsed.image.mimeType === 'string'
+      ? { data: parsed.image.data, mimeType: parsed.image.mimeType }
+      : undefined
+  return { text: parsed.text, ...(image ? { image } : {}) }
+}
+
+export async function runWorkspaceFileOperation(workspaceDir: string, operation: WorkspaceFileOperation): Promise<string> {
+  return (await runWorkspaceFileOperationResult(workspaceDir, operation)).text
 }

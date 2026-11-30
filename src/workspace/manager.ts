@@ -1,3 +1,4 @@
+import type { RuntimeProviderId } from '../runtime/provider.js'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { spawn } from 'node:child_process'
 import crypto from 'node:crypto'
@@ -386,7 +387,7 @@ export class WorkspaceManager {  private readonly broker?: GitBroker
   constructor(
     private readonly config: ServerConfig,
     private readonly store: StateStore,
-    testLocalRemotes?: ReadonlyMap<string, string>,
+    private readonly testLocalRemotes?: ReadonlyMap<string, string>,
     testWorkerGit?: WorkerGit,
   ) {
     if (config.deploymentProfile === 'isolated') {
@@ -518,9 +519,15 @@ export class WorkspaceManager {  private readonly broker?: GitBroker
     branch?: string
     remoteUrlOverride?: string
     principal?: string
+    runtimeProvider?: RuntimeProviderId
+    validateRuntimeProvider?: (provider: RuntimeProviderId) => Promise<void>
   }): Promise<WorkspaceRecord> {
     const repo = input.repository.trim()
     this.assertRepoAllowed(repo)
+    const boundProvider: RuntimeProviderId = input.runtimeProvider ?? this.config.runtimeProvider
+    if (input.validateRuntimeProvider) {
+      await input.validateRuntimeProvider(boundProvider)
+    }
 
     const id = `ws_${crypto.randomBytes(12).toString('hex')}`
     const defaultBranch = `task/${id}`
@@ -543,7 +550,7 @@ export class WorkspaceManager {  private readonly broker?: GitBroker
         const now = Date.now()
         const record: WorkspaceRecord = {
           id, repository: repo, principal: input.principal, assignedBranch: branch, baseCommit, baseRef, branch,
-          task: input.task.trim(), checkoutDir, createdAt: now, updatedAt: now,
+          task: input.task.trim(), runtimeProvider: boundProvider, checkoutDir, createdAt: now, updatedAt: now,
         }
         await this.store.saveWorkspace(record)
         return record
@@ -555,7 +562,7 @@ export class WorkspaceManager {  private readonly broker?: GitBroker
     }
 
     // Development/trusted local mode only. Remote URL never contains embedded credentials
-    const cloneUrl = input.remoteUrlOverride ?? `https://github.com/${repo}.git`
+    const cloneUrl = input.remoteUrlOverride ?? this.testLocalRemotes?.get(repo) ?? `https://github.com/${repo}.git`
     const useToken = cloneUrl.startsWith('https://') ? this.config.githubToken : ''
 
     const cloneArgs = ['clone', cloneUrl, checkoutDir]
@@ -596,6 +603,7 @@ export class WorkspaceManager {  private readonly broker?: GitBroker
       baseRef,
       branch,
       task: input.task.trim(),
+      runtimeProvider: boundProvider,
       checkoutDir,
       createdAt: now,
       updatedAt: now,

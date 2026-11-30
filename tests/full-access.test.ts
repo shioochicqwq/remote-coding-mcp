@@ -9,6 +9,16 @@ import { loadConfig } from '../src/config.js'
 import { startRemoteCodingServer } from '../src/server.js'
 
 const repo = 'demo/full-access-fixture'
+const dshCli = process.env.RCM_TEST_DSH_CLI_PATH
+const dshPareto = process.env.RCM_TEST_DSH_PARETO_PATH
+const dshLauncher = process.env.RCM_TEST_DSH_LAUNCHER
+const piSdk = process.env.RCM_TEST_PI_PATH
+const codexCli = process.env.RCM_TEST_CODEX_PATH
+const liveHarnesses = dshCli && dshPareto && dshLauncher && piSdk && codexCli ? {
+  runtimeInstallPaths: { pi: piSdk, codex: codexCli, dsh: dshLauncher },
+  dshBridgeEnv: { DSH_CLI_PATH: dshCli, DSH_PARETO_PATH: dshPareto, DSH_NODE_PATH: process.execPath },
+  runtimePreset: 'pareto',
+} : undefined
 
 test('full access runs host commands and publishes binary Git objects through the authenticated broker', async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'rcm-full-access-'))
@@ -47,6 +57,7 @@ test('full access runs host commands and publishes binary Git objects through th
       allowedRepos: [repo], allowProtectedBranchPush: false,
       dataDir: path.join(root, 'control'), workspaceDir: path.join(root, 'workspaces'),
       oauthRedirectUri: 'https://gemini.google.com/oauth-redirect',
+      ...liveHarnesses,
     }), { testLocalRemotes: new Map([[repo, bare]]) })
 
     const base = app.baseUrl
@@ -65,10 +76,16 @@ test('full access runs host commands and publishes binary Git objects through th
     const approve = await fetch(`${base}/oauth/authorize`, { method: 'POST', redirect: 'manual', body: new URLSearchParams({ consent_id: consentId, password: owner }) })
     const code = new URL(approve.headers.get('location')!).searchParams.get('code')!
     const token = await (await fetch(`${base}/oauth/token`, { method: 'POST', headers: { Authorization: `Basic ${Buffer.from(`${client_id}:${client_secret}`).toString('base64')}` }, body: new URLSearchParams({ grant_type: 'authorization_code', code, redirect_uri: callback, code_verifier: verifier }) })).json() as { access_token: string }
-    const rpc = async (name: string, args: object) => (await (await fetch(`${base}/mcp`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream', Authorization: `Bearer ${token.access_token}` },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
-    })).json() as { result: { isError?: boolean; content: { text: string }[] } }).result
+    const call = async <T>(method: string, params: object, endpoint = '/mcp'): Promise<T> => {
+      const res = await fetch(`${base}${endpoint}`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream', Authorization: `Bearer ${token.access_token}` },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+      })
+      assert.equal(res.status, 200)
+      return (await res.json() as { result: T }).result
+    }
+    const rpc = (name: string, args: object, endpoint?: string) =>
+      call<{ isError?: boolean; content: { text: string }[] }>('tools/call', { name, arguments: args }, endpoint)
 
     const created = await rpc('open_workspace', { repository: repo, task: 'full access smoke' })
     assert.equal(created.isError, undefined, created.content[0].text)
@@ -91,6 +108,32 @@ test('full access runs host commands and publishes binary Git objects through th
     assert.equal(git(bare, 'rev-parse', `refs/heads/${branch}`), commit)
     assert.deepEqual(execFileSync('/usr/bin/git', ['show', `refs/heads/${branch}:bytes.bin`], { cwd: bare }), blob)
     assert.equal(git(bare, 'rev-parse', 'refs/heads/main'), git(seed, 'rev-parse', 'HEAD'))
+
+    if (liveHarnesses) {
+      assert.deepEqual(health.enabled_runtime_providers, ['native', 'pi', 'codex', 'dsh'])
+      for (const [id, uniqueTool, absentTool] of [['pi', 'find', 'batch_edit'], ['codex', 'exec_command', 'exec'], ['dsh', 'batch_edit', 'exec_command']]) {
+        const catalog = await call<{ tools: { name: string }[] }>('tools/list', {}, `/mcp/${id}`)
+        const names = catalog.tools.map((tool) => tool.name)
+        assert.ok(names.includes(uniqueTool) && !names.includes(absentTool))
+        assert.ok(names.includes('push_branch') && !names.some((name) => /^(pi|codex|dsh)_/.test(name)))
+      }
+      const dshOpened = await rpc('open_workspace', { repository: repo, task: 'DSH smoke' }, '/mcp/dsh')
+      assert.equal(dshOpened.isError, undefined, dshOpened.content[0].text)
+      const ws = JSON.parse(dshOpened.content[0].text) as { workspace_id: string; branch: string; runtime_provider: string }
+      assert.equal(ws.runtime_provider, 'dsh')
+      const dsh = (name: string, args: object) => rpc(name, { workspace_id: ws.workspace_id, ...args }, '/mcp/dsh')
+      const dshRead = await dsh('read', { file_path: 'note.txt' })
+      assert.equal(dshRead.isError, undefined, dshRead.content[0].text)
+      assert.match(dshRead.content[0].text, /full access/)
+      const dshEdit = await dsh('batch_edit', { file_path: 'note.txt', edits: [{ old_string: 'full access', new_string: 'Pareto bridge' }] })
+      assert.equal(dshEdit.isError, undefined, dshEdit.content[0].text)
+      const dshExec = await dsh('bash', { command: 'git -c user.name=Fixture -c user.email=fixture@example.test commit -am "Pareto smoke" && git rev-parse HEAD', description: 'Commit the test fixture', timeoutMs: 10000 })
+      assert.equal(dshExec.isError, undefined, dshExec.content[0].text)
+      const dshPush = await rpc('push_branch', { workspace_id: ws.workspace_id }, '/mcp/dsh')
+      assert.equal(dshPush.isError, undefined, dshPush.content[0].text)
+      assert.equal(git(bare, 'show', `refs/heads/${ws.branch}:note.txt`), 'Pareto bridge')
+      assert.equal(git(bare, 'show', 'refs/heads/main:note.txt'), 'full access')
+    }
   } finally {
     await app?.close()
     await fs.rm(root, { recursive: true, force: true })

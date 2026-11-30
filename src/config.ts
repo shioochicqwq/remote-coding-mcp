@@ -1,11 +1,13 @@
 import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import { parseDependencyAllowHosts } from './net/host-policy.js'
+import { evaluateRuntimeMatrix, type RuntimeProviderId, type RuntimeToolMode } from './runtime/provider.js'
 
-export const SERVICE_VERSION = '0.2.3'
+export const SERVICE_VERSION = '0.3.0-preview.1'
 
 export type AuthMode = 'oauth21' | 'bearer' | 'none'
 export type ExecBackend = 'local' | 'podman' | 'sandbox'
+export type { RuntimeProviderId, RuntimeToolMode } from './runtime/provider.js'
 
 export interface ServerConfig {
   host: string
@@ -36,6 +38,22 @@ export interface ServerConfig {
   podmanNetwork: string
   /** Package registry hosts reachable through `exec` with network: 'dependencies'. Empty disables it. */
   dependencyAllowHosts: string[]
+  /** Pluggable tool runtime provider (default 'native'). Kept separate from execBackend. */
+  runtimeProvider: RuntimeProviderId
+  /** MCP tool contract mode ('compatible' or 'native'). */
+  runtimeToolMode: RuntimeToolMode
+  /** Administrator-selected absolute path to an external harness SDK or binary. */
+  runtimeInstallPath: string
+  /** Optional harness preset name (e.g., 'pareto'). */
+  runtimePreset: string
+  /** Trusted inputs to the DSH coding bridge launcher, not MCP tool arguments. */
+  dshBridgeEnv: { DSH_CLI_PATH?: string; DSH_PARETO_PATH?: string; DSH_NODE_PATH?: string }
+  /** Administrator-enabled runtime providers selectable at workspace creation time. */
+  enabledRuntimeProviders: RuntimeProviderId[]
+  /** Per-provider administrator-selected absolute install paths. */
+  runtimeInstallPaths: Partial<Record<RuntimeProviderId, string>>
+  /** Opt-in flag to allow MCP ImageContent blocks from read(encoding="image"). Default false (TextContent + base64 only). */
+  allowImageContent: boolean
 }
 
 function parseIntEnv(name: string, fallback: number, min = 1): number {
@@ -89,6 +107,17 @@ export function assertSafeStartup(config: ServerConfig): void {
       !config.githubToken || (!config.oauthClientRegistry && !config.oauthRedirectUri) || config.workspaceDir === config.dataDir || config.workspaceDir === '/')) {
     throw new Error('Isolated mode requires the sandbox (or ALLOW_UNSANDBOXED_EXEC=1 for full access), separate workspace storage, a repository policy and a GitHub credential.')
   }
+  const matrix = evaluateRuntimeMatrix({
+    runtimeProvider: config.runtimeProvider,
+    runtimeToolMode: config.runtimeToolMode,
+    runtimeInstallPath: config.runtimeInstallPath,
+    deploymentProfile: config.deploymentProfile,
+    execBackend: config.execBackend,
+    allowUnsandboxedExec: config.allowUnsandboxedExec,
+  })
+  if (!matrix.allowed) {
+    throw new Error(matrix.reason ?? 'Unsupported runtime provider configuration.')
+  }
 }
 
 export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig {
@@ -110,6 +139,37 @@ export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig 
 
   const execBackendRaw = (process.env.EXEC_BACKEND ?? 'local').trim().toLowerCase()
   const execBackend: ExecBackend = execBackendRaw === 'podman' || execBackendRaw === 'sandbox' ? execBackendRaw : 'local'
+  const runtimeProviderRaw = (process.env.RUNTIME_PROVIDER ?? 'native').trim().toLowerCase()
+  if (runtimeProviderRaw !== 'native' && runtimeProviderRaw !== 'pi' && runtimeProviderRaw !== 'dsh' && runtimeProviderRaw !== 'codex') {
+    throw new Error(`Invalid RUNTIME_PROVIDER "${runtimeProviderRaw}".`)
+  }
+  const runtimeProvider: RuntimeProviderId = runtimeProviderRaw
+  const runtimeToolModeRaw = (process.env.RUNTIME_TOOL_MODE ?? (runtimeProvider === 'native' ? 'compatible' : 'native')).trim().toLowerCase()
+  if (runtimeToolModeRaw !== 'compatible' && runtimeToolModeRaw !== 'native') {
+    throw new Error(`Invalid RUNTIME_TOOL_MODE "${runtimeToolModeRaw}".`)
+  }
+  const runtimeToolMode: RuntimeToolMode = runtimeToolModeRaw
+  const runtimeInstallPath = process.env.RUNTIME_INSTALL_PATH?.trim() ?? ''
+  const runtimePreset = process.env.RUNTIME_PRESET?.trim() ?? ''
+  const runtimeInstallPaths: Partial<Record<RuntimeProviderId, string>> = {}
+  if (process.env.PI_INSTALL_PATH?.trim()) runtimeInstallPaths.pi = process.env.PI_INSTALL_PATH.trim()
+  if (process.env.CODEX_INSTALL_PATH?.trim()) runtimeInstallPaths.codex = process.env.CODEX_INSTALL_PATH.trim()
+  if (process.env.DSH_INSTALL_PATH?.trim()) runtimeInstallPaths.dsh = process.env.DSH_INSTALL_PATH.trim()
+  if (runtimeInstallPath && runtimeProvider !== 'native' && !runtimeInstallPaths[runtimeProvider]) {
+    runtimeInstallPaths[runtimeProvider] = runtimeInstallPath
+  }
+  const enabledSet = new Set<RuntimeProviderId>(['native', runtimeProvider])
+  for (const key of ['pi', 'codex', 'dsh'] as const) {
+    if (runtimeInstallPaths[key]) enabledSet.add(key)
+  }
+  if (process.env.ENABLED_RUNTIME_PROVIDERS?.trim()) {
+    for (const raw of process.env.ENABLED_RUNTIME_PROVIDERS.split(',').map((x) => x.trim().toLowerCase()).filter(Boolean)) {
+      if (raw === 'native' || raw === 'pi' || raw === 'dsh' || raw === 'codex') enabledSet.add(raw)
+      else throw new Error(`Invalid entry "${raw}" in ENABLED_RUNTIME_PROVIDERS.`)
+    }
+  }
+  const enabledRuntimeProviders = [...enabledSet]
+  const allowImageContent = parseBoolEnv('ALLOW_IMAGE_CONTENT', false)
   const profile = process.env.DEPLOYMENT_PROFILE ?? 'development'
   if (profile !== 'development' && profile !== 'preview' && profile !== 'isolated') throw new Error('Invalid DEPLOYMENT_PROFILE.')
   const workspaceDir = path.resolve(process.env.WORKSPACE_DIR ?? path.join(overrides.dataDir ?? dataDir, 'workspaces'))
@@ -152,7 +212,31 @@ export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig 
     podmanImage: process.env.PODMAN_IMAGE ?? 'docker.io/library/node:22-bookworm',
     podmanNetwork: process.env.PODMAN_NETWORK ?? 'slirp4netns',
     dependencyAllowHosts: parseDependencyAllowHosts(process.env.DEPENDENCY_ALLOW_HOSTS),
+    runtimeProvider,
+    runtimeToolMode,
+    runtimeInstallPath,
+    runtimePreset,
+    dshBridgeEnv: {
+      DSH_CLI_PATH: process.env.DSH_CLI_PATH?.trim() || undefined,
+      DSH_PARETO_PATH: process.env.DSH_PARETO_PATH?.trim() || undefined,
+      DSH_NODE_PATH: process.env.DSH_NODE_PATH?.trim() || undefined,
+    },
+    allowImageContent,
     ...overrides,
+    runtimeInstallPaths: {
+      ...runtimeInstallPaths,
+      ...(overrides.runtimeInstallPath && (overrides.runtimeProvider ?? runtimeProvider) !== 'native'
+        ? { [(overrides.runtimeProvider ?? runtimeProvider) as RuntimeProviderId]: overrides.runtimeInstallPath }
+        : {}),
+      ...(overrides.runtimeInstallPaths ?? {}),
+    },
+    enabledRuntimeProviders: overrides.enabledRuntimeProviders ?? [
+      ...new Set<RuntimeProviderId>([
+        ...enabledRuntimeProviders,
+        ...(overrides.runtimeProvider ? [overrides.runtimeProvider] : []),
+        ...((overrides.runtimeInstallPaths ? Object.keys(overrides.runtimeInstallPaths) : []) as RuntimeProviderId[]),
+      ]),
+    ],
   }
 }
 

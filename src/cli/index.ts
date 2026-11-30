@@ -6,6 +6,7 @@ import { runSetup } from './setup.js'
 import { isServiceAction, runLogs, runServiceAction, runStatus } from './service.js'
 import { runClient } from './client.js'
 import { runWorkspace } from './workspace.js'
+import { runRuntime } from './runtime.js'
 import { runUninstall } from './uninstall.js'
 import { runUpdate } from './update.js'
 import { CliError, createOutput } from './util.js'
@@ -27,6 +28,7 @@ export const MAIN_USAGE = [
   '  client revoke <id>    revoke a client (no restart needed)',
   '  workspace list        workspaces from the control-plane state',
   '  workspace clean       preview and delete workspace checkouts',
+  '  runtime detect|status|use  inspect and switch coding runtime provider',
   '  uninstall [--purge]   remove unit and releases (keeps data unless --purge)',
   '  version               print CLI, Node and release information',
   '',
@@ -120,6 +122,7 @@ export async function main(argv: readonly string[]): Promise<number> {
     if (command === 'update') return await runUpdate(rest)
     if (command === 'client') return await runClient(rest)
     if (command === 'workspace') return await runWorkspace(rest)
+    if (command === 'runtime') return await runRuntime(rest)
     if (command === 'uninstall') return await runUninstall(rest)
     throw new CliError(`Unknown command "${command}".`, 'Run "rcm --help" to list commands.')
   } catch (error) {

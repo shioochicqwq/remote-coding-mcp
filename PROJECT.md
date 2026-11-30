@@ -52,3 +52,35 @@
 
 - 宿主 Git worker 曾把二进制 pack 解码为 UTF-8 再转回 Buffer，导致 broker 的 `index-pack --strict` 在连接远端前拒绝有效的 pack。现在 worker 始终返回原始字节，只由文本调用方解码；broker 校验与分支限制不变。
 - 回归测试走 OAuth 与 `push_branch` 调用，以本地裸仓库验证任务分支提交、二进制文件内容和未变更的 `main`。
+
+## 2026-11-30 — v0.3.0-preview：二进制/图片回传、纯管道 stdin 与可插拔 Harness Runtime（Phase 0–2）
+
+- 能力 1（二进制/图片回传）：`read` 新增可选 `encoding: "utf8" | "base64" | "image"` 与 `max_bytes`，支持 PNG/JPEG/GIF/WebP 魔数校验（1 MiB 上限，返回 `TextContent` + `ImageContent`）与分块 Base64 二进制读取，并透传至沙箱 `file-worker`。
+- 能力 2（纯管道 stdin）：`exec` 新增 `stdin_open`（默认 `false`），`job_status` 新增 `stdin`（单次 64 KiB 上限）、`close_stdin` 与 `wait_ms`，不引入 PTY/TUI 仿真。
+- v0.3.0 Phase 0–2：完成 `@earendil-works/pi-coding-agent@1.7.0` 无模型 PoC（确认需 Node >= 22.19、`edit` 数组 schema 及 `structuredContent` 过滤）；新增 `RuntimeProvider` 抽象、显式能力矩阵、`rcm runtime detect|status|use`、`rcm doctor` 运行时探针、`/healthz` 字段以及 Pi Native Adapter 与 `docs/RUNTIMES.md`。DSH/Codex 保持 experimental 探针态并拒绝启用。
+- 验证：Node v22.21.1 下 `npm test` 58/58 通过（含真实 Pi 1.7.0 无模型 HTTP MCP 集成测试，8 项 bwrap 宿主机测试按默认 skip），`npm run verify:mcp` PASS（18 tools, `text_content_only: true`）。未实测：真实 Gemini 客户端对接 Pi 原生工具目录、生产 systemd 宿主上的 bwrap 包装 Pi worker、DSH/Codex 实时执行。
+
+## 2026-11-30 — v0.3.0-preview Phase 3–4：Codex App Server 实测与 DSH Stdio Bridge 契约落地
+
+- Phase 4（Codex）：完成 `@openai/codex@0.172.0` 无模型 PoC 与 `src/runtime/codex-provider.ts` 实现，基于真实 `codex app-server` JSON-RPC（`command/exec` / `outputDelta` / `write` / `terminate`）投影 `exec_command` 与 `write_stdin`，并保留 RCM 原生文件工具（确认 `0.172.0` 无独立无模型 `apply_patch`）。断连自动标记运行中作业为 `interrupted`，`isolated + sandbox` 显式拒绝直至完成嵌套沙箱验收。
+- Phase 3（DSH）：审计 `deepseek-ai/deepseek-harness@841f76d3` 的 `packages/experimental/cua-mcp`，实现 `src/runtime/dsh-provider.ts`（独立 `DSH_HOME` 的 MCP stdio 桥接客户端、剔除并拒绝 `sandbox_permissions`/`justification` 提权字段、透传 `DSH_PRESET`），在能力矩阵中限定为 `development` experimental，待宿主机安装 `dsh` 与 `dsh-preset-pareto` 后做真机验收。
+- 验证：Node v22.21.1 下 `npm test` 60/60 通过（含真实 Pi 1.7.0、真实 Codex 0.172.0 无模型 HTTP MCP 集成测试，以及 DSH fake stdio bridge 契约测试），`npm run verify:mcp` PASS。
+
+## 2026-11-30 — v0.3.0-preview.1：合入 0.2.3、工作区绑定 Harness 与适配器加固
+
+- 合入 `origin/main`（`1b24e54`，保留 0.2.1–0.2.3 客户端注册表路径、OAuth 立即撤销与 full-access Git pack 原始字节修复），解决 `PROJECT.md` 冲突并统一版本至 `0.3.0-preview.1`。
+- 将 Harness 从全局替换重构为**工作区绑定**（`WorkspaceRecord.runtimeProvider`）：`open_workspace` 新增可选 `runtime_provider` 并在克隆前校验；`list_workspaces`/`workspace_status` 返回实际绑定；始终保留全部 18 个原有 MCP 工具，已启用的外部 provider 原生工具以固定前缀（`pi_*`、`codex_*`、`dsh_*`）暴露。
+- 加固三套适配器：Pi 明确拒绝 `isolated + sandbox`（不把宿主执行报成 sandbox）；Codex 异步作业接入 RCM 写租约、并发限额、`StateStore` 持久化与 2 MiB 磁盘日志、`job_id` 直达路由、确认进程退出后才标 `cancelled` 并释放租约、15 s 控制 RPC 超时；DSH 就绪探针要求完成 `initialize` + `tools/list` 并按工作区复用持久 stdio 桥接。
+- 图片契约默认关闭 `ImageContent`（`ALLOW_IMAGE_CONTENT=1` 可选开启），保留文本与分段 base64 兼容路径；扩展 `tests/verify-mcp-compat.ts` 覆盖真实 `read`/`base64`/`image` 与 `exec`/`job_status` 管道 stdin。
+- 验证：Node v22.21.1 下 `npm test` 59/59 通过（含 Native + Pi 1.7.0 + Codex 0.172.0 同连接跨工作区端到端测试、写租约与重启绑定保持测试，以及 DSH 持久假桥接契约测试），`npm run verify:mcp` PASS。宿主机未预装 `pi`/`codex`/`dsh` 二进制，真机 DSH + Pareto 与真实 Gemini 客户端仍列为待验证。
+
+## 2026-11-30 — v0.3.0-preview.1 修订：按 Harness 独立暴露无前缀工具目录
+
+- 撤回上一轮“始终保留 18 个原有工具”和“外部工具加 `pi_*`/`codex_*`/`dsh_*` 前缀混挂”两条，改为按 MCP 端点隔离单 harness 工具目录：`/mcp`（及 `/mcp/v1`）服务默认 `RUNTIME_PROVIDER`，`/mcp/<provider>`（`native|pi|codex|dsh`）只暴露该 harness 对应的无前缀原生工具 + 工作区/GitHub 控制工具，未启用的 provider 返回 `404 runtime_provider_unavailable`。
+- 保留工作区级 `runtime_provider` 绑定（`open_workspace` 缺省时取当前端点的 active provider，克隆前校验，持久化不随默认值变更，跨 harness 调用明确提示切换到 `/mcp/<bound>`）以及上一轮全部适配器加固与 `0.2.3` 修复。
+- 支持子代理场景下的**自动分配与按会话动态挂载**：`open_workspace` 支持 `runtime_provider="auto"`（按主体当前工作区负载最少原则自动分配已启用的 harness）；`/mcp` 在 `initialize` 时签发 `Mcp-Session-Id`（兼容无状态客户端），开工作区后自动把对应 harness 挂载到当前会话并仅暴露该 harness 的无前缀工具目录，同时支持直接连接 `/mcp/<provider>`。
+
+## 2026-11-30 — v0.3.0-preview.1：会话归属与真实 DSH coding bridge
+
+- 动态会话 ID 在 MCP 初始化时由服务端签发并绑定 OAuth 主体；未知、过期或不属于当前主体的 ID 不能读取或改写挂载。无会话请求与固定 harness 端点保持无状态。
+- 新增独立 DSH stdio 启动器和无模型 profile，在新的私有 `DSH_HOME` 加载 DSH `0.2.3-alpha.2` 与真实 Pareto 批量编辑。只投影 `read`、`write`、`edit`、`batch_edit` 和前台 `bash`。允许显式 full access，不宣称 sandbox 支持；不复用 Web profile、凭据或用户级扩展。

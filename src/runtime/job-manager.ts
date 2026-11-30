@@ -20,6 +20,8 @@ const LOG_LIMIT_BYTES = 2 * 1024 * 1024
 const MIN_PAGE_BYTES = 512
 const MAX_PAGE_BYTES = 256 * 1024
 const MAX_CWD_LENGTH = 4096
+const MAX_STDIN_BYTES = 64 * 1024
+const MAX_STDIN_WAIT_MS = 5000
 
 /** `network` modes accepted by `exec`. */
 export type ExecNetworkMode = 'off' | 'dependencies'
@@ -37,6 +39,7 @@ interface ActiveProcess {
   proc: ChildProcess
   timer: NodeJS.Timeout
   containerName: string | null
+  stdinOpen: boolean
   outputCapped: boolean
   egress: DependencyProxyHandle | null
   markCancelled: () => void
@@ -140,6 +143,8 @@ export class JobManager {
     cwd?: string
     /** Defaults to 'off'. 'dependencies' is isolated-profile only and registry-allowlisted. */
     network?: ExecNetworkMode
+    /** Keep stdin pipe open so subsequent job_status calls can write stdin or close EOF. */
+    stdinOpen?: boolean
   }): Promise<ExecResult> {
     const ws = await this.workspaces.requireWorkspace(input.workspaceId, input.principal)
     const workingDir = await this.resolveWorkingDir(ws.checkoutDir, input.cwd)
@@ -190,7 +195,9 @@ export class JobManager {
           allowHosts: this.config.dependencyAllowHosts,
         })
       }
-      const proc = this.spawnCommand(workingDir, input.command, containerName, egress?.socketPath)
+      const stdinOpen = input.stdinOpen === true
+      const proc = this.spawnCommand(workingDir, input.command, containerName, egress?.socketPath, stdinOpen)
+      proc.stdin?.on('error', () => { /* child may exit or close stdin early */ })
 
       const record: JobRecord = {
         id: jobId,
@@ -264,7 +271,7 @@ export class JobManager {
       })
       void finished.catch(() => {})
       const active: ActiveProcess = {
-        proc, timer, containerName, outputCapped: false, egress, finished,
+        proc, timer, containerName, stdinOpen, outputCapped: false, egress, finished,
         markCancelled: () => { cancelled = true },
       }
       this.active.set(jobId, active)
@@ -354,7 +361,9 @@ export class JobManager {
     command: string,
     containerName: string | null,
     egressSocket?: string,
+    stdinOpen = false,
   ): ChildProcess {
+    const stdinMode = stdinOpen ? 'pipe' : 'ignore'
     if (this.config.execBackend === 'sandbox') {
       const launch = buildSandboxLaunch({
         workspaceDir: workingDir.root,
@@ -364,11 +373,12 @@ export class JobManager {
         ...sandboxRuntime(),
         ...(egressSocket ? { egressSocket } : {}),
       })
-      return spawn(launch.file, launch.args, { env: launch.env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] })
+      return spawn(launch.file, launch.args, { env: launch.env, detached: true, stdio: [stdinMode, 'pipe', 'pipe'] })
     }
     if (containerName) {
       const podmanArgs = [
         'run',
+        ...(stdinOpen ? ['-i'] : []),
         '--rm',
         '--name',
         containerName,
@@ -392,17 +402,22 @@ export class JobManager {
         '-lc',
         command,
       ]
-      return spawn('podman', podmanArgs, { detached: true, stdio: ['ignore', 'pipe', 'pipe'] })
+      return spawn('podman', podmanArgs, { detached: true, stdio: [stdinMode, 'pipe', 'pipe'] })
     }
     return spawn('bash', ['--noprofile', '--norc', '-c', command], {
       cwd: workingDir.hostPath,
       env: this.buildScrubbedEnv(workingDir.root),
       detached: true,
-      stdio: ['ignore', 'pipe', 'pipe'],
+      stdio: [stdinMode, 'pipe', 'pipe'],
     })
   }
 
   private terminateProcess(proc: ChildProcess, containerName: string | null): void {
+    try {
+      if (proc.stdin && !proc.stdin.destroyed) proc.stdin.destroy()
+    } catch {
+      // ignore
+    }
     if (containerName) {
       const cleanup = spawn('podman', ['rm', '-f', containerName], { stdio: 'ignore' })
       cleanup.once('error', () => { /* the runtime may be unavailable */ })
@@ -439,6 +454,53 @@ export class JobManager {
       await this.workspaces.requireWorkspace(job.workspaceId, principal).catch(() => { throw notFound() })
     }
     return job
+  }
+
+  async writeJobStdin(input: {
+    jobId: string
+    stdin?: string
+    closeStdin?: boolean
+    waitMs?: number
+    cursor?: number
+    maxBytes?: number
+    principal?: string
+  }): Promise<ExecResult> {
+    const job = await this.requireJob(input.jobId, input.principal)
+    const active = this.active.get(input.jobId)
+    if (!active || job.status !== 'running') {
+      throw new Error(`Job "${input.jobId}" is not running (status: ${job.status}).`)
+    }
+    if (!active.stdinOpen || !active.proc.stdin) {
+      throw new Error(`Job "${input.jobId}" was not started with stdin_open=true.`)
+    }
+    const stream = active.proc.stdin
+    if (input.stdin !== undefined) {
+      const payload = Buffer.from(input.stdin, 'utf8')
+      if (payload.length > MAX_STDIN_BYTES) {
+        throw new Error(`stdin write exceeds the ${MAX_STDIN_BYTES} byte limit.`)
+      }
+      if (stream.writableEnded || stream.destroyed) {
+        throw new Error(`stdin for job "${input.jobId}" is already closed.`)
+      }
+      await new Promise<void>((resolve, reject) => {
+        stream.write(payload, (err) => {
+          if (err && (err as NodeJS.ErrnoException).code !== 'EPIPE') reject(err)
+          else resolve()
+        })
+      })
+    }
+    if (input.closeStdin) {
+      if (!stream.writableEnded && !stream.destroyed) {
+        await new Promise<void>((resolve) => {
+          stream.end(() => resolve())
+        })
+      }
+    }
+    const waitMs = Math.min(MAX_STDIN_WAIT_MS, Math.max(0, Math.trunc(input.waitMs ?? 200)))
+    if (waitMs > 0) {
+      await waitForJob(active.finished, waitMs)
+    }
+    return this.readJobWindow(input.jobId, input.cursor, input.maxBytes, input.principal)
   }
 
   async cancelJob(

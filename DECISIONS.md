@@ -17,3 +17,9 @@
 ## D003 — Runtime 用短说明、专用编辑与可续接输出
 
 借鉴 Pi 的专用读写和偏移读取，以及 Codex 的上下文编辑失败恢复、命令初始等待与持续会话。保留现有 18 个 MCP 工具和必填参数；不照搬另一个 harness 的工具协议或增加重叠的 `apply_patch`、TTY 工具。保留 TextContent，明确区分页尾、任务状态和实际日志丢弃；游标参数为兼容性扩展。
+
+## D004 — 放宽非文本读取与纯管道 stdin 限制，并引入可插拔 Harness Runtime 预览（Native + Pi）
+
+在不引入完整 PTY/TUI 终端仿真的前提下，仅补齐两项薄扩展：（1）`read` 新增可选 `encoding="base64" | "image"`，支持魔数校验的 1 MiB 图片回传与分块二进制读取，默认 UTF-8 行为与 18 工具契约不变；（2）`exec` 新增可选 `stdin_open=true`，`job_status` 新增纯管道 `stdin` / `close_stdin` / `wait_ms`，默认仍关闭 stdin 以避免既有命令阻塞。
+
+同时落地 v0.3.0 Pluggable Harness Runtime 的 Phase 0–2：将 `RUNTIME_PROVIDER`、`RUNTIME_TOOL_MODE` 与 `EXEC_BACKEND` 隔离维度解耦，建立显式能力矩阵（不支持的组合启动期即拒绝，不静默降级），新增 `rcm runtime detect|status|use` 与 `rcm doctor` 运行时探针，并完成基于无模型 SDK worker 的 Pi Native Adapter（经 `@earendil-works/pi-coding-agent@1.7.0` 实测）。DSH 与 Codex 适配器按“无真实验收不宣称支持”原则标记为 experimental 并拒绝启用。
