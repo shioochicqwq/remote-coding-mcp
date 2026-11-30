@@ -234,6 +234,7 @@ export async function startRemoteCodingServer(config: ServerConfig, options: {
     oauth,
     close: async () => {
       await jobs.shutdown()
+      await externalRuntime?.shutdown?.()
       await new Promise<void>((resolve) => httpServer.close(() => resolve()))
     },
   }

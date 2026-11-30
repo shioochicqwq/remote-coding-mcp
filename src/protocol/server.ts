@@ -292,6 +292,9 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
   )
 
   // ── 2. Coding Toolset (Native RCM or Pluggable Harness Runtime) ──────────
+  const hasExternal = Boolean(deps.externalRuntime && deps.externalTools)
+  const keepNativeFileTools = !hasExternal || deps.externalRuntime?.id === 'codex'
+  const keepNativeExecTools = !hasExternal
   if (deps.externalRuntime && deps.externalTools) {
     const extRuntime = deps.externalRuntime
     for (const extTool of deps.externalTools) {
@@ -326,8 +329,9 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
         },
       )
     }
-  } else {
+  }
 
+  if (keepNativeFileTools) {
   addTool(
     'read',
     {
@@ -485,6 +489,9 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
     },
   )
 
+  }
+
+  if (keepNativeExecTools) {
   addTool(
     'exec',
     {

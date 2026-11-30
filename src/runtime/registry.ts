@@ -2,6 +2,8 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { SERVICE_VERSION, type ServerConfig } from '../config.js'
+import { CodexAppServerProvider } from './codex-provider.js'
+import { DshBridgeProvider } from './dsh-provider.js'
 import { PiRuntimeProvider, resolvePiInstall } from './pi-provider.js'
 import type { RuntimeProbe, RuntimeProvider, RuntimeProviderId } from './provider.js'
 
@@ -132,19 +134,31 @@ export async function probeRuntimeProvider(
   }
 
   const bin = findBinary('codex', options.installPath)
-  const version = bin ? readBinaryVersion(bin) : null
-  return {
-    id: 'codex',
-    available: Boolean(bin),
-    status: bin ? 'experimental' : 'unavailable',
-    version,
-    installPath: bin,
-    supportedModes: ['native'],
-    isolationModes: [],
-    reason: bin
-      ? 'Codex binary detected, but Codex app-server adapter is experimental and not yet enabled in v0.3.0-preview.'
-      : 'codex binary not detected on PATH.',
-    warnings: [],
+  if (!bin) {
+    return {
+      id: 'codex',
+      available: false,
+      status: 'unavailable',
+      version: null,
+      installPath: options.installPath ?? null,
+      supportedModes: ['native'],
+      isolationModes: ['development', 'full-access'],
+      reason: 'codex binary not detected on PATH.',
+      warnings: [],
+    }
+  }
+  const codexProvider = new CodexAppServerProvider({
+    runtimeInstallPath: bin,
+    execBackend: options.config?.execBackend ?? 'local',
+    deploymentProfile: options.config?.deploymentProfile ?? 'development',
+    maxJobTimeoutMs: options.config?.maxJobTimeoutMs ?? 120_000,
+    syncWaitMs: 3000,
+    maxOutputBytes: 32 * 1024,
+  })
+  try {
+    return await codexProvider.probe()
+  } finally {
+    await codexProvider.shutdown()
   }
 }
 
@@ -163,8 +177,8 @@ export async function detectInstalledRuntimes(options: {
 
 export function createExternalRuntimeProvider(config: ServerConfig): RuntimeProvider | null {
   if (config.runtimeProvider === 'native') return null
-  if (config.runtimeProvider === 'pi') {
-    return new PiRuntimeProvider(config)
-  }
-  throw new Error(`Runtime provider "${config.runtimeProvider}" is not supported for execution in this release.`)
+  if (config.runtimeProvider === 'pi') return new PiRuntimeProvider(config)
+  if (config.runtimeProvider === 'codex') return new CodexAppServerProvider(config)
+  if (config.runtimeProvider === 'dsh') return new DshBridgeProvider(config)
+  throw new Error(`Runtime provider "${String(config.runtimeProvider)}" is not supported for execution in this release.`)
 }

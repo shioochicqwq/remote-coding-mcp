@@ -70,6 +70,7 @@ export interface RuntimeProvider {
   openWorkspace(ctx: AuthorizedWorkspaceContext): Promise<RuntimeHandle>
   call(handle: RuntimeHandle, call: RuntimeToolCall, signal?: AbortSignal): Promise<RuntimeResult>
   close(handle: RuntimeHandle): Promise<void>
+  shutdown?(): Promise<void>
 }
 
 export interface RuntimeMatrixEvaluation {
@@ -132,20 +133,61 @@ export function evaluateRuntimeMatrix(input: {
     return { allowed: true, effectiveIsolation }
   }
 
-  if (input.runtimeProvider === 'dsh') {
-    return {
-      allowed: false,
-      effectiveIsolation,
-      reason: 'DSH coding bridge is experimental and not yet verified for production execution in v0.3.0-preview; use native or pi.',
+  if (input.runtimeProvider === 'codex') {
+    if (input.runtimeToolMode !== 'native') {
+      return {
+        allowed: false,
+        effectiveIsolation,
+        reason: 'Codex app-server adapter supports RUNTIME_TOOL_MODE=native only (exec_command / write_stdin projection alongside RCM file tools).',
+      }
     }
+    if (!input.runtimeInstallPath || !input.runtimeInstallPath.startsWith('/')) {
+      return {
+        allowed: false,
+        effectiveIsolation,
+        reason: 'Codex provider requires an administrator-selected absolute RUNTIME_INSTALL_PATH.',
+      }
+    }
+    if (input.deploymentProfile === 'isolated' && input.execBackend === 'sandbox') {
+      return {
+        allowed: false,
+        effectiveIsolation,
+        reason: 'Codex app-server inside bubblewrap sandbox is not yet verified (nested sandbox check required); use development or explicit full-access.',
+      }
+    }
+    if (input.deploymentProfile === 'isolated' && !input.allowUnsandboxedExec) {
+      return {
+        allowed: false,
+        effectiveIsolation,
+        reason: 'Codex provider in isolated profile requires explicit full-access (EXEC_BACKEND=local + ALLOW_UNSANDBOXED_EXEC=1) until sandboxed app-server is verified.',
+      }
+    }
+    return { allowed: true, effectiveIsolation }
   }
 
-  if (input.runtimeProvider === 'codex') {
-    return {
-      allowed: false,
-      effectiveIsolation,
-      reason: 'Codex app-server adapter is experimental and not yet verified for production execution in v0.3.0-preview; use native or pi.',
+  if (input.runtimeProvider === 'dsh') {
+    if (input.runtimeToolMode !== 'native') {
+      return {
+        allowed: false,
+        effectiveIsolation,
+        reason: 'DSH coding bridge supports RUNTIME_TOOL_MODE=native only.',
+      }
     }
+    if (!input.runtimeInstallPath || !input.runtimeInstallPath.startsWith('/')) {
+      return {
+        allowed: false,
+        effectiveIsolation,
+        reason: 'DSH coding bridge requires an administrator-selected absolute RUNTIME_INSTALL_PATH.',
+      }
+    }
+    if (input.deploymentProfile !== 'development') {
+      return {
+        allowed: false,
+        effectiveIsolation,
+        reason: 'DSH coding bridge is experimental and currently restricted to development profile until live dsh + Pareto preset verification is complete.',
+      }
+    }
+    return { allowed: true, effectiveIsolation }
   }
 
   return {

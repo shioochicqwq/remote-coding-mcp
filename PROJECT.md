@@ -54,3 +54,9 @@
 - 能力 2（纯管道 stdin）：`exec` 新增 `stdin_open`（默认 `false`），`job_status` 新增 `stdin`（单次 64 KiB 上限）、`close_stdin` 与 `wait_ms`，不引入 PTY/TUI 仿真。
 - v0.3.0 Phase 0–2：完成 `@earendil-works/pi-coding-agent@1.7.0` 无模型 PoC（确认需 Node >= 22.19、`edit` 数组 schema 及 `structuredContent` 过滤）；新增 `RuntimeProvider` 抽象、显式能力矩阵、`rcm runtime detect|status|use`、`rcm doctor` 运行时探针、`/healthz` 字段以及 Pi Native Adapter 与 `docs/RUNTIMES.md`。DSH/Codex 保持 experimental 探针态并拒绝启用。
 - 验证：Node v22.21.1 下 `npm test` 58/58 通过（含真实 Pi 1.7.0 无模型 HTTP MCP 集成测试，8 项 bwrap 宿主机测试按默认 skip），`npm run verify:mcp` PASS（18 tools, `text_content_only: true`）。未实测：真实 Gemini 客户端对接 Pi 原生工具目录、生产 systemd 宿主上的 bwrap 包装 Pi worker、DSH/Codex 实时执行。
+
+## 2026-11-30 — v0.3.0-preview Phase 3–4：Codex App Server 实测与 DSH Stdio Bridge 契约落地
+
+- Phase 4（Codex）：完成 `@openai/codex@0.172.0` 无模型 PoC 与 `src/runtime/codex-provider.ts` 实现，基于真实 `codex app-server` JSON-RPC（`command/exec` / `outputDelta` / `write` / `terminate`）投影 `exec_command` 与 `write_stdin`，并保留 RCM 原生文件工具（确认 `0.172.0` 无独立无模型 `apply_patch`）。断连自动标记运行中作业为 `interrupted`，`isolated + sandbox` 显式拒绝直至完成嵌套沙箱验收。
+- Phase 3（DSH）：审计 `deepseek-ai/deepseek-harness@841f76d3` 的 `packages/experimental/cua-mcp`，实现 `src/runtime/dsh-provider.ts`（独立 `DSH_HOME` 的 MCP stdio 桥接客户端、剔除并拒绝 `sandbox_permissions`/`justification` 提权字段、透传 `DSH_PRESET`），在能力矩阵中限定为 `development` experimental，待宿主机安装 `dsh` 与 `dsh-preset-pareto` 后做真机验收。
+- 验证：Node v22.21.1 下 `npm test` 60/60 通过（含真实 Pi 1.7.0、真实 Codex 0.172.0 无模型 HTTP MCP 集成测试，以及 DSH fake stdio bridge 契约测试），`npm run verify:mcp` PASS。

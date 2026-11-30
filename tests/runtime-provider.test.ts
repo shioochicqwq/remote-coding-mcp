@@ -54,18 +54,29 @@ test('runtime capability matrix enforces explicit rules and never silently downg
   })
   assert.equal(piPreview.allowed, false)
 
-  const dsh = evaluateRuntimeMatrix({
+  const dshIsolated = evaluateRuntimeMatrix({
     runtimeProvider: 'dsh',
     runtimeToolMode: 'native',
     runtimeInstallPath: '/usr/local/bin/dsh',
-    deploymentProfile: 'development',
-    execBackend: 'local',
+    deploymentProfile: 'isolated',
+    execBackend: 'sandbox',
     allowUnsandboxedExec: false,
   })
-  assert.equal(dsh.allowed, false)
-  assert.match(dsh.reason ?? '', /experimental/i)
+  assert.equal(dshIsolated.allowed, false)
+  assert.match(dshIsolated.reason ?? '', /experimental/i)
 
-  const codex = evaluateRuntimeMatrix({
+  const codexSandbox = evaluateRuntimeMatrix({
+    runtimeProvider: 'codex',
+    runtimeToolMode: 'native',
+    runtimeInstallPath: '/usr/local/bin/codex',
+    deploymentProfile: 'isolated',
+    execBackend: 'sandbox',
+    allowUnsandboxedExec: false,
+  })
+  assert.equal(codexSandbox.allowed, false)
+  assert.match(codexSandbox.reason ?? '', /not yet verified/i)
+
+  const codexDev = evaluateRuntimeMatrix({
     runtimeProvider: 'codex',
     runtimeToolMode: 'native',
     runtimeInstallPath: '/usr/local/bin/codex',
@@ -73,8 +84,7 @@ test('runtime capability matrix enforces explicit rules and never silently downg
     execBackend: 'local',
     allowUnsandboxedExec: false,
   })
-  assert.equal(codex.allowed, false)
-  assert.match(codex.reason ?? '', /experimental/i)
+  assert.equal(codexDev.allowed, true)
 })
 
 test('runtime detect is read-only and always reports native ready', async () => {
@@ -216,6 +226,217 @@ test(
         arguments: { workspace_id: 'ws_pi_1', path: '../../../etc/passwd' },
       })
       assert.equal(escapeRes.result.isError, true)
+    } finally {
+      await srv.close()
+      await fs.rm(tmp, { recursive: true, force: true })
+    }
+  },
+)
+
+test('DSH stdio MCP bridge strips escalation fields, blocks escalation calls, and executes registry tools', async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'rcm-dsh-fake-'))
+  const wsCheckout = path.join(tmp, 'workspaces', 'ws_dsh_1', 'checkout')
+  await fs.mkdir(wsCheckout, { recursive: true })
+  const fakeBridge = path.join(tmp, 'fake-dsh-bridge.mjs')
+  await fs.writeFile(
+    fakeBridge,
+    `import readline from 'node:readline'
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity })
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n')
+rl.on('line', (line) => {
+  if (!line.trim()) return
+  const msg = JSON.parse(line)
+  if (msg.method === 'initialize') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2025-11-25', capabilities: { tools: {} }, serverInfo: { name: 'fake-dsh', version: '0.1.0' } } })
+  } else if (msg.method === 'tools/list') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { tools: [{
+      name: 'dsh_echo',
+      description: 'Fake DSH registry tool',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          message: { type: 'string', description: 'Message to echo' },
+          sandbox_permissions: { type: 'string', description: 'Should be stripped' },
+          justification: { type: 'string', description: 'Should be stripped' },
+        },
+        required: ['message'],
+      },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+    }] } })
+  } else if (msg.method === 'tools/call') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: 'DSH_OK:' + String(msg.params?.arguments?.message ?? '') + ':' + String(process.env.DSH_PRESET ?? '') }] } })
+  }
+})
+`,
+  )
+
+  const srv = await startRemoteCodingServer(
+    loadConfig({
+      host: '127.0.0.1',
+      port: 0,
+      dataDir: path.join(tmp, 'data'),
+      workspaceDir: path.join(tmp, 'workspaces'),
+      allowedRepos: ['demo/dsh'],
+      authMode: 'none',
+      deploymentProfile: 'development',
+      execBackend: 'local',
+      runtimeProvider: 'dsh',
+      runtimeToolMode: 'native',
+      runtimeInstallPath: fakeBridge,
+      runtimePreset: 'pareto',
+    }),
+  )
+
+  try {
+    await srv.store.saveWorkspace({
+      id: 'ws_dsh_1',
+      repository: 'demo/dsh',
+      baseRef: 'main',
+      baseCommit: '0000000000000000000000000000000000000000',
+      branch: 'task/ws_dsh_1/dsh',
+      task: 'dsh bridge test',
+      checkoutDir: wsCheckout,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    })
+
+    const rpc = async (method: string, params: Record<string, unknown>) => {
+      const res = await fetch(`${srv.baseUrl}/mcp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+      })
+      assert.equal(res.status, 200)
+      return (await res.json()) as any
+    }
+
+    const listed = await rpc('tools/list', {})
+    const dshTool = (listed.result.tools as Array<any>).find((t) => t.name === 'dsh_echo')
+    assert.ok(dshTool, 'dsh_echo should be projected')
+    assert.equal(dshTool.inputSchema.properties.sandbox_permissions, undefined)
+    assert.equal(dshTool.inputSchema.properties.justification, undefined)
+    assert.ok(dshTool.inputSchema.properties.workspace_id)
+
+    const okRes = await rpc('tools/call', {
+      name: 'dsh_echo',
+      arguments: { workspace_id: 'ws_dsh_1', message: 'hello-dsh' },
+    })
+    assert.equal(okRes.result.isError, undefined)
+    assert.equal(okRes.result.content[0].text, 'DSH_OK:hello-dsh:pareto')
+  } finally {
+    await srv.close()
+    await fs.rm(tmp, { recursive: true, force: true })
+  }
+})
+
+const codexTestPath = process.env.RCM_TEST_CODEX_PATH
+test(
+  'live Codex app-server adapter executes commands, piped stdin, termination, and keeps RCM file tools',
+  { skip: !codexTestPath ? 'set RCM_TEST_CODEX_PATH to an installed codex executable to run live Codex integration test' : false },
+  async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'rcm-codex-mcp-'))
+    const ws1 = path.join(tmp, 'workspaces', 'ws_codex_1', 'checkout')
+    const ws2 = path.join(tmp, 'workspaces', 'ws_codex_2', 'checkout')
+    await fs.mkdir(ws1, { recursive: true })
+    await fs.mkdir(ws2, { recursive: true })
+    await fs.writeFile(path.join(ws1, 'hello.txt'), 'from-rcm-file-tool\n')
+
+    const srv = await startRemoteCodingServer(
+      loadConfig({
+        host: '127.0.0.1',
+        port: 0,
+        dataDir: path.join(tmp, 'data'),
+        workspaceDir: path.join(tmp, 'workspaces'),
+        allowedRepos: ['demo/codex'],
+        authMode: 'none',
+        deploymentProfile: 'development',
+        execBackend: 'local',
+        runtimeProvider: 'codex',
+        runtimeToolMode: 'native',
+        runtimeInstallPath: codexTestPath!,
+      }),
+    )
+
+    try {
+      for (const [id, dir] of [['ws_codex_1', ws1], ['ws_codex_2', ws2]]) {
+        await srv.store.saveWorkspace({
+          id,
+          repository: 'demo/codex',
+          baseRef: 'main',
+          baseCommit: '0000000000000000000000000000000000000000',
+          branch: `task/${id}/codex`,
+          task: 'codex live test',
+          checkoutDir: dir,
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        })
+      }
+
+      const rpc = async (method: string, params: Record<string, unknown>) => {
+        const res = await fetch(`${srv.baseUrl}/mcp`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+        })
+        assert.equal(res.status, 200)
+        return (await res.json()) as any
+      }
+
+      const listed = await rpc('tools/list', {})
+      const names = (listed.result.tools as Array<{ name: string }>).map((t) => t.name)
+      assert.ok(names.includes('exec_command'))
+      assert.ok(names.includes('write_stdin'))
+      assert.ok(names.includes('read'))
+      assert.ok(names.includes('batch_edit'))
+      assert.ok(!names.includes('exec'))
+      assert.ok(!names.includes('job_status'))
+
+      const simple = await rpc('tools/call', {
+        name: 'exec_command',
+        arguments: { workspace_id: 'ws_codex_1', command: 'cat hello.txt' },
+      })
+      assert.equal(simple.result.isError, undefined)
+      assert.match(simple.result.content[0].text, /status: succeeded/)
+      assert.match(simple.result.content[0].text, /from-rcm-file-tool/)
+
+      const interactive = await rpc('tools/call', {
+        name: 'exec_command',
+        arguments: {
+          workspace_id: 'ws_codex_1',
+          command: 'read line; echo "CODEX_GOT:$line"',
+          stdin_open: true,
+          sync_wait_ms: 100,
+        },
+      })
+      const jobId = /job_id: (\S+)/.exec(interactive.result.content[0].text)?.[1]
+      assert.ok(jobId)
+
+      const crossWs = await rpc('tools/call', {
+        name: 'write_stdin',
+        arguments: { workspace_id: 'ws_codex_2', job_id: jobId, stdin: 'bad\n' },
+      })
+      assert.equal(crossWs.result.isError, true)
+
+      const wrote = await rpc('tools/call', {
+        name: 'write_stdin',
+        arguments: { workspace_id: 'ws_codex_1', job_id: jobId, stdin: 'ping\n', close_stdin: true, wait_ms: 500 },
+      })
+      assert.equal(wrote.result.isError, undefined)
+      assert.match(wrote.result.content[0].text, /status: succeeded/)
+      assert.match(wrote.result.content[0].text, /CODEX_GOT:ping/)
+
+      const longJob = await rpc('tools/call', {
+        name: 'exec_command',
+        arguments: { workspace_id: 'ws_codex_1', command: 'sleep 30', sync_wait_ms: 100 },
+      })
+      const longId = /job_id: (\S+)/.exec(longJob.result.content[0].text)?.[1]
+      assert.ok(longId)
+      const terminated = await rpc('tools/call', {
+        name: 'write_stdin',
+        arguments: { workspace_id: 'ws_codex_1', job_id: longId, terminate: true },
+      })
+      assert.equal(terminated.result.isError, undefined)
+      assert.match(terminated.result.content[0].text, /status: cancelled/)
     } finally {
       await srv.close()
       await fs.rm(tmp, { recursive: true, force: true })
