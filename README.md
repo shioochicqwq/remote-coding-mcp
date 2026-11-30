@@ -119,6 +119,8 @@ list_workspaces → open_workspace → grep/read → batch_edit → exec("npm te
 
 所有响应都是 MCP `TextContent`；schema 静态、扁平，并带显式 `annotations`。
 
+管理员可选启用 [`call_model`](docs/MODELS.md)，让有写权限的 OAuth 客户端从自己的工作区显式调用 DeepSeek V4.1 Flash 或 CPA GPT 6.2 Sol。它不替换当前 harness、不自动上传文件；上游密钥只交给独立的模型 broker。
+
 ## Runtime 契约
 
 | 工具 | 续读方式 |

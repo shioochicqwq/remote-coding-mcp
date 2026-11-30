@@ -84,3 +84,10 @@
 
 - 动态会话 ID 在 MCP 初始化时由服务端签发并绑定 OAuth 主体；未知、过期或不属于当前主体的 ID 不能读取或改写挂载。无会话请求与固定 harness 端点保持无状态。
 - 新增独立 DSH stdio 启动器和无模型 profile，在新的私有 `DSH_HOME` 加载 DSH `0.2.3-alpha.2` 与真实 Pareto 批量编辑。只投影 `read`、`write`、`edit`、`batch_edit` 和前台 `bash`。允许显式 full access，不宣称 sandbox 支持；不复用 Web profile、凭据或用户级扩展。
+- 优化 Pi 适配器为**按工作区常驻 `pi-worker` JSON-line 进程**（工作区首次调用加载并缓存 Pi SDK 工具实例，后续调用复用同一常驻子进程并在 `shutdown()` 时统一清理），消除每次 `tools/call` 重复冷启动子进程与重载 SDK 的开销。
+
+## 2026-11-30 — v0.3.0-preview.2：Pi worker 回收与可选模型 broker
+
+- 经 PR #3 审查给常驻 Pi 池加入 4 worker 上限、60 秒空闲回收、有界 IPC 帧和终止闸门；取消信号进入 Pi SDK，正常取消等待工具清理后才释放工作区锁，关闭不再接受新请求。
+- 增加可选的通用 `call_model`，对工作区所有者的 OAuth 写会话开放。只向独立 UID 的 Unix socket broker 转发显式提示词及其模型/输出上限；固定 DeepSeek Flash 和 CPA GPT 6.2 Sol 绑定、拒绝响应模型不符、限制并发和速率，密钥不进入 RCM 服务或工具执行环境。
+- 既有 full access 下同 UID shell 可直接使用同样受限的 broker socket，不能把 MCP 归属检查当作其沙箱。完整部署配置、限制与回滚入口见 `docs/MODELS.md`。

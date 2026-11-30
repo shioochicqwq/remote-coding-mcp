@@ -23,3 +23,9 @@
 在不引入完整 PTY/TUI 终端仿真的前提下，仅补齐两项薄扩展：（1）`read` 新增可选 `encoding="base64" | "image"`，支持魔数校验的 1 MiB 图片回传与分块二进制读取，默认 UTF-8 行为与 18 工具契约不变；（2）`exec` 新增可选 `stdin_open=true`，`job_status` 新增纯管道 `stdin` / `close_stdin` / `wait_ms`，默认仍关闭 stdin 以避免既有命令阻塞。
 
 同时落地 v0.3.0 Pluggable Harness Runtime 的 Phase 0–2：将 `RUNTIME_PROVIDER`、`RUNTIME_TOOL_MODE` 与 `EXEC_BACKEND` 隔离维度解耦，建立显式能力矩阵（不支持的组合启动期即拒绝，不静默降级），新增 `rcm runtime detect|status|use` 与 `rcm doctor` 运行时探针，并完成基于无模型 SDK worker 的 Pi Native Adapter（经 `@earendil-works/pi-coding-agent@1.7.0` 实测）。DSH 与 Codex 适配器按“无真实验收不宣称支持”原则标记为 experimental 并拒绝启用。
+
+## D005 — 工作区模型调用是独立于 harness 的凭据代理
+
+模型调用默认关闭。MCP 只向拥有工作区的 OAuth 写客户端注册 `call_model`，固定模型选择，既不读取 checkout 也不透传请求头或工具定义。独立 UID 的 Unix socket broker 持有上游凭据并限制请求范围、并发、速率和大小；不开放公网代理、不跟随重定向、不静默回退其他模型。
+
+完整访问模式下工作区 shell 和 MCP 服务同 UID，能使用同一受限 socket，不能靠 MCP 鉴权来隔离这些本地调用。上游凭据隔离依赖 broker 的独立 UID（不是清洗环境变量）。沙箱模式不挂载 socket，只允许通过经授权的 MCP 工具调用。

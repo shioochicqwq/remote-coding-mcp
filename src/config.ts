@@ -1,9 +1,10 @@
 import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import { parseDependencyAllowHosts } from './net/host-policy.js'
+import { assertModelBrokerSocketPath } from './net/model-broker.js'
 import { evaluateRuntimeMatrix, type RuntimeProviderId, type RuntimeToolMode } from './runtime/provider.js'
 
-export const SERVICE_VERSION = '0.3.0-preview.1'
+export const SERVICE_VERSION = '0.3.0-preview.2'
 
 export type AuthMode = 'oauth21' | 'bearer' | 'none'
 export type ExecBackend = 'local' | 'podman' | 'sandbox'
@@ -54,6 +55,8 @@ export interface ServerConfig {
   runtimeInstallPaths: Partial<Record<RuntimeProviderId, string>>
   /** Opt-in flag to allow MCP ImageContent blocks from read(encoding="image"). Default false (TextContent + base64 only). */
   allowImageContent: boolean
+  /** Administrator-selected absolute Unix socket path. Empty disables the model tool. */
+  modelBrokerSocket: string
 }
 
 function parseIntEnv(name: string, fallback: number, min = 1): number {
@@ -80,6 +83,7 @@ export function isLoopbackHost(host: string): boolean {
 }
 
 export function assertSafeStartup(config: ServerConfig): void {
+  if (config.modelBrokerSocket) assertModelBrokerSocketPath(config.modelBrokerSocket)
   if (!isLoopbackHost(config.host)) throw new Error('The service must listen on loopback.')
   const publicUrl = new URL(config.publicBaseUrl)
   if (publicUrl.origin !== config.publicBaseUrl ||
@@ -222,6 +226,7 @@ export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig 
       DSH_NODE_PATH: process.env.DSH_NODE_PATH?.trim() || undefined,
     },
     allowImageContent,
+    modelBrokerSocket: process.env.MODEL_BROKER_SOCKET ?? '',
     ...overrides,
     runtimeInstallPaths: {
       ...runtimeInstallPaths,

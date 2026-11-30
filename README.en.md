@@ -119,6 +119,8 @@ list_workspaces → open_workspace → grep/read → batch_edit → exec("npm te
 
 All responses are MCP `TextContent`. Schemas are static and flat, with explicit `annotations`.
 
+Administrators can opt in to [`call_model`](docs/MODELS.md) so write-enabled OAuth clients can ask DeepSeek V4.1 Flash or CPA GPT 6.2 Sol from workspaces they own. This does not replace the coding harness or upload files automatically. Only the separate model broker gets the upstream keys.
+
 ## Runtime contracts
 
 | Tool | Continuation |
