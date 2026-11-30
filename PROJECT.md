@@ -84,3 +84,4 @@
 
 - 动态会话 ID 在 MCP 初始化时由服务端签发并绑定 OAuth 主体；未知、过期或不属于当前主体的 ID 不能读取或改写挂载。无会话请求与固定 harness 端点保持无状态。
 - 新增独立 DSH stdio 启动器和无模型 profile，在新的私有 `DSH_HOME` 加载 DSH `0.2.3-alpha.2` 与真实 Pareto 批量编辑。只投影 `read`、`write`、`edit`、`batch_edit` 和前台 `bash`。允许显式 full access，不宣称 sandbox 支持；不复用 Web profile、凭据或用户级扩展。
+- 优化 Pi 适配器为**按工作区常驻 `pi-worker` JSON-line 进程**（工作区首次调用加载并缓存 Pi SDK 工具实例，后续调用复用同一常驻子进程并在 `shutdown()` 时统一清理），消除每次 `tools/call` 重复冷启动子进程与重载 SDK 的开销。

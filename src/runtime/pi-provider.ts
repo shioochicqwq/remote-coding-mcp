@@ -1,4 +1,5 @@
-import { spawn } from 'node:child_process'
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import readline from 'node:readline'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -110,82 +111,148 @@ function buildScrubbedWorkerEnv(workspaceRoot: string): NodeJS.ProcessEnv {
   }
 }
 
+class PersistentPiWorker {
+  private readonly child: ChildProcessWithoutNullStreams
+  private readonly rl: readline.Interface
+  private readonly pending = new Map<
+    number,
+    { resolve: (v: Record<string, unknown>) => void; reject: (err: Error) => void; timer: NodeJS.Timeout; cleanup: () => void }
+  >()
+  private readonly stderrTail: string[] = []
+  private nextId = 1
+  private closed = false
+
+  constructor(
+    readonly workspaceRoot: string,
+    private readonly onExit: () => void,
+  ) {
+    this.child = spawn(process.execPath, [PI_WORKER_PATH], {
+      cwd: workspaceRoot,
+      env: buildScrubbedWorkerEnv(workspaceRoot),
+      stdio: ['pipe', 'pipe', 'pipe'],
+    })
+    this.rl = readline.createInterface({ input: this.child.stdout, crlfDelay: Infinity })
+    this.rl.on('line', (line) => {
+      const trimmed = line.trim()
+      if (!trimmed) return
+      if (Buffer.byteLength(trimmed, 'utf8') > MAX_WORKER_STDOUT) {
+        this.destroy(new Error('Pi worker output exceeded 2 MiB cap.'))
+        return
+      }
+      let msg: Record<string, unknown>
+      try {
+        msg = JSON.parse(trimmed) as Record<string, unknown>
+      } catch {
+        return
+      }
+      const id = typeof msg.id === 'number' ? msg.id : undefined
+      if (id === undefined) return
+      const entry = this.pending.get(id)
+      if (!entry) return
+      this.pending.delete(id)
+      clearTimeout(entry.timer)
+      entry.cleanup()
+      entry.resolve(msg)
+    })
+    this.child.stderr.on('data', (buf: Buffer) => {
+      if (this.stderrTail.length < 16) {
+        this.stderrTail.push(buf.toString('utf8'))
+      }
+    })
+    this.child.stdin.on('error', () => { /* ignore */ })
+    this.child.once('error', (err) => this.destroy(err))
+    this.child.once('close', () => {
+      const detail = this.stderrTail.join('').trim()
+      this.destroy(new Error(detail || 'Pi worker exited unexpectedly.'))
+    })
+  }
+
+  get isAlive(): boolean {
+    return !this.closed
+  }
+
+  request(
+    payload: Record<string, unknown>,
+    timeoutMs = 120_000,
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
+    if (this.closed) {
+      return Promise.reject(new Error('Pi worker is closed.'))
+    }
+    if (signal?.aborted) {
+      return Promise.reject(new Error('Pi tool execution aborted.'))
+    }
+    const id = this.nextId++
+    return new Promise((resolve, reject) => {
+      const onAbort = () => {
+        if (!this.pending.has(id)) return
+        this.pending.delete(id)
+        clearTimeout(timer)
+        this.destroy(new Error('Pi tool execution aborted.'))
+        reject(new Error('Pi tool execution aborted.'))
+      }
+      const cleanup = () => {
+        signal?.removeEventListener('abort', onAbort)
+      }
+      const timer = setTimeout(() => {
+        if (!this.pending.has(id)) return
+        this.pending.delete(id)
+        cleanup()
+        this.destroy(new Error('Pi worker timed out.'))
+        reject(new Error('Pi worker timed out.'))
+      }, timeoutMs)
+      signal?.addEventListener('abort', onAbort, { once: true })
+      this.pending.set(id, { resolve, reject, timer, cleanup })
+      this.child.stdin.write(`${JSON.stringify({ ...payload, id })}\n`)
+    })
+  }
+
+  async shutdown(): Promise<void> {
+    if (this.closed) return
+    try {
+      await Promise.race([
+        this.request({ action: 'shutdown' }, 1500),
+        new Promise((r) => setTimeout(r, 1500)),
+      ])
+    } catch {
+      // ignore
+    }
+    this.destroy(new Error('Pi worker shut down.'))
+  }
+
+  private destroy(err: Error): void {
+    if (this.closed) return
+    this.closed = true
+    this.onExit()
+    this.rl.close()
+    for (const [id, entry] of this.pending) {
+      this.pending.delete(id)
+      clearTimeout(entry.timer)
+      entry.cleanup()
+      entry.reject(err)
+    }
+    try { this.child.kill('SIGKILL') } catch { /* ignore */ }
+  }
+}
+
 async function runPiWorker(
   payload: Record<string, unknown>,
   workspaceRoot: string,
   timeoutMs = 120_000,
   signal?: AbortSignal,
 ): Promise<Record<string, unknown>> {
-  return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [PI_WORKER_PATH], {
-      cwd: workspaceRoot,
-      env: buildScrubbedWorkerEnv(workspaceRoot),
-      stdio: ['pipe', 'pipe', 'pipe'],
-    })
-    const stdout: Buffer[] = []
-    const stderr: Buffer[] = []
-    let stdoutBytes = 0
-    let stderrBytes = 0
-    let settled = false
-
-    const fail = (err: Error) => {
-      if (settled) return
-      settled = true
-      clearTimeout(timer)
-      signal?.removeEventListener('abort', onAbort)
-      try { child.kill('SIGKILL') } catch { /* ignore */ }
-      reject(err)
-    }
-
-    const onAbort = () => fail(new Error('Pi tool execution aborted.'))
-    if (signal?.aborted) {
-      onAbort()
-      return
-    }
-    signal?.addEventListener('abort', onAbort, { once: true })
-
-    const timer = setTimeout(() => fail(new Error('Pi worker timed out.')), timeoutMs)
-
-    child.stdout.on('data', (buf: Buffer) => {
-      stdoutBytes += buf.length
-      if (stdoutBytes > MAX_WORKER_STDOUT) {
-        fail(new Error('Pi worker output exceeded 2 MiB cap.'))
-        return
-      }
-      stdout.push(buf)
-    })
-    child.stderr.on('data', (buf: Buffer) => {
-      if (stderrBytes < 16_384) {
-        stderrBytes += buf.length
-        stderr.push(buf)
-      }
-    })
-    child.stdin.on('error', () => { /* ignore */ })
-    child.once('error', (err) => fail(err))
-    child.once('close', () => {
-      if (settled) return
-      settled = true
-      clearTimeout(timer)
-      signal?.removeEventListener('abort', onAbort)
-      const raw = Buffer.concat(stdout).toString('utf8').trim()
-      if (!raw) {
-        const errText = Buffer.concat(stderr).toString('utf8').trim()
-        reject(new Error(errText || 'Pi worker exited without output.'))
-        return
-      }
-      try {
-        resolve(JSON.parse(raw) as Record<string, unknown>)
-      } catch {
-        reject(new Error('Pi worker returned invalid JSON.'))
-      }
-    })
-    child.stdin.end(Buffer.from(JSON.stringify(payload), 'utf8'))
-  })
+  const worker = new PersistentPiWorker(workspaceRoot, () => {})
+  try {
+    return await worker.request(payload, timeoutMs, signal)
+  } finally {
+    await worker.shutdown()
+  }
 }
 
 export class PiRuntimeProvider implements RuntimeProvider {
   readonly id = 'pi' as const
   private cachedTools: RuntimeToolDefinition[] | null = null
+  private readonly sessions = new Map<string, PersistentPiWorker>()
 
   constructor(private readonly config: Pick<ServerConfig, 'runtimeInstallPath' | 'execBackend' | 'deploymentProfile' | 'maxJobTimeoutMs'>) {}
 
@@ -328,7 +395,16 @@ export class PiRuntimeProvider implements RuntimeProvider {
       }
     }
     try {
-      const response = await runPiWorker(
+      const key = handle.workspaceId || handle.checkoutDir
+      let worker = this.sessions.get(key)
+      if (!worker || !worker.isAlive || worker.workspaceRoot !== handle.checkoutDir) {
+        if (worker) await worker.shutdown()
+        worker = new PersistentPiWorker(handle.checkoutDir, () => {
+          if (this.sessions.get(key) === worker) this.sessions.delete(key)
+        })
+        this.sessions.set(key, worker)
+      }
+      const response = await worker.request(
         {
           action: 'call',
           piEntry: resolved.entryPath,
@@ -337,7 +413,6 @@ export class PiRuntimeProvider implements RuntimeProvider {
           args: call.arguments,
           readOnly: handle.readOnly,
         },
-        handle.checkoutDir,
         Math.min(this.config.maxJobTimeoutMs, 300_000),
         signal,
       )
@@ -357,4 +432,10 @@ export class PiRuntimeProvider implements RuntimeProvider {
   }
 
   async close(_handle: RuntimeHandle): Promise<void> {}
+
+  async shutdown(): Promise<void> {
+    const all = [...this.sessions.values()]
+    this.sessions.clear()
+    await Promise.all(all.map((w) => w.shutdown().catch(() => {})))
+  }
 }

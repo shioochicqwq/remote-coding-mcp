@@ -1,10 +1,12 @@
 import fs from 'node:fs/promises'
+import readline from 'node:readline'
 import { pathToFileURL } from 'node:url'
 import { resolveJailedPath } from './pareto-edit.js'
 
 type PiWorkerRequest =
-  | { action: 'describe'; piEntry: string; workspaceRoot: string }
+  | { id?: string | number; action: 'describe'; piEntry: string; workspaceRoot: string }
   | {
+      id?: string | number
       action: 'call'
       piEntry: string
       workspaceRoot: string
@@ -12,6 +14,7 @@ type PiWorkerRequest =
       args: Record<string, unknown>
       readOnly?: boolean
     }
+  | { id?: string | number; action: 'shutdown' }
 
 interface PiToolLike {
   name: string
@@ -36,7 +39,13 @@ const READ_ONLY_PI_TOOLS = new Set(['read', 'grep', 'find', 'ls'])
 const ALLOWED_PI_TOOLS = new Set(['read', 'bash', 'edit', 'write', 'grep', 'find', 'ls'])
 const PATH_PARAM_TOOLS = new Set(['read', 'edit', 'write', 'grep', 'find', 'ls'])
 
+const toolCache = new Map<string, PiToolLike[]>()
+
 async function loadPiTools(piEntry: string, workspaceRoot: string): Promise<PiToolLike[]> {
+  const key = `${piEntry}::${workspaceRoot}`
+  const cached = toolCache.get(key)
+  if (cached) return cached
+
   const mod = (await import(pathToFileURL(piEntry).href)) as Record<string, unknown>
   const factories: Array<keyof typeof mod> = [
     'createReadTool',
@@ -68,6 +77,7 @@ async function loadPiTools(piEntry: string, workspaceRoot: string): Promise<PiTo
   if (tools.length === 0) {
     throw new Error('Pi SDK entry did not export any supported coding tool factories.')
   }
+  toolCache.set(key, tools)
   return tools
 }
 
@@ -99,16 +109,16 @@ async function sanitizeToolArgs(
   return args
 }
 
-async function main(): Promise<void> {
-  process.umask(0o077)
-  const chunks: Buffer[] = []
-  let size = 0
-  for await (const chunk of process.stdin) {
-    size += chunk.length
-    if (size > 4 * 1024 * 1024) throw new Error('Pi worker input exceeded 4 MiB limit.')
-    chunks.push(chunk)
+function writeResponse(payload: Record<string, unknown>): void {
+  process.stdout.write(`${JSON.stringify(payload)}\n`)
+}
+
+async function handleRequest(req: PiWorkerRequest): Promise<boolean> {
+  if (req.action === 'shutdown') {
+    writeResponse({ ...(req.id !== undefined ? { id: req.id } : {}), ok: true })
+    return false
   }
-  const req = JSON.parse(Buffer.concat(chunks).toString('utf8')) as PiWorkerRequest
+
   const workspaceRoot = await fs.realpath(req.workspaceRoot)
 
   if (req.action === 'describe') {
@@ -124,8 +134,8 @@ async function main(): Promise<void> {
       },
       annotations: toolAnnotations(t.name),
     }))
-    process.stdout.write(JSON.stringify({ ok: true, tools: defs }))
-    return
+    writeResponse({ ...(req.id !== undefined ? { id: req.id } : {}), ok: true, tools: defs })
+    return true
   }
 
   if (req.action === 'call') {
@@ -154,19 +164,62 @@ async function main(): Promise<void> {
     if (content.length === 0) {
       content.push({ type: 'text', text: '(empty output)' })
     }
-    process.stdout.write(JSON.stringify({ ok: true, result: { content, ...(raw.isError ? { isError: true } : {}) } }))
-    return
+    writeResponse({
+      ...(req.id !== undefined ? { id: req.id } : {}),
+      ok: true,
+      result: { content, ...(raw.isError ? { isError: true } : {}) },
+    })
+    return true
   }
 
   throw new Error('Unsupported Pi worker action.')
 }
 
+async function main(): Promise<void> {
+  process.umask(0o077)
+  // Keep stdout strictly reserved for JSON-line responses.
+  console.log = (...args: unknown[]) => console.error(...args)
+
+  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity })
+  let queue: Promise<void> = Promise.resolve()
+
+  rl.on('line', (line) => {
+    const trimmed = line.trim()
+    if (!trimmed) return
+    if (Buffer.byteLength(trimmed, 'utf8') > 4 * 1024 * 1024) {
+      writeResponse({ ok: false, error: 'Pi worker input exceeded 4 MiB limit.' })
+      return
+    }
+    queue = queue.then(async () => {
+      let reqId: string | number | undefined
+      try {
+        const req = JSON.parse(trimmed) as PiWorkerRequest
+        reqId = req.id
+        const keepAlive = await handleRequest(req)
+        if (!keepAlive) {
+          rl.close()
+        }
+      } catch (error: unknown) {
+        writeResponse({
+          ...(reqId !== undefined ? { id: reqId } : {}),
+          ok: false,
+          error: error instanceof Error ? error.message : String(error),
+        })
+      }
+    })
+  })
+
+  await new Promise<void>((resolve) => {
+    rl.once('close', () => {
+      void queue.finally(resolve)
+    })
+  })
+}
+
 void main().catch((error: unknown) => {
-  process.stdout.write(
-    JSON.stringify({
-      ok: false,
-      error: error instanceof Error ? error.message : String(error),
-    }),
-  )
+  writeResponse({
+    ok: false,
+    error: error instanceof Error ? error.message : String(error),
+  })
   process.exitCode = 1
 })
