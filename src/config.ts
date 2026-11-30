@@ -46,6 +46,12 @@ export interface ServerConfig {
   runtimeInstallPath: string
   /** Optional harness preset name (e.g., 'pareto'). */
   runtimePreset: string
+  /** Administrator-enabled runtime providers selectable at workspace creation time. */
+  enabledRuntimeProviders: RuntimeProviderId[]
+  /** Per-provider administrator-selected absolute install paths. */
+  runtimeInstallPaths: Partial<Record<RuntimeProviderId, string>>
+  /** Opt-in flag to allow MCP ImageContent blocks from read(encoding="image"). Default false (TextContent + base64 only). */
+  allowImageContent: boolean
 }
 
 function parseIntEnv(name: string, fallback: number, min = 1): number {
@@ -143,6 +149,25 @@ export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig 
   const runtimeToolMode: RuntimeToolMode = runtimeToolModeRaw
   const runtimeInstallPath = process.env.RUNTIME_INSTALL_PATH?.trim() ?? ''
   const runtimePreset = process.env.RUNTIME_PRESET?.trim() ?? ''
+  const runtimeInstallPaths: Partial<Record<RuntimeProviderId, string>> = {}
+  if (process.env.PI_INSTALL_PATH?.trim()) runtimeInstallPaths.pi = process.env.PI_INSTALL_PATH.trim()
+  if (process.env.CODEX_INSTALL_PATH?.trim()) runtimeInstallPaths.codex = process.env.CODEX_INSTALL_PATH.trim()
+  if (process.env.DSH_INSTALL_PATH?.trim()) runtimeInstallPaths.dsh = process.env.DSH_INSTALL_PATH.trim()
+  if (runtimeInstallPath && runtimeProvider !== 'native' && !runtimeInstallPaths[runtimeProvider]) {
+    runtimeInstallPaths[runtimeProvider] = runtimeInstallPath
+  }
+  const enabledSet = new Set<RuntimeProviderId>(['native', runtimeProvider])
+  for (const key of ['pi', 'codex', 'dsh'] as const) {
+    if (runtimeInstallPaths[key]) enabledSet.add(key)
+  }
+  if (process.env.ENABLED_RUNTIME_PROVIDERS?.trim()) {
+    for (const raw of process.env.ENABLED_RUNTIME_PROVIDERS.split(',').map((x) => x.trim().toLowerCase()).filter(Boolean)) {
+      if (raw === 'native' || raw === 'pi' || raw === 'dsh' || raw === 'codex') enabledSet.add(raw)
+      else throw new Error(`Invalid entry "${raw}" in ENABLED_RUNTIME_PROVIDERS.`)
+    }
+  }
+  const enabledRuntimeProviders = [...enabledSet]
+  const allowImageContent = parseBoolEnv('ALLOW_IMAGE_CONTENT', false)
   const profile = process.env.DEPLOYMENT_PROFILE ?? 'development'
   if (profile !== 'development' && profile !== 'preview' && profile !== 'isolated') throw new Error('Invalid DEPLOYMENT_PROFILE.')
   const workspaceDir = path.resolve(process.env.WORKSPACE_DIR ?? path.join(overrides.dataDir ?? dataDir, 'workspaces'))
@@ -189,7 +214,22 @@ export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig 
     runtimeToolMode,
     runtimeInstallPath,
     runtimePreset,
+    allowImageContent,
     ...overrides,
+    runtimeInstallPaths: {
+      ...runtimeInstallPaths,
+      ...(overrides.runtimeInstallPath && (overrides.runtimeProvider ?? runtimeProvider) !== 'native'
+        ? { [(overrides.runtimeProvider ?? runtimeProvider) as RuntimeProviderId]: overrides.runtimeInstallPath }
+        : {}),
+      ...(overrides.runtimeInstallPaths ?? {}),
+    },
+    enabledRuntimeProviders: overrides.enabledRuntimeProviders ?? [
+      ...new Set<RuntimeProviderId>([
+        ...enabledRuntimeProviders,
+        ...(overrides.runtimeProvider ? [overrides.runtimeProvider] : []),
+        ...((overrides.runtimeInstallPaths ? Object.keys(overrides.runtimeInstallPaths) : []) as RuntimeProviderId[]),
+      ]),
+    ],
   }
 }
 

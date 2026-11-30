@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { atomicWriteText, withFileMutationQueue } from '../runtime/pareto-edit.js'
+import type { RuntimeProviderId } from '../runtime/provider.js'
 
 export interface WorkspaceRecord {
   id: string
@@ -11,6 +12,8 @@ export interface WorkspaceRecord {
   baseRef: string
   branch: string
   task: string
+  /** Bound coding harness provider captured at creation time; legacy records default to 'native'. */
+  runtimeProvider?: RuntimeProviderId
   checkoutDir: string
   createdAt: number
   updatedAt: number
@@ -38,6 +41,8 @@ export interface JobRecord {
   endedAt: number | null
   pid: number | null
   containerName: string | null
+  /** Provider that owns this job record; legacy records default to 'native'. */
+  runtimeProvider?: RuntimeProviderId
 }
 
 export class StateStore {

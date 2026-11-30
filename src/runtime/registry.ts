@@ -1,11 +1,18 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { spawnSync } from 'node:child_process'
 import { SERVICE_VERSION, type ServerConfig } from '../config.js'
+import type { WorkspaceManager } from '../workspace/manager.js'
+import type { StateStore } from '../workspace/store.js'
 import { CodexAppServerProvider } from './codex-provider.js'
 import { DshBridgeProvider } from './dsh-provider.js'
 import { PiRuntimeProvider, resolvePiInstall } from './pi-provider.js'
-import type { RuntimeProbe, RuntimeProvider, RuntimeProviderId } from './provider.js'
+import {
+  evaluateRuntimeMatrix,
+  type RuntimeProbe,
+  type RuntimeProvider,
+  type RuntimeProviderId,
+  type RuntimeToolDefinition,
+} from './provider.js'
 
 function findBinary(name: string, explicitPath?: string): string | null {
   if (explicitPath && path.isAbsolute(explicitPath) && fs.existsSync(explicitPath)) {
@@ -23,21 +30,6 @@ function findBinary(name: string, explicitPath?: string): string | null {
     }
   }
   return null
-}
-
-function readBinaryVersion(binPath: string): string | null {
-  try {
-    const res = spawnSync(binPath, ['--version'], {
-      encoding: 'utf8',
-      timeout: 5000,
-      env: { PATH: process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin', LANG: 'C.UTF-8' },
-    })
-    if (res.status !== 0) return null
-    const line = (res.stdout || res.stderr || '').split('\n').map((l) => l.trim()).find(Boolean)
-    return line ?? null
-  } catch {
-    return null
-  }
 }
 
 function discoverPiCandidatePaths(explicitPath?: string): string[] {
@@ -107,7 +99,7 @@ export async function probeRuntimeProvider(
       installPath: options.installPath ?? null,
       packageName: null,
       supportedModes: ['native'],
-      isolationModes: ['development', 'full-access', 'sandbox'],
+      isolationModes: ['development', 'full-access'],
       reason: options.installPath
         ? `No supported Pi SDK installation found at "${options.installPath}".`
         : 'Pi SDK (@earendil-works/pi-coding-agent or @mariozechner/pi-coding-agent) not detected on this host.',
@@ -117,19 +109,30 @@ export async function probeRuntimeProvider(
 
   if (id === 'dsh') {
     const bin = findBinary('dsh', options.installPath)
-    const version = bin ? readBinaryVersion(bin) : null
-    return {
-      id: 'dsh',
-      available: Boolean(bin),
-      status: bin ? 'experimental' : 'unavailable',
-      version,
-      installPath: bin,
-      supportedModes: ['native'],
-      isolationModes: [],
-      reason: bin
-        ? 'DSH binary detected, but DSH coding bridge is experimental and not yet enabled in v0.3.0-preview.'
-        : 'dsh binary not detected on PATH.',
-      warnings: [],
+    if (!bin) {
+      return {
+        id: 'dsh',
+        available: false,
+        status: 'unavailable',
+        version: null,
+        installPath: options.installPath ?? null,
+        supportedModes: ['native'],
+        isolationModes: ['development'],
+        reason: 'dsh coding bridge not detected on PATH.',
+        warnings: [],
+      }
+    }
+    const provider = new DshBridgeProvider({
+      runtimeInstallPath: bin,
+      runtimeInstallPaths: { dsh: bin },
+      runtimePreset: '',
+      execBackend: options.config?.execBackend ?? 'local',
+      deploymentProfile: options.config?.deploymentProfile ?? 'development',
+    })
+    try {
+      return await provider.probe()
+    } finally {
+      await provider.shutdown()
     }
   }
 
@@ -148,12 +151,15 @@ export async function probeRuntimeProvider(
     }
   }
   const codexProvider = new CodexAppServerProvider({
+    dataDir: '/tmp',
     runtimeInstallPath: bin,
+    runtimeInstallPaths: { codex: bin },
     execBackend: options.config?.execBackend ?? 'local',
     deploymentProfile: options.config?.deploymentProfile ?? 'development',
     maxJobTimeoutMs: options.config?.maxJobTimeoutMs ?? 120_000,
     syncWaitMs: 3000,
     maxOutputBytes: 32 * 1024,
+    maxConcurrentJobs: 2,
   })
   try {
     return await codexProvider.probe()
@@ -175,10 +181,91 @@ export async function detectInstalledRuntimes(options: {
   ])
 }
 
-export function createExternalRuntimeProvider(config: ServerConfig): RuntimeProvider | null {
-  if (config.runtimeProvider === 'native') return null
-  if (config.runtimeProvider === 'pi') return new PiRuntimeProvider(config)
-  if (config.runtimeProvider === 'codex') return new CodexAppServerProvider(config)
-  if (config.runtimeProvider === 'dsh') return new DshBridgeProvider(config)
-  throw new Error(`Runtime provider "${String(config.runtimeProvider)}" is not supported for execution in this release.`)
+export interface RuntimePoolEntry {
+  id: RuntimeProviderId
+  provider: RuntimeProvider
+  tools: RuntimeToolDefinition[]
+}
+
+export class RuntimePool {
+  private readonly entries = new Map<RuntimeProviderId, RuntimePoolEntry>()
+  private codexProvider?: CodexAppServerProvider
+
+  constructor(
+    private readonly config: ServerConfig,
+    private readonly store: StateStore,
+    private readonly workspaces: WorkspaceManager,
+  ) {}
+
+  async init(): Promise<void> {
+    if (this.config.deploymentProfile === 'preview') return
+    for (const id of this.config.enabledRuntimeProviders) {
+      if (id === 'native') continue
+      const installPath = this.config.runtimeInstallPaths[id] ?? (id === this.config.runtimeProvider ? this.config.runtimeInstallPath : '')
+      const matrix = evaluateRuntimeMatrix({
+        runtimeProvider: id,
+        runtimeToolMode: 'native',
+        runtimeInstallPath: installPath,
+        deploymentProfile: this.config.deploymentProfile,
+        execBackend: this.config.execBackend,
+        allowUnsandboxedExec: this.config.allowUnsandboxedExec,
+      })
+      if (!matrix.allowed) {
+        throw new Error(matrix.reason ?? `Enabled runtime provider "${id}" is not allowed in this deployment profile.`)
+      }
+      let provider: RuntimeProvider
+      if (id === 'pi') {
+        provider = new PiRuntimeProvider({ ...this.config, runtimeInstallPath: installPath })
+      } else if (id === 'codex') {
+        this.codexProvider = new CodexAppServerProvider(
+          { ...this.config, runtimeInstallPath: installPath, runtimeInstallPaths: { ...this.config.runtimeInstallPaths, codex: installPath } },
+          this.store,
+          this.workspaces,
+        )
+        provider = this.codexProvider
+      } else if (id === 'dsh') {
+        provider = new DshBridgeProvider({
+          ...this.config,
+          runtimeInstallPath: installPath,
+          runtimeInstallPaths: { ...this.config.runtimeInstallPaths, dsh: installPath },
+        })
+      } else {
+        throw new Error(`Unsupported runtime provider "${String(id)}".`)
+      }
+      const tools = await provider.describeTools('native')
+      this.entries.set(id, { id, provider, tools })
+    }
+  }
+
+  get(id: RuntimeProviderId): RuntimePoolEntry | undefined {
+    return this.entries.get(id)
+  }
+
+  getCodex(): CodexAppServerProvider | undefined {
+    return this.codexProvider
+  }
+
+  listExternal(): RuntimePoolEntry[] {
+    return [...this.entries.values()]
+  }
+
+  enabledProviderIds(): RuntimeProviderId[] {
+    return ['native', ...this.entries.keys()]
+  }
+
+  async assertProviderAvailable(id: RuntimeProviderId): Promise<void> {
+    if (id === 'native') return
+    if (!this.entries.has(id)) {
+      throw new Error(
+        `Runtime provider "${id}" is not enabled or unavailable on this server (enabled: ${this.enabledProviderIds().join(', ')}).`,
+      )
+    }
+  }
+
+  async shutdown(): Promise<void> {
+    for (const entry of this.entries.values()) {
+      await entry.provider.shutdown?.().catch(() => {})
+    }
+    this.entries.clear()
+  }
 }

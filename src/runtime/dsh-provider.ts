@@ -1,7 +1,8 @@
 /**
  * DSH Coding Bridge RuntimeProvider (MCP-over-stdio bridge inspired by official DSH cua-mcp).
- * Connects to an administrator-selected DSH stdio bridge command with an isolated DSH_HOME,
- * strips escalation fields (sandbox_permissions, justification), and projects DSH registry tools.
+ * Maintains a persistent per-workspace stdio MCP bridge with an isolated DSH_HOME,
+ * strips escalation fields (sandbox_permissions, justification), and validates readiness
+ * via real initialize + tools/list handshakes.
  */
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
@@ -22,6 +23,14 @@ import type {
 } from './provider.js'
 
 const ESCALATION_FIELDS = new Set(['sandbox_permissions', 'justification'])
+
+interface DshBridgeSession {
+  workspaceId: string
+  workspaceDir: string
+  client: Client
+  transport: StdioClientTransport
+  dshHome: string
+}
 
 export function stripDshEscalationSchema(schema: Record<string, unknown>): {
   type: 'object'
@@ -44,16 +53,21 @@ export function stripDshEscalationSchema(schema: Record<string, unknown>): {
 export class DshBridgeProvider implements RuntimeProvider {
   readonly id = 'dsh' as const
   private cachedTools: RuntimeToolDefinition[] | null = null
+  private readonly sessions = new Map<string, DshBridgeSession>()
 
   constructor(
     private readonly config: Pick<
       ServerConfig,
-      'runtimeInstallPath' | 'runtimePreset' | 'execBackend' | 'deploymentProfile'
+      'runtimeInstallPath' | 'runtimeInstallPaths' | 'runtimePreset' | 'execBackend' | 'deploymentProfile'
     >,
   ) {}
 
+  private get installPath(): string {
+    return this.config.runtimeInstallPaths?.dsh ?? this.config.runtimeInstallPath
+  }
+
   private resolveLaunch(): { command: string; args: string[] } | null {
-    const target = this.config.runtimeInstallPath
+    const target = this.installPath
     if (!target || !path.isAbsolute(target) || !fs.existsSync(target)) return null
     if (target.endsWith('.js') || target.endsWith('.mjs') || target.endsWith('.cjs')) {
       return {
@@ -67,10 +81,13 @@ export class DshBridgeProvider implements RuntimeProvider {
     }
   }
 
-  private async withBridgeClient<T>(workspaceDir: string, fn: (client: Client) => Promise<T>): Promise<T> {
+  private async connectSession(workspaceId: string, workspaceDir: string): Promise<DshBridgeSession> {
+    const existing = this.sessions.get(workspaceId)
+    if (existing) return existing
+
     const launch = this.resolveLaunch()
     if (!launch) {
-      throw new Error(`DSH bridge executable not found at "${this.config.runtimeInstallPath}".`)
+      throw new Error(`DSH bridge executable not found at "${this.installPath}".`)
     }
     const dshHome = fs.mkdtempSync(path.join(os.tmpdir(), 'rcm-dsh-home-'))
     const transport = new StdioClientTransport({
@@ -86,14 +103,31 @@ export class DshBridgeProvider implements RuntimeProvider {
         ...(this.config.runtimePreset ? { DSH_PRESET: this.config.runtimePreset } : {}),
       },
     })
-    const client = new Client({ name: 'remote-coding-mcp-dsh-bridge', version: '0.3.0' }, { capabilities: {} })
+    const client = new Client({ name: 'remote-coding-mcp-dsh-bridge', version: '0.3.0-preview.1' }, { capabilities: {} })
+    const session: DshBridgeSession = { workspaceId, workspaceDir, client, transport, dshHome }
+    transport.onclose = () => {
+      if (this.sessions.get(workspaceId) === session) {
+        this.sessions.delete(workspaceId)
+        fs.rmSync(dshHome, { recursive: true, force: true })
+      }
+    }
     try {
       await client.connect(transport)
-      return await fn(client)
-    } finally {
+      this.sessions.set(workspaceId, session)
+      return session
+    } catch (err) {
       await client.close().catch(() => {})
       fs.rmSync(dshHome, { recursive: true, force: true })
+      throw err
     }
+  }
+
+  private async closeSession(workspaceId: string): Promise<void> {
+    const session = this.sessions.get(workspaceId)
+    if (!session) return
+    this.sessions.delete(workspaceId)
+    await session.client.close().catch(() => {})
+    fs.rmSync(session.dshHome, { recursive: true, force: true })
   }
 
   async probe(): Promise<RuntimeProbe> {
@@ -104,7 +138,7 @@ export class DshBridgeProvider implements RuntimeProvider {
         available: false,
         status: 'unavailable',
         version: null,
-        installPath: this.config.runtimeInstallPath || null,
+        installPath: this.installPath || null,
         supportedModes: ['native'],
         isolationModes: ['development'],
         reason: 'DSH coding bridge executable not found.',
@@ -112,31 +146,36 @@ export class DshBridgeProvider implements RuntimeProvider {
       }
     }
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rcm-dsh-probe-'))
+    const probeKey = `__probe_${Date.now()}`
     try {
-      const tools = await this.withBridgeClient(tmp, (c) => c.listTools())
+      const session = await this.connectSession(probeKey, tmp)
+      const listed = await session.client.listTools()
+      const ready = listed.tools.length > 0
       return {
         id: 'dsh',
-        available: tools.tools.length > 0,
-        status: 'experimental',
+        available: ready,
+        status: ready ? 'experimental' : 'unavailable',
         version: 'bridge-stdio',
-        installPath: this.config.runtimeInstallPath,
+        installPath: this.installPath,
         supportedModes: ['native'],
         isolationModes: ['development'],
+        ...(ready ? {} : { reason: 'DSH coding bridge completed initialize but returned zero tools.' }),
         warnings: ['DSH coding bridge is experimental; live dsh + Pareto preset verification is required before production use.'],
       }
     } catch (err) {
       return {
         id: 'dsh',
         available: false,
-        status: 'experimental',
+        status: 'unavailable',
         version: null,
-        installPath: this.config.runtimeInstallPath,
+        installPath: this.installPath,
         supportedModes: ['native'],
         isolationModes: ['development'],
         reason: err instanceof Error ? err.message : String(err),
         warnings: [],
       }
     } finally {
+      await this.closeSession(probeKey)
       fs.rmSync(tmp, { recursive: true, force: true })
     }
   }
@@ -145,8 +184,10 @@ export class DshBridgeProvider implements RuntimeProvider {
     if (mode !== 'native') throw new Error('DshBridgeProvider supports mode="native" only.')
     if (this.cachedTools) return this.cachedTools
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rcm-dsh-desc-'))
+    const descKey = `__desc_${Date.now()}`
     try {
-      const listed = await this.withBridgeClient(tmp, (c) => c.listTools())
+      const session = await this.connectSession(descKey, tmp)
+      const listed = await session.client.listTools()
       this.cachedTools = listed.tools.map((t) => ({
         name: t.name,
         title: t.title ?? t.name,
@@ -163,6 +204,7 @@ export class DshBridgeProvider implements RuntimeProvider {
       }))
       return this.cachedTools
     } finally {
+      await this.closeSession(descKey)
       fs.rmSync(tmp, { recursive: true, force: true })
     }
   }
@@ -187,9 +229,8 @@ export class DshBridgeProvider implements RuntimeProvider {
     const cleanArgs = { ...call.arguments }
     delete cleanArgs.workspace_id
     try {
-      const result = await this.withBridgeClient(handle.checkoutDir, (c) =>
-        c.callTool({ name: call.name, arguments: cleanArgs }),
-      )
+      const session = await this.connectSession(handle.workspaceId, handle.checkoutDir)
+      const result = await session.client.callTool({ name: call.name, arguments: cleanArgs })
       const content: RuntimeContentBlock[] = []
       const rawBlocks = Array.isArray(result.content) ? result.content : []
       for (const b of rawBlocks as Array<{ type?: string; text?: string; data?: string; mimeType?: string }>) {
@@ -201,6 +242,7 @@ export class DshBridgeProvider implements RuntimeProvider {
       if (content.length === 0) content.push({ type: 'text', text: '(empty output)' })
       return { content, ...(result.isError ? { isError: true } : {}) }
     } catch (err) {
+      await this.closeSession(handle.workspaceId)
       return {
         isError: true,
         content: [{ type: 'text', text: `Error: ${err instanceof Error ? err.message : String(err)}` }],
@@ -209,4 +251,10 @@ export class DshBridgeProvider implements RuntimeProvider {
   }
 
   async close(_handle: RuntimeHandle): Promise<void> {}
+
+  async shutdown(): Promise<void> {
+    for (const key of [...this.sessions.keys()]) {
+      await this.closeSession(key)
+    }
+  }
 }

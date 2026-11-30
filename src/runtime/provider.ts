@@ -123,11 +123,18 @@ export function evaluateRuntimeMatrix(input: {
         reason: 'Pi provider requires an administrator-selected absolute RUNTIME_INSTALL_PATH.',
       }
     }
-    if (input.deploymentProfile === 'isolated' && input.execBackend !== 'sandbox' && !input.allowUnsandboxedExec) {
+    if (input.deploymentProfile === 'isolated' && input.execBackend === 'sandbox') {
       return {
         allowed: false,
         effectiveIsolation,
-        reason: 'Pi provider in isolated profile requires EXEC_BACKEND=sandbox or explicit full-access (EXEC_BACKEND=local + ALLOW_UNSANDBOXED_EXEC=1).',
+        reason: 'Pi provider in isolated sandbox mode is rejected until Pi sandbox integration is verified; use explicit full-access (EXEC_BACKEND=local + ALLOW_UNSANDBOXED_EXEC=1) or development.',
+      }
+    }
+    if (input.deploymentProfile === 'isolated' && !input.allowUnsandboxedExec) {
+      return {
+        allowed: false,
+        effectiveIsolation,
+        reason: 'Pi provider in isolated profile requires explicit full-access (EXEC_BACKEND=local + ALLOW_UNSANDBOXED_EXEC=1).',
       }
     }
     return { allowed: true, effectiveIsolation }

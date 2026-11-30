@@ -13,7 +13,9 @@ import {
   writeWorkspaceFile,
 } from '../runtime/local-tools.js'
 import { EditError } from '../runtime/pareto-edit.js'
-import type { RuntimeProvider, RuntimeToolDefinition } from '../runtime/provider.js'
+import type { RuntimeProviderId, RuntimeToolDefinition } from '../runtime/provider.js'
+import type { RuntimePool } from '../runtime/registry.js'
+import type { StateStore } from '../workspace/store.js'
 import { WorkspaceManager } from '../workspace/manager.js'
 
 export const SERVER_INSTRUCTIONS = [
@@ -134,11 +136,11 @@ function buildExternalToolInputSchema(def: RuntimeToolDefinition): Record<string
 
 export interface McpAppDeps {
   config: ServerConfig
+  store?: StateStore
   workspaces: WorkspaceManager
   jobs: JobManager
   github: GitHubClient
-  externalRuntime?: RuntimeProvider
-  externalTools?: RuntimeToolDefinition[]
+  runtimes?: RuntimePool
 }
 
 export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): McpServer {
@@ -183,6 +185,7 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
         task: z.string().min(1).describe('Short description of the coding task for this workspace.'),
         base_ref: z.string().optional().describe('Optional base branch, tag, or commit SHA.'),
         branch: z.string().optional().describe('Optional task branch slug. Isolated deployments assign task/<workspace_id>[/<slug>].'),
+        runtime_provider: z.enum(['native', 'pi', 'dsh', 'codex']).optional().describe('Optional coding harness provider to bind to this workspace (defaults to server default; cannot be changed in place).'),
       },
       annotations: {
         readOnlyHint: false,
@@ -199,6 +202,12 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
           baseRef: args.base_ref,
           branch: args.branch,
           principal: access.principal,
+          runtimeProvider: args.runtime_provider as RuntimeProviderId | undefined,
+          validateRuntimeProvider: deps.runtimes
+            ? (provider) => deps.runtimes!.assertProviderAvailable(provider)
+            : async (provider) => {
+                if (provider !== 'native') throw new Error(`Runtime provider "${provider}" is not enabled on this server.`)
+              },
         })
         return textOk(
           JSON.stringify(
@@ -209,6 +218,7 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
               base_commit: ws.baseCommit,
               branch: ws.branch,
               task: ws.task,
+              runtime_provider: ws.runtimeProvider ?? 'native',
               created_at: new Date(ws.createdAt).toISOString(),
             },
             null,
@@ -243,6 +253,7 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
           branch: ws.branch,
           base_commit: ws.baseCommit.slice(0, 10),
           task: ws.task,
+          runtime_provider: ws.runtimeProvider ?? 'native',
           updated_at: new Date(ws.updatedAt).toISOString(),
         }))
         return textOk(JSON.stringify({ count: summary.length, workspaces: summary }, null, 2))
@@ -276,6 +287,7 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
             `workspace_id: ${st.workspace.id}`,
             `repository: ${st.workspace.repository}`,
             `task: ${st.workspace.task}`,
+            `runtime_provider: ${st.workspace.runtimeProvider ?? 'native'}`,
             `branch: ${st.currentBranch} (assigned: ${st.workspace.branch})`,
             `head: ${st.headCommit} | base: ${st.workspace.baseCommit.slice(0, 10)} (${st.aheadBehind})`,
             `dirty: ${st.dirty}`,
@@ -291,47 +303,8 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
     },
   )
 
-  // ── 2. Coding Toolset (Native RCM or Pluggable Harness Runtime) ──────────
-  const hasExternal = Boolean(deps.externalRuntime && deps.externalTools)
-  const keepNativeFileTools = !hasExternal || deps.externalRuntime?.id === 'codex'
-  const keepNativeExecTools = !hasExternal
-  if (deps.externalRuntime && deps.externalTools) {
-    const extRuntime = deps.externalRuntime
-    for (const extTool of deps.externalTools) {
-      addTool(
-        extTool.name,
-        {
-          title: extTool.title,
-          description: extTool.description,
-          inputSchema: buildExternalToolInputSchema(extTool),
-          annotations: extTool.annotations,
-        },
-        async (args) => {
-          try {
-            const ws = await deps.workspaces.requireWorkspace(args.workspace_id, access.principal)
-            return await deps.workspaces.withWorkspaceLock(ws.id, async () => {
-              const handle = await extRuntime.openWorkspace({
-                principal: access.principal,
-                workspaceId: ws.id,
-                checkoutDir: ws.checkoutDir,
-                readOnly: !access.canWrite,
-              })
-              try {
-                const res = await extRuntime.call(handle, { name: extTool.name, arguments: args })
-                return { content: res.content, ...(res.isError ? { isError: true } : {}) } as any
-              } finally {
-                await extRuntime.close(handle)
-              }
-            })
-          } catch (err) {
-            return textErr(err)
-          }
-        },
-      )
-    }
-  }
+  // ── 2. Core 18 Coding Toolset (Always Preserved, Workspace-Routed) ───────
 
-  if (keepNativeFileTools) {
   addTool(
     'read',
     {
@@ -356,6 +329,9 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
     },
     async (args) => {
       try {
+        if (args.encoding === 'image' && !deps.config.allowImageContent) {
+          throw new Error('encoding="image" is disabled by default (TextContent-compatible mode). Use encoding="base64" or enable ALLOW_IMAGE_CONTENT=1 for clients that support MCP ImageContent.')
+        }
         const result = await fileOperationResult(args.workspace_id, {
           kind: 'read',
           filePath: args.file_path,
@@ -489,9 +465,6 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
     },
   )
 
-  }
-
-  if (keepNativeExecTools) {
   addTool(
     'exec',
     {
@@ -527,6 +500,26 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
     },
     async (args) => {
       try {
+        const ws = await deps.workspaces.requireWorkspace(args.workspace_id, access.principal)
+        const bound = ws.runtimeProvider ?? 'native'
+        if (bound === 'codex') {
+          const codex = deps.runtimes?.getCodex()
+          if (!codex) throw new Error('Workspace is bound to runtime_provider="codex", which is not enabled on this server.')
+          if (args.network && args.network !== 'off') {
+            throw new Error('network="dependencies" is only supported by the native bubblewrap backend.')
+          }
+          const res = await codex.execCommand({
+            workspaceId: args.workspace_id,
+            command: args.command,
+            cwd: args.cwd,
+            stdinOpen: args.stdin_open,
+            timeoutMs: args.timeout_ms,
+            syncWaitMs: args.sync_wait_ms,
+            maxBytes: args.max_output_bytes,
+            principal: access.principal,
+          })
+          return textOk(formatExecResult(res))
+        }
         const res = await deps.jobs.execCommand({
           workspaceId: args.workspace_id,
           command: args.command,
@@ -572,10 +565,13 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
         if (args.cancel && (args.stdin !== undefined || args.close_stdin)) {
           throw new Error('Cannot combine cancel=true with stdin or close_stdin.')
         }
+        const storedJob = deps.store ? await deps.store.getJob(args.job_id) : null
+        const target = storedJob?.runtimeProvider === 'codex' ? deps.runtimes?.getCodex() : undefined
+        const runner = target ?? deps.jobs
         const res = args.cancel
-          ? await deps.jobs.cancelJob(args.job_id, access.principal, args.cursor, args.max_output_bytes)
+          ? await runner.cancelJob(args.job_id, access.principal, args.cursor, args.max_output_bytes)
           : args.stdin !== undefined || args.close_stdin
-            ? await deps.jobs.writeJobStdin({
+            ? await runner.writeJobStdin({
                 jobId: args.job_id,
                 stdin: args.stdin,
                 closeStdin: args.close_stdin,
@@ -584,15 +580,13 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
                 maxBytes: args.max_output_bytes,
                 principal: access.principal,
               })
-            : await deps.jobs.readJobWindow(args.job_id, args.cursor, args.max_output_bytes, access.principal)
+            : await runner.readJobWindow(args.job_id, args.cursor, args.max_output_bytes, access.principal)
         return textOk(formatExecResult(res))
       } catch (err) {
         return textErr(err)
       }
     },
   )
-
-  }
 
   // ── 3. Controlled Git Push & GitHub API Control Plane ────────────────────
 
@@ -862,6 +856,132 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
       }
     },
   )
+
+  // ── 4. Fixed-Prefix Native Harness Tools (for enabled external providers) ─
+  if (deps.runtimes) {
+    for (const entry of deps.runtimes.listExternal()) {
+      for (const extTool of entry.tools) {
+        const prefixedName = `${entry.id}_${extTool.name}`
+        if (entry.id === 'codex' && extTool.name === 'exec_command') {
+          addTool(
+            prefixedName,
+            {
+              title: extTool.title,
+              description: extTool.description,
+              inputSchema: buildExternalToolInputSchema(extTool),
+              annotations: extTool.annotations,
+            },
+            async (args) => {
+              try {
+                const ws = await deps.workspaces.requireWorkspace(args.workspace_id, access.principal)
+                const bound = ws.runtimeProvider ?? 'native'
+                if (bound !== 'codex') {
+                  throw new Error(`Workspace "${ws.id}" is bound to runtime_provider="${bound}", not "codex".`)
+                }
+                const codex = deps.runtimes!.getCodex()
+                if (!codex) throw new Error('Codex provider is not enabled.')
+                const res = await codex.execCommand({
+                  workspaceId: ws.id,
+                  command: String(args.command ?? ''),
+                  cwd: typeof args.cwd === 'string' ? args.cwd : undefined,
+                  stdinOpen: args.stdin_open === true,
+                  timeoutMs: typeof args.timeout_ms === 'number' ? args.timeout_ms : undefined,
+                  syncWaitMs: typeof args.sync_wait_ms === 'number' ? args.sync_wait_ms : undefined,
+                  maxBytes: typeof args.max_output_bytes === 'number' ? args.max_output_bytes : undefined,
+                  principal: access.principal,
+                })
+                return textOk(formatExecResult(res))
+              } catch (err) {
+                return textErr(err)
+              }
+            },
+          )
+          continue
+        }
+        if (entry.id === 'codex' && extTool.name === 'write_stdin') {
+          const schema = buildExternalToolInputSchema(extTool)
+          delete schema.workspace_id
+          addTool(
+            prefixedName,
+            {
+              title: extTool.title,
+              description: extTool.description,
+              inputSchema: schema,
+              annotations: extTool.annotations,
+            },
+            async (args) => {
+              try {
+                const codex = deps.runtimes!.getCodex()
+                if (!codex) throw new Error('Codex provider is not enabled.')
+                if (args.terminate && (args.stdin !== undefined || args.close_stdin)) {
+                  throw new Error('Cannot combine terminate=true with stdin or close_stdin.')
+                }
+                const res = args.terminate
+                  ? await codex.cancelJob(args.job_id, access.principal, args.cursor, args.max_output_bytes)
+                  : args.stdin !== undefined || args.close_stdin
+                    ? await codex.writeJobStdin({
+                        jobId: args.job_id,
+                        stdin: args.stdin,
+                        closeStdin: args.close_stdin,
+                        waitMs: args.wait_ms,
+                        cursor: args.cursor,
+                        maxBytes: args.max_output_bytes,
+                        principal: access.principal,
+                      })
+                    : await codex.readJobWindow(args.job_id, args.cursor, args.max_output_bytes, access.principal)
+                return textOk(formatExecResult(res))
+              } catch (err) {
+                return textErr(err)
+              }
+            },
+          )
+          continue
+        }
+
+        addTool(
+          prefixedName,
+          {
+            title: extTool.title,
+            description: extTool.description,
+            inputSchema: buildExternalToolInputSchema(extTool),
+            annotations: extTool.annotations,
+          },
+          async (args) => {
+            try {
+              const ws = await deps.workspaces.requireWorkspace(args.workspace_id, access.principal)
+              const bound = ws.runtimeProvider ?? 'native'
+              if (bound !== entry.id) {
+                throw new Error(`Workspace "${ws.id}" is bound to runtime_provider="${bound}", not "${entry.id}".`)
+              }
+              return await deps.workspaces.withWorkspaceLock(ws.id, async () => {
+                const handle = await entry.provider.openWorkspace({
+                  principal: access.principal,
+                  workspaceId: ws.id,
+                  checkoutDir: ws.checkoutDir,
+                  readOnly: !access.canWrite,
+                })
+                try {
+                  const res = await entry.provider.call(handle, { name: extTool.name, arguments: args })
+                  const filteredContent = deps.config.allowImageContent
+                    ? res.content
+                    : res.content.map((b) =>
+                        b.type === 'image'
+                          ? { type: 'text' as const, text: `[image omitted: ${b.mimeType}; enable ALLOW_IMAGE_CONTENT=1 for ImageContent]` }
+                          : b,
+                      )
+                  return { content: filteredContent, ...(res.isError ? { isError: true } : {}) } as any
+                } finally {
+                  await entry.provider.close(handle)
+                }
+              })
+            } catch (err) {
+              return textErr(err)
+            }
+          },
+        )
+      }
+    }
+  }
 
   return server
 }

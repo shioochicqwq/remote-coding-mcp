@@ -65,3 +65,11 @@
 - Phase 4（Codex）：完成 `@openai/codex@0.172.0` 无模型 PoC 与 `src/runtime/codex-provider.ts` 实现，基于真实 `codex app-server` JSON-RPC（`command/exec` / `outputDelta` / `write` / `terminate`）投影 `exec_command` 与 `write_stdin`，并保留 RCM 原生文件工具（确认 `0.172.0` 无独立无模型 `apply_patch`）。断连自动标记运行中作业为 `interrupted`，`isolated + sandbox` 显式拒绝直至完成嵌套沙箱验收。
 - Phase 3（DSH）：审计 `deepseek-ai/deepseek-harness@841f76d3` 的 `packages/experimental/cua-mcp`，实现 `src/runtime/dsh-provider.ts`（独立 `DSH_HOME` 的 MCP stdio 桥接客户端、剔除并拒绝 `sandbox_permissions`/`justification` 提权字段、透传 `DSH_PRESET`），在能力矩阵中限定为 `development` experimental，待宿主机安装 `dsh` 与 `dsh-preset-pareto` 后做真机验收。
 - 验证：Node v22.21.1 下 `npm test` 60/60 通过（含真实 Pi 1.7.0、真实 Codex 0.172.0 无模型 HTTP MCP 集成测试，以及 DSH fake stdio bridge 契约测试），`npm run verify:mcp` PASS。
+
+## 2026-11-30 — v0.3.0-preview.1：合入 0.2.3、工作区绑定 Harness 与适配器加固
+
+- 合入 `origin/main`（`1b24e54`，保留 0.2.1–0.2.3 客户端注册表路径、OAuth 立即撤销与 full-access Git pack 原始字节修复），解决 `PROJECT.md` 冲突并统一版本至 `0.3.0-preview.1`。
+- 将 Harness 从全局替换重构为**工作区绑定**（`WorkspaceRecord.runtimeProvider`）：`open_workspace` 新增可选 `runtime_provider` 并在克隆前校验；`list_workspaces`/`workspace_status` 返回实际绑定；始终保留全部 18 个原有 MCP 工具，已启用的外部 provider 原生工具以固定前缀（`pi_*`、`codex_*`、`dsh_*`）暴露。
+- 加固三套适配器：Pi 明确拒绝 `isolated + sandbox`（不把宿主执行报成 sandbox）；Codex 异步作业接入 RCM 写租约、并发限额、`StateStore` 持久化与 2 MiB 磁盘日志、`job_id` 直达路由、确认进程退出后才标 `cancelled` 并释放租约、15 s 控制 RPC 超时；DSH 就绪探针要求完成 `initialize` + `tools/list` 并按工作区复用持久 stdio 桥接。
+- 图片契约默认关闭 `ImageContent`（`ALLOW_IMAGE_CONTENT=1` 可选开启），保留文本与分段 base64 兼容路径；扩展 `tests/verify-mcp-compat.ts` 覆盖真实 `read`/`base64`/`image` 与 `exec`/`job_status` 管道 stdin。
+- 验证：Node v22.21.1 下 `npm test` 59/59 通过（含 Native + Pi 1.7.0 + Codex 0.172.0 同连接跨工作区端到端测试、写租约与重启绑定保持测试，以及 DSH 持久假桥接契约测试），`npm run verify:mcp` PASS。宿主机未预装 `pi`/`codex`/`dsh` 二进制，真机 DSH + Pareto 与真实 Gemini 客户端仍列为待验证。
