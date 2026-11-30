@@ -8,7 +8,7 @@
 
 - **单 Harness 无前缀端点**：每个 MCP 端点只暴露当前活跃编码运行时（harness）的原生无前缀工具集 + 工作区与 GitHub 控制面工具，避免多套工具混杂和前缀膨胀。
 - **4 种可插拔编码运行时**：支持内置 `native`（默认，支持 `bubblewrap` 沙箱）、`pi`（`PersistentPiWorker` 常驻池）、`codex`（`codex app-server` JSON-RPC over stdio）和 `dsh`（`dsh-coding-bridge` MCP-over-stdio 桥接），在 `open_workspace` 时按工作区持久化绑定。
-- **动态会话挂载与自动负载均衡**：通过 `/mcp` 发起 `initialize` 会签发绑定到 OAuth 主体的 `Mcp-Session-Id`；调用 `open_workspace(runtime_provider="auto")` 会为当前主体自动分配负载最低的已启用运行时，并将其动态挂载到当前会话。
+- **动态会话挂载与自动分配**：通过 `/mcp` 发起 `initialize` 会签发绑定到 OAuth 主体的 `Mcp-Session-Id`；调用 `open_workspace(runtime_provider="auto")` 会按当前主体已有的工作区数量选择运行时，并将其动态挂载到当前会话。
 - **持久化工作区与凭证隔离**：工作区跨会话和重启保留；`isolated + sandbox` 模式下文件读写、本地 Git 和 shell 命令均在 `bubblewrap` 沙箱内执行；clone 与 push 由控制面可信 `GitBroker` 完成，GitHub Token 不进入沙箱、`.git/config` 或工具输出。
 - **可选独立 Model Broker（`call_model`）**：通过 Unix Socket（`MODEL_BROKER_SOCKET`）接入独立进程与独立 UID 管理的模型代理，允许写权限 OAuth 客户端在自有工作区显式调用 `deepseek-v4.1-flash` 或 `gpt-6.2-sol`，上游 API Key 不暴露给 MCP 主进程或工作区。
 
@@ -50,32 +50,39 @@ npm start
 
 ### 方式二：Linux 生产安装（`rcm` CLI + systemd）
 
-生产环境建议使用 `rcm` 管理安装、OAuth 客户端登记与 systemd 单元（详细步骤见 [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md)）：
+生产环境建议使用 `rcm` 管理安装、OAuth 客户端登记与 systemd 单元（详细步骤见 [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md)）。`scripts/install.sh --version` 只能安装 [GitHub Releases](https://github.com/shioochicqwq/remote-coding-mcp/releases) 中已有对应平台发布包与 `SHA256SUMS` 的版本；不要把源码版本号直接当作可下载版本。若安装较旧的稳定版，请参照该版本的文档。
+
+安装未发布的 `0.3.0-preview.2` 时，从对应源码检出构建校验包。以下示例仅用于**全新安装**（发布目录和 `isolated-current` 尚不存在）；现有服务请按部署文档备份配置、预置候选版本，再执行可回滚切换。
 
 ```bash
-# 通过安装脚本安装指定版本（或在源码构建后执行 rcm setup）
-curl -fsSL https://raw.githubusercontent.com/shioochicqwq/remote-coding-mcp/main/scripts/install.sh \
-  | sudo bash -s -- --version 0.3.0-preview.2
+(
+  set -eu
+  umask 022
+  npm run build:release -- --version 0.3.0-preview.2 --with-node
+  (cd release-artifacts && sha256sum --check SHA256SUMS)
+  # 以下为 Linux x86_64 示例，arm64 主机使用对应的 linux-arm64 包。
+  release=/opt/remote-coding-mcp/releases/0.3.0-preview.2
+  sudo test ! -e /opt/remote-coding-mcp/isolated-current
+  sudo test ! -L /opt/remote-coding-mcp/isolated-current
+  sudo mkdir -p /opt/remote-coding-mcp/releases
+  sudo mkdir -m 0755 "$release"
+  sudo tar -xzf release-artifacts/remote-coding-mcp-0.3.0-preview.2-linux-x64.tar.gz -C "$release"
+  sudo ln -sT "$release" /opt/remote-coding-mcp/isolated-current
+  sudo "$release/bin/node" "$release/bin/rcm.mjs" setup
+)
 ```
 
-非交互安装示例：
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/shioochicqwq/remote-coding-mcp/main/scripts/install.sh \
-  | sudo bash -s -- --version 0.3.0-preview.2 --non-interactive \
-      --port 3101 --public-url https://mcp.example.com --repos 'owner/repo' \
-      --github-token-file /root/github-token
-```
+非交互安装时，将最后一步的 `setup` 改为 `setup --non-interactive --port 3101 --public-url https://mcp.example.com --repos owner/repo --github-token-file /root/github-token`。
 
 服务只监听回环地址（`127.0.0.1` / `::1`）。公网 HTTPS 可通过反向代理（参考 [`deploy/Caddyfile.example`](deploy/Caddyfile.example)）或 Cloudflare Tunnel（参考 [`deploy/cloudflared.example.yml`](deploy/cloudflared.example.yml)）接入。不要在 `/mcp` 或 `/oauth/*` 前启用 Cloudflare Access 或浏览器人机挑战。
 
 ### 健康检查（`/healthz`）
 
 ```bash
-curl -fsS http://127.0.0.1:3100/healthz
+curl -fsS http://127.0.0.1:3101/healthz  # 使用 setup 时配置的端口；源码开发示例用 3100
 ```
 
-`/healthz` 返回 JSON，包含服务运行态关键信息：
+下面是仅启用 Native 的典型 `isolated + sandbox` 响应；实际字段反映当前运行配置：
 
 ```json
 {
@@ -159,13 +166,13 @@ curl -sS -X POST http://127.0.0.1:3100/mcp \
 
 - 请求未启用的 `/mcp/<provider>` 返回 HTTP `404`（`runtime_provider_unavailable`）。
 - 响应头 `X-RCM-Active-Harness` 标明本次请求实际生效的运行时。
-- 除编码工具外，所有非 `preview` 端点均包含 **工作区控制面**、**GitHub 控制面** 以及可选的 `call_model`。`preview` 档案仅暴露只读 `list_workspaces`。
+- 除编码工具外，非 `preview` 端点提供 **工作区控制面**、**GitHub 控制面** 以及可选的 `call_model`；只读 OAuth 客户端只看到只读工具。`preview` 档案仅暴露只读 `list_workspaces`。
 
 ### `Mcp-Session-Id` 动态会话路由与 `runtime_provider="auto"`
 
 1. **签发与归属**：客户端向 `/mcp`（或 `/mcp/v1`）发送 `initialize` 时，服务端生成 `Mcp-Session-Id`（形如 `rcm_sess_<32位hex>`，兼容请求头 `X-RCM-Session-Id`），并与当前认证主体（`principal`）绑定。会话空闲 TTL 为 **12 小时**，单实例上限 **512** 个（LRU 淘汰）。未知、过期或跨主体的会话 ID 返回 HTTP `404`（JSON-RPC `-32001 Session not found`）。
-2. **按工作区绑定与负载均衡**：调用 `open_workspace` 时可通过 `runtime_provider` 指定 `native`、`pi`、`codex`、`dsh` 或 `auto`（省略时默认取当前端点/会话的运行时；绑定后不可原地变更）：
-   - 当 `runtime_provider="auto"` 时，`RuntimePool.selectAutoProvider` 统计当前主体已有工作区在各已启用运行时上的分布，自动选择**工作区数最少**的运行时，实现多子代理均匀分流。
+2. **按工作区绑定与自动分配**：调用 `open_workspace` 时可通过 `runtime_provider` 指定 `native`、`pi`、`codex`、`dsh` 或 `auto`（省略时默认取当前端点/会话的运行时；绑定后不可原地变更）：
+   - 当 `runtime_provider="auto"` 时，`RuntimePool.selectAutoProvider` 按当前工作区快照选择**工作区数最少**的已启用运行时（OAuth 下按主体统计）。它不看运行中的作业数，也不预留名额；并发创建时可能选中同一个运行时。
 3. **动态挂载**：在持有有效 `Mcp-Session-Id` 的会话中执行 `open_workspace` 后，服务端会将新工作区绑定的运行时自动挂载到该会话，并在返回值中给出 `mounted_to_session: true`、`catalog_switched` 和 `mcp_endpoint`（如 `/mcp/pi`）。若 `catalog_switched: true`，客户端刷新一次 `tools/list` 即可获得新运行时的无前缀工具集。
 4. **跨运行时保护**：使用与工作区绑定不匹配的运行时端点调用编码工具会返回明确错误，提示切换到 `/mcp/<bound>`。
 
@@ -212,10 +219,10 @@ curl -sS -X POST http://127.0.0.1:3100/mcp \
 | --- | --- | --- | --- | --- |
 | `development` | 仅限回环（`PUBLIC_BASE_URL` 须为回环地址） | 允许 `oauth21` / `bearer` / `none` | `local` / `sandbox` / `podman` | 仅供本机开发与测试。 |
 | `preview` | 监听回环，`PUBLIC_BASE_URL` 须为规范 HTTPS（或本机回环 HTTP） | 强制 `oauth21`；**禁止**配置 `GITHUB_TOKEN`；禁止 `ALLOW_PROTECTED_BRANCH_PUSH=1` | 禁用（`/healthz` 显示 `disabled`） | 只读部署预览，仅暴露 `list_workspaces` 与 `native`。 |
-| `isolated`（生产默认） | 监听回环，`PUBLIC_BASE_URL` 须为规范 HTTPS（或本机回环 HTTP） | 强制 `oauth21`（客户端登记目录或 ≥ 32 位管理员密码）；必须配置 `GITHUB_TOKEN` 与非空 `ALLOWED_REPOS`（精确 `owner/repo` 或单条 `*`）；`GITHUB_API_BASE_URL` 必须为 `https://api.github.com`；`WORKSPACE_DIR` 须独立于 `DATA_DIR`；禁止 `ALLOW_PROTECTED_BRANCH_PUSH=1` | `sandbox`（默认推荐，`bubblewrap`）或 `local` + `ALLOW_UNSANDBOXED_EXEC=1`（显式完全访问，无内核沙箱） | 完整控制面隔离：按客户端隔离工作区归属、可信 `GitBroker`（32 MiB / 10 万对象上限）、OAuth 限流（每 IP 每分钟 12 次）。 |
+| `isolated`（`rcm setup` 生产档案） | 监听回环，`PUBLIC_BASE_URL` 须为规范 HTTPS（或本机回环 HTTP） | 强制 `oauth21`（客户端登记目录或 ≥ 32 位管理员密码）；必须配置 `GITHUB_TOKEN` 与非空 `ALLOWED_REPOS`（精确 `owner/repo` 或单条 `*`）；`GITHUB_API_BASE_URL` 必须为 `https://api.github.com`；`WORKSPACE_DIR` 须独立于 `DATA_DIR`；禁止 `ALLOW_PROTECTED_BRANCH_PUSH=1` | `sandbox`（默认推荐，`bubblewrap`）或 `local` + `ALLOW_UNSANDBOXED_EXEC=1`（显式完全访问，无内核沙箱） | 完整控制面隔离：按客户端隔离工作区归属、可信 `GitBroker`（32 MiB / 10 万对象上限）、OAuth 限流（每 IP 每分钟 12 次）。 |
 
 - **受保护分支推送策略**：`push_branch` 默认拒绝推送到 `main`、`master`、`production`、`prod` 且永不 force-push。`ALLOW_PROTECTED_BRANCH_PUSH=1` 仅在 `development` 模式下允许配置，在 `preview` / `isolated` 模式下启动即拒绝。
-- **沙箱网络策略**：`isolated + sandbox` 下默认完全断网；`exec` 传入 `network="dependencies"` 时通过每作业受控代理仅放行 `DEPENDENCY_ALLOW_HOSTS` 列表中的包镜像域名（默认 `registry.npmjs.org`、`registry.yarnpkg.com`、`pypi.org`、`files.pythonhosted.org`），拒绝私有/回环/元数据 IP，不放行 GitHub 或公网。
+- **沙箱网络策略**：`isolated + sandbox` 下没有直接外网。`exec` 传入 `network="dependencies"` 时，可经每作业受控代理访问 `DEPENDENCY_ALLOW_HOSTS` 列表中的包镜像域名（默认 `registry.npmjs.org`、`registry.yarnpkg.com`、`pypi.org`、`files.pythonhosted.org`）；拒绝私有、回环或元数据 IP，不允许访问任意公网地址。`full access` 下 shell 使用宿主网络，`network="off"` 不是断网开关。
 
 ### 环境变量参考
 
@@ -259,20 +266,21 @@ curl -sS -X POST http://127.0.0.1:3100/mcp \
 - **模型别名**：
   - `deepseek-v4.1-flash` → DeepSeek `deepseek-flash`（Anthropic Messages，关闭 thinking）。
   - `gpt-6.2-sol` → 本机 CLIProxyAPI（`127.0.0.1:8317`）精确模型 `gpt-6.2-sol`（Chat Completions，拒绝上游静默替换模型名）。
-- **限制与边界**：仅支持显式纯文本 `prompt`（≤ 16,384 UTF-16 单元），不自动读取或附带工作区文件；`max_output_tokens` 默认 `1024`（上限 `4096`）；单次响应 ≤ `128 KiB`、超时 `60 s`、不自动重试；并发上限 `4`，broker 侧滚动速率限制 `12 次/分钟`。仅限 `oauth21` + `mcp:write` + 非 `preview` + 调用方自有 `workspace_id`。
+- **限制与边界**：仅支持显式纯文本 `prompt`（≤ 16,384 UTF-16 单元），不自动读取或附带工作区文件；`max_output_tokens` 默认 `1024`（上限 `4096`）；MCP 侧对 broker 响应的读取上限为 `128 KiB`、调用超时 `60 s`，不自动重试。并发上限 `4`，broker 侧滚动速率限制 `12 次/分钟`。MCP 工具仅限 `oauth21` + `mcp:write` + 非 `preview` + 调用方自有 `workspace_id`。
+- **完全访问模式**：工作区 shell 与 MCP 主服务同 UID，可直接调用受限的本地 socket。直连仍受固定模型列表及 broker 限额约束，但不经过 MCP 的 OAuth 工作区归属校验；独立 UID 持有上游密钥。真正的沙箱不挂载该 socket。
 
 ## 日常管理（`rcm` CLI）
 
 ```bash
 sudo rcm status                          # 版本、systemd 状态、监听地址、隔离模式与磁盘占用
-sudo rcm start | stop | restart          # 启停或重启服务（启动/重启后等待 /healthz）
+sudo rcm start                           # 停止和重启分别使用 sudo rcm stop / sudo rcm restart
 sudo rcm logs --lines 200                # 查看最近 N 行 journald 日志（默认 100）
-sudo rcm doctor [--json]                 # 只读全量自检（bwrap、配置、权限、GitHub、OAuth、TLS）
-sudo rcm update [--version <ver>]        # 下载校验 SHA256、切换版本、失败自动回滚
-sudo rcm client create|list|revoke       # 管理 OAuth 客户端登记目录
-sudo rcm workspace list|clean            # 查看或清理工作区检出
-sudo rcm runtime detect|status|use       # 探测已安装运行时、查看状态或切换默认运行时
-sudo rcm uninstall [--purge --yes]       # 卸载服务（默认保留数据与凭据，--purge 一并删除）
+sudo rcm doctor --json                   # 只读自检；省略 --json 则输出人类可读格式
+sudo rcm update --help                   # 更新已发布的版本；下载、校验、切换，失败回滚
+sudo rcm client list                     # 查看客户端；子命令 create / revoke 用于增删
+sudo rcm workspace list                  # 查看工作区；clean 默认预览
+sudo rcm runtime status                  # 查看运行时；detect 用于探测、use 用于切换
+sudo rcm uninstall --help                # 默认保留数据与凭据；仅显式 --purge 才删除
 ```
 
 如需更细粒度的控制面维护（含 `workspace list`、`workspace clean`、`workspace purge <id> --yes`、`workspace sync <id>`、`workspace prune-logs --yes`），可以服务用户执行：
