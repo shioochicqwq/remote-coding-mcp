@@ -3,7 +3,7 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/shioochicqwq/remote-coding-mcp/main/scripts/install.sh | sudo bash
 #   curl -fsSL .../scripts/install.sh | sudo bash -s -- --version 0.2.0 --non-interactive --port 3101 --public-url https://mcp.example.com --repos '*'
-#   sudo bash scripts/install.sh --tarball ./remote-coding-mcp-0.3.0-preview.3-linux-x64.tar.gz
+#   sudo bash scripts/install.sh --tarball ./remote-coding-mcp-0.3.0-linux-x64.tar.gz
 #
 # The script downloads a published release archive and SHA256SUMS over HTTPS
 # (or installs from a local --tarball and trusted SHA256SUMS), verifies the

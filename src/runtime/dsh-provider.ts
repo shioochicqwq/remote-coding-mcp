@@ -108,7 +108,7 @@ export class DshBridgeProvider implements RuntimeProvider {
         ...(this.config.runtimePreset ? { DSH_PRESET: this.config.runtimePreset } : {}),
       },
     })
-    const client = new Client({ name: 'remote-coding-mcp-dsh-bridge', version: '0.3.0-preview.1' }, { capabilities: {} })
+    const client = new Client({ name: 'remote-coding-mcp-dsh-bridge', version: '0.3.0' }, { capabilities: {} })
     const session: DshBridgeSession = { workspaceId, workspaceDir, client, transport, dshHome }
     transport.onclose = () => {
       if (this.sessions.get(workspaceId) === session) {

@@ -38,9 +38,9 @@ Offline / local tarball install (e.g., preview builds built from source):
 
 ```bash
 npm ci && npm run build
-npm run build:release -- --version 0.3.0-preview.3 --with-node
+npm run build:release -- --version 0.3.0 --with-node
 sudo bash scripts/install.sh \
-  --tarball release-artifacts/remote-coding-mcp-0.3.0-preview.3-linux-x64.tar.gz \
+  --tarball release-artifacts/remote-coding-mcp-0.3.0-linux-x64.tar.gz \
   --sha256sums release-artifacts/SHA256SUMS
 ```
 
