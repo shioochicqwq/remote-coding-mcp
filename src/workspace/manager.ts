@@ -2,7 +2,7 @@ import type { RuntimeProviderId } from '../runtime/provider.js'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { spawn } from 'node:child_process'
 import crypto from 'node:crypto'
-import { constants, existsSync } from 'node:fs'
+import { constants } from 'node:fs'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -266,6 +266,7 @@ async function runControlGit(
 
   try {
     const isWin32 = process.platform === 'win32'
+    if (isWin32 && process.env.SystemRoot) env.SystemRoot = process.env.SystemRoot
     if (opts.githubToken) {
       askpassDir = await fs.mkdtemp(path.join(os.tmpdir(), 'rcm-askpass-'))
       if (isWin32) {
@@ -371,7 +372,7 @@ async function runHostWorkerGit(
       GIT_ALLOW_PROTOCOL: '',
       XDG_CONFIG_HOME: checkoutDir,
     }
-    const gitBin = isLinux && existsSync('/usr/bin/git') ? '/usr/bin/git' : 'git'
+    const gitBin = isLinux ? '/usr/bin/git' : 'git'
     const proc = spawn(gitBin, ['--no-replace-objects', '-c', `core.hooksPath=${nullDevice}`, ...args], {
       cwd: checkoutDir, env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],
     })

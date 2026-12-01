@@ -6,9 +6,6 @@ import { validManualRedirect } from '../auth/client-registry.js'
 import { booleanFlag, numberFlag, parseFlags, stringFlag, unknownPositionals, type ParsedFlags } from './args.js'
 import { LAYOUT_FLAGS, layoutFromFlags } from './flags.js'
 import {
-  DEFAULT_ETC,
-  DEFAULT_PREFIX,
-  DEFAULT_VAR,
   SERVICE_USER,
   isMountPoint,
   isReleaseLayout,
@@ -22,10 +19,11 @@ import { formatInstallHint, type DependencyKey } from './deps.js'
 import { renderDoctorReport, runDoctor } from './doctor.js'
 import {
   LAUNCHD_LABEL,
+  getLaunchdStatus,
   launchdBootstrap,
   launchdLogPaths,
   launchdPlistPath,
-  readLaunchdLogs,
+  renderLaunchdEnvironment,
   renderLaunchdPlist,
 } from './launchd.js'
 import {
@@ -62,6 +60,7 @@ import {
   writeManagedFile,
 } from './util.js'
 import {
+  isLoopbackHostname,
   loadServerEnv,
   parsePort,
   resolveGithubToken,
@@ -125,9 +124,9 @@ export function setupHelp(): string {
     '',
     'Interactive wizard by default. Every value can be supplied as a flag:',
     '',
-    '  --prefix DIR               install prefix (default /opt/remote-coding-mcp)',
-    '  --etc DIR                  configuration root (default /etc/remote-coding-mcp)',
-    '  --var DIR                  state root (default /var/lib/remote-coding-mcp-isolated)',
+    '  --prefix DIR               install prefix (Linux default /opt/remote-coding-mcp)',
+    '  --etc DIR                  configuration root (Linux default /etc/remote-coding-mcp)',
+    '  --var DIR                  state root (Linux default /var/lib/remote-coding-mcp-isolated)',
     '  --data DIR                 control-plane DATA_DIR (default <var>/control)',
     '  --port N                   loopback port, >= 1024 (default 3101)',
     '  --public-url URL           canonical HTTPS origin clients connect to',
@@ -137,13 +136,17 @@ export function setupHelp(): string {
     '  --client-redirect URI      exact redirect URI for that client',
     '  --client-out FILE          absolute secret output path (default <etc>/client-secrets)',
     '  --non-interactive          never prompt; requires --port, --public-url and --repos',
-    '  --no-service               prepare files only; do not create a user or touch systemd',
-    '  --full-access              DANGEROUS: disable the bubblewrap sandbox for exec',
+    '  --no-service               prepare files only; do not create a user or install a service',
+    '  --full-access              DANGEROUS: run workspace commands without a sandbox',
     '                             (writes EXEC_BACKEND=local and ALLOW_UNSANDBOXED_EXEC=1;',
-    '                             requires confirmation or --yes; OAuth and the Git broker stay on)',
+    '                             requires confirmation or --yes)',
     '  --sandboxed                explicitly re-enable the sandbox and remove ALLOW_UNSANDBOXED_EXEC',
     '  --yes                      accept confirmations',
     '  --json                     print one JSON object (progress goes to stderr)',
+    '',
+    'macOS: the LaunchAgent requires --full-access and a loopback --public-url.',
+    'It runs as the logged-in, non-root user; credentials and workspace jobs are not isolated.',
+    'Defaults are under ~/Library/Application Support/remote-coding-mcp.',
     '',
     'The GitHub token is read from --github-token-file, then <etc>/github-token, then',
     'GITHUB_TOKEN, then "gh auth token". It is written 0600 and never printed.',
@@ -180,8 +183,10 @@ function validateSetupValues(values: SetupValues, nonInteractive: boolean): {
 
 async function collectInteractive(
   values: SetupValues,
+  defaults: Pick<Layout, 'prefix' | 'etc' | 'varRoot'>,
   askIsolation: boolean,
   existingFullAccess: boolean,
+  isDarwin: boolean,
 ): Promise<void> {
   if (!process.stdin.isTTY) {
     throw new CliError(
@@ -191,13 +196,13 @@ async function collectInteractive(
   }
   const prompter = new Prompter()
   try {
-    values.prefix = await prompter.ask('Install prefix', values.prefix ?? DEFAULT_PREFIX)
-    values.etc = await prompter.ask('Configuration directory', values.etc ?? DEFAULT_ETC)
-    values.varRoot = await prompter.ask('State and workspace root', values.varRoot ?? DEFAULT_VAR)
+    values.prefix = await prompter.ask('Install prefix', defaults.prefix)
+    values.etc = await prompter.ask('Configuration directory', defaults.etc)
+    values.varRoot = await prompter.ask('State and workspace root', defaults.varRoot)
     const portText = await prompter.ask('Loopback port (>= 1024)', String(values.port ?? 3101))
     values.port = Number(portText)
-    const suggestedUrl = `https://${os.hostname() || 'mcp.example.com'}`
-    values.publicUrl = await prompter.ask('Public HTTPS origin', values.publicUrl ?? suggestedUrl)
+    const suggestedUrl = isDarwin ? `http://127.0.0.1:${values.port}` : `https://${os.hostname() || 'mcp.example.com'}`
+    values.publicUrl = await prompter.ask(isDarwin ? 'Local loopback origin' : 'Public HTTPS origin', values.publicUrl ?? suggestedUrl)
     values.repos = await prompter.ask('Allowed repositories (exact owner/repo, comma separated, or *)', values.repos ?? '*')
     values.githubTokenFile = await prompter.ask(
       'GitHub token file (empty: reuse existing token or "gh auth token")',
@@ -216,7 +221,7 @@ async function collectInteractive(
       values.fullAccess = isolation.trim() === '2'
     }
     if (values.installService) {
-      values.installService = await prompter.askYesNo('Install and start the systemd service?', true)
+      values.installService = await prompter.askYesNo(`Install and start the ${isDarwin ? 'user LaunchAgent' : 'systemd service'}?`, true)
     }
   } finally {
     prompter.close()
@@ -258,7 +263,7 @@ function toolchainChecks(
   } else {
     checks.push(makeCheck('ripgrep', 'ripgrep', 'FAIL', 'ripgrep is not installed', `Install ripgrep; the grep tool depends on it. ${formatInstallHint('rg')}`))
   }
-  if (tools.bwrap.path) {
+  if (process.platform !== 'darwin' && tools.bwrap.path) {
     const ok = tools.bwrap.versionNumbers !== null && versionAtLeast(tools.bwrap.versionNumbers, REQUIRED_BWRAP)
     checks.push(
       makeCheck(
@@ -269,7 +274,7 @@ function toolchainChecks(
         ok ? undefined : `Upgrade bubblewrap to >= 0.12; the sandboxed launcher passes --disable-userns. ${formatInstallHint('bwrap')}`,
       ),
     )
-  } else {
+  } else if (process.platform !== 'darwin') {
     checks.push(
       makeCheck(
         'bubblewrap',
@@ -510,16 +515,28 @@ function setupFailure(error: unknown, output: Output, json: boolean): number {
   return error instanceof CliError ? error.exitCode : 1
 }
 
+export function validateLaunchAgentSetup(fullAccess: boolean | undefined, publicUrl?: string): void {
+  if (fullAccess === false) throw new CliError('--sandboxed (bubblewrap) is only available on Linux.')
+  if (fullAccess !== true) {
+    throw new CliError(
+      'Installing the macOS LaunchAgent requires explicit --full-access.',
+      'There is no sandbox: jobs run as the logged-in user. Use only on a trusted single-operator machine, or use rcm dev.',
+    )
+  }
+  if (publicUrl !== undefined && !isLoopbackHostname(new URL(publicUrl).hostname)) {
+    throw new CliError('The macOS LaunchAgent requires a loopback --public-url.', 'Use a local URL such as http://127.0.0.1:3101; do not expose this service via a reverse proxy or tunnel.')
+  }
+}
+
 async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupResult> {
   const flags = parsed.flags
   if (parsed.positional.length > 0) unknownPositionals('setup', parsed.positional)
   const nonInteractive = booleanFlag(flags, 'non-interactive')
   const isDarwin = process.platform === 'darwin'
-  const darwinBase = isDarwin ? path.join(os.homedir(), 'Library', 'Application Support', 'remote-coding-mcp') : null
   const values: SetupValues = {
-    prefix: stringFlag(flags, 'prefix') ?? process.env.RCM_PREFIX ?? (darwinBase ? path.join(darwinBase, 'app') : undefined),
-    etc: stringFlag(flags, 'etc') ?? process.env.RCM_ETC ?? (darwinBase ? path.join(darwinBase, 'etc') : undefined),
-    varRoot: stringFlag(flags, 'var') ?? process.env.RCM_VAR ?? (darwinBase ? path.join(darwinBase, 'var') : undefined),
+    prefix: stringFlag(flags, 'prefix'),
+    etc: stringFlag(flags, 'etc'),
+    varRoot: stringFlag(flags, 'var'),
     dataDir: stringFlag(flags, 'data'),
     port: numberFlag(flags, 'port'),
     publicUrl: stringFlag(flags, 'public-url'),
@@ -530,6 +547,13 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
     clientOut: stringFlag(flags, 'client-out'),
     installService: !booleanFlag(flags, 'no-service'),
     fullAccess: booleanFlag(flags, 'full-access') ? true : booleanFlag(flags, 'sandboxed') ? false : undefined,
+  }
+  if (booleanFlag(flags, 'full-access') && booleanFlag(flags, 'sandboxed')) {
+    throw new CliError('--full-access and --sandboxed are mutually exclusive.')
+  }
+  if (isDarwin && values.installService) {
+    validateLaunchAgentSetup(values.fullAccess)
+    if (isRoot()) throw new CliError('Run macOS LaunchAgent setup as the logged-in user, not with sudo.')
   }
   if (!nonInteractive) {
     // Seed the wizard with the current installation so re-running setup does not
@@ -557,8 +581,10 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
     const priorFullAccess = prior.EXEC_BACKEND === 'local' && prior.ALLOW_UNSANDBOXED_EXEC === '1'
     await collectInteractive(
       values,
-      !booleanFlag(flags, 'full-access') && !booleanFlag(flags, 'sandboxed'),
+      preliminary,
+      !isDarwin && !booleanFlag(flags, 'full-access') && !booleanFlag(flags, 'sandboxed'),
       priorFullAccess,
+      isDarwin,
     )
   }
   const { port, publicUrl, repos } = validateSetupValues(values, nonInteractive)
@@ -581,16 +607,8 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
   const existingEnvValues = parseEnvText(existingEnvText)
   const existingFullAccess =
     existingEnvValues.EXEC_BACKEND === 'local' && existingEnvValues.ALLOW_UNSANDBOXED_EXEC === '1'
-  if (booleanFlag(flags, 'full-access') && booleanFlag(flags, 'sandboxed')) {
-    throw new CliError('--full-access and --sandboxed are mutually exclusive.')
-  }
-  if (isDarwin && values.fullAccess === false) {
-    throw new CliError(
-      '--sandboxed (bubblewrap) is only available on Linux.',
-      'Omit --sandboxed on macOS to run with EXEC_BACKEND=local under launchd.',
-    )
-  }
-  const fullAccess = isDarwin ? true : (values.fullAccess ?? existingFullAccess)
+  if (isDarwin && installService) validateLaunchAgentSetup(values.fullAccess, publicUrl)
+  const fullAccess = values.fullAccess ?? existingFullAccess
   if (values.clientName) {
     validateClientName(values.clientName)
     if (!values.clientRedirect) throw new CliError('--client-name requires --client-redirect.')
@@ -603,6 +621,9 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
     const systemPaths = [layout.prefix, layout.etc, layout.varRoot, ...(installService ? [layout.unitDir] : [])].filter((entry) =>
       ['/etc', '/opt', '/var', '/usr', '/srv', '/root', '/boot', '/snap'].some((root) => entry === root || entry.startsWith(`${root}/`)),
     )
+    if (isDarwin) {
+      throw new CliError('Use user-owned setup paths on macOS.', 'Omit path overrides to use ~/Library/Application Support/remote-coding-mcp; do not run setup with sudo.')
+    }
     throw new CliError(
       `rcm setup needs root to write ${[...new Set(systemPaths)].join(', ')}${installService ? ' and to manage systemd' : ''}.`,
       `Re-run with sudo, for example: sudo ${path.join(layout.root, 'bin', 'rcm.mjs')} setup ${nonInteractive ? '--non-interactive ' : ''}--prefix ${layout.prefix} --etc ${layout.etc} --var ${layout.varRoot}`,
@@ -610,15 +631,17 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
   }
   const tools = await detectToolchain()
   const checks = toolchainChecks(tools, installService, fullAccess)
-  const existingUser = lookupUser(SERVICE_USER)
-  if (fullAccess) {
+  const existingUser = isDarwin ? null : lookupUser(SERVICE_USER)
+  if (isDarwin || fullAccess) {
     checks.push(
       makeCheck(
         'sandbox',
-        'bubblewrap sandbox probe',
+        'execution isolation',
         'WARN',
-        'full access: the bubblewrap sandbox is disabled, commands run as the service user on the host network',
-        'This opt-in mode removes kernel isolation; use it only on a trusted, single-operator host.',
+        isDarwin
+          ? 'No macOS sandbox: jobs run as the logged-in user and can access that account’s files, credentials and network.'
+          : 'full access: the bubblewrap sandbox is disabled, commands run as the service user on the host network',
+        'Use only on a trusted, single-operator host.',
       ),
     )
   } else {
@@ -678,7 +701,7 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
     const installHint = missingDeps.length > 0 ? ` ${formatInstallHint(missingDeps)}` : ''
     throw new CliError(
       `Refusing to install: ${failed.map((check) => check.title).join(', ')} failed.`,
-      `rcm never installs a service that could fall back to unsandboxed execution. Fix the failures and re-run.${installHint}`,
+      `Fix the failed preflight checks and re-run setup.${installHint}`,
     )
   }
   if (!installService) {
@@ -687,22 +710,28 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
     }
   }
   if (fullAccess) {
-    output.warn('FULL ACCESS: the bubblewrap sandbox is disabled for every exec command.')
-    output.warn(
-      `Commands run as the service user "${SERVICE_USER}" on the host network with the workspace volume writable; ` +
-        'OAuth, workspace ownership and the Git broker stay enforced, but kernel-level isolation is gone.',
-    )
+    output.warn('FULL ACCESS: there is no sandbox for workspace commands.')
+    if (isDarwin) {
+      output.warn('Jobs run as the logged-in user and can access its files, credentials, OAuth registry and network. Do not publish this service or give untrusted clients access.')
+    } else {
+      output.warn(
+        `Commands run as the service user "${SERVICE_USER}" on the host network with the workspace volume writable; ` +
+          'OAuth, workspace ownership and the Git broker stay enforced, but kernel-level isolation is gone.',
+      )
+    }
     if (values.fullAccess === true && !booleanFlag(flags, 'yes')) {
       if (!process.stdin.isTTY) {
         throw new CliError(
           'Enabling --full-access requires explicit confirmation.',
-          'Re-run with --yes to accept the loss of sandbox isolation (or pass --sandboxed to stay sandboxed).',
+          isDarwin
+            ? 'Re-run with --yes only if you accept that jobs have the logged-in user’s permissions.'
+            : 'Re-run with --yes to accept the loss of sandbox isolation (or pass --sandboxed to stay sandboxed).',
         )
       }
       const confirmed = await confirmAction('Enable full access without the bubblewrap sandbox?', false)
       if (!confirmed) throw new CliError('Full access was not confirmed; no changes were made.')
     } else if (values.fullAccess === undefined) {
-      output.warn('Keeping the existing full-access mode; pass --sandboxed to re-enable the sandbox.')
+      output.warn(isDarwin ? 'Keeping the existing full-access configuration.' : 'Keeping the existing full-access mode; pass --sandboxed to re-enable the sandbox.')
     }
   }
   if (!nonInteractive && !booleanFlag(flags, 'yes')) {
@@ -715,7 +744,7 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
     output.line(`  repositories:  ${repos.join(',')}`)
     output.line(`  isolation:     ${fullAccess ? 'NONE (full access)' : 'bubblewrap sandbox'}`)
     output.line(`  GitHub token:  ${credential.token ? 'available (not printed)' : 'MISSING'}`)
-    output.line(`  systemd unit:  ${installService ? 'install and start' : 'skip (--no-service)'}`)
+    output.line(`  ${isDarwin ? 'LaunchAgent:  ' : 'systemd unit: '} ${installService ? 'install and start' : 'skip (--no-service)'}`)
     output.line(`  OAuth client:  ${values.clientName ? values.clientName : 'not created'}`)
     if (!(await confirmAction('Proceed with these settings?', false))) {
       output.line('Aborted.')
@@ -738,7 +767,7 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
   record('prefix', await ensureDir(layout.prefix, { mode: 0o755, ...rootOwner }))
   record('releases', await ensureDir(layout.releasesDir, { mode: 0o755, ...rootOwner }))
   record('etc', await ensureDir(layout.etc, { mode: 0o700, ...rootOwner }))
-  record('clients', await ensureDir(layout.clientsDir, { mode: 0o2750, ...registryOwner }))
+  record('clients', await ensureDir(layout.clientsDir, { mode: isDarwin ? 0o700 : 0o2750, ...registryOwner }))
   record('client-secrets', await ensureDir(layout.clientSecretsDir, { mode: 0o700, ...rootOwner }))
   record('var', await ensureDir(layout.varRoot, { mode: 0o700, ...serviceOwner }))
   record('data', await ensureDir(layout.dataDir, { mode: 0o700, ...serviceOwner }))
@@ -777,27 +806,24 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
       record('cred-github-token', await writeManagedFile(path.join(credsDir, 'github-token'), ghTok, { mode: 0o600 }))
     }
     const { stdoutLog, stderrLog } = launchdLogPaths(layout.dataDir)
-    await ensureDir(path.dirname(stdoutLog), { mode: 0o700 })
+    record('launchd-logs-dir', await ensureDir(path.dirname(stdoutLog), { mode: 0o700 }))
     const plistPath = launchdPlistPath()
-    await ensureDir(path.dirname(plistPath), { mode: 0o755 })
-    const plistEnv: Record<string, string> = {
-      PATH: process.env.PATH ?? '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin',
-      ...parseEnvText(merged.text),
-      CREDENTIALS_DIRECTORY: credsDir,
-    }
+    fs.mkdirSync(path.dirname(plistPath), { recursive: true, mode: 0o700 })
     const plistContent = renderLaunchdPlist({
       label: LAUNCHD_LABEL,
       nodePath: process.execPath,
       entryScript,
       workingDirectory: layout.root,
-      env: plistEnv,
+      env: renderLaunchdEnvironment(parseEnvText(merged.text), credsDir, process.env.PATH),
       stdoutLog,
       stderrLog,
     })
     record('launchd-plist', await writeManagedFile(plistPath, plistContent, { mode: 0o600 }))
     installedPlistPath = plistPath
-    output.note(`loading LaunchAgent ${LAUNCHD_LABEL} (${plistPath})`)
-    await launchdBootstrap(plistPath, LAUNCHD_LABEL)
+    if (changed.length > 0 || !(await getLaunchdStatus(LAUNCHD_LABEL)).running) {
+      output.note(`loading LaunchAgent ${LAUNCHD_LABEL} (${plistPath})`)
+      await launchdBootstrap(plistPath, LAUNCHD_LABEL)
+    }
   } else if (installService) {
     if (!fs.existsSync(path.join(layout.root, 'dist', 'src', 'index.js'))) {
       throw new CliError(`Release is missing dist/src/index.js under ${layout.root}.`, 'Reinstall the release.')
@@ -844,10 +870,9 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
     const health = await waitForHealth(port, { timeoutMs: 45_000 })
     if (!health.ok) {
       if (isDarwin) {
-        const tail = readLaunchdLogs(layout.dataDir, 20)
         throw new CliError(
           `The LaunchAgent did not become healthy: ${health.lastError ?? 'no health response'}`,
-          `Inspect logs with "rcm logs --lines 100".${tail ? `\n${tail.split('\n').slice(-6).join('\n')}` : ''}`,
+          'Inspect the local logs with "rcm logs --lines 100".',
         )
       }
       const journal = await run(which('journalctl') ?? 'journalctl', ['-u', `${layout.unitName}.service`, '-n', '20', '--no-pager'], {
@@ -925,8 +950,12 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
       output.line('  2. rcm client create ... (one client per MCP client)')
       output.line('  3. rcm status / rcm logs --lines 100')
     } else {
-      output.line('The systemd unit, service user and release runtime were not installed.')
-      output.line('Re-run without --no-service from an installed release to start the service.')
+      if (isDarwin) {
+        output.line('The LaunchAgent was not installed. Re-run without --no-service and with --full-access to install it.')
+      } else {
+        output.line('The systemd unit, service user and release runtime were not installed.')
+        output.line('Re-run without --no-service from an installed release to start the service.')
+      }
     }
   }
   return result

@@ -1,9 +1,31 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { MANAGED_ENV_KEYS } from './layout.js'
 import { CliError, currentUid, readFileSyncOrNull, run, which } from './util.js'
 
 export const LAUNCHD_LABEL = 'io.rcm.server'
+
+// A plist is not a secrets store or a general-purpose process environment.
+// Only known service settings are copied; credentials are opened from private files by the server.
+const SERVICE_ENV_KEYS = new Set<string>([
+  ...MANAGED_ENV_KEYS,
+  'PATH', 'RCM_SHELL', 'MODEL_BROKER_SOCKET', 'ALLOW_IMAGE_CONTENT',
+  'RUNTIME_PROVIDER', 'RUNTIME_TOOL_MODE', 'RUNTIME_INSTALL_PATH', 'RUNTIME_PRESET',
+  'ENABLED_RUNTIME_PROVIDERS', 'PI_INSTALL_PATH', 'CODEX_INSTALL_PATH', 'DSH_INSTALL_PATH',
+  'DSH_CLI_PATH', 'DSH_PARETO_PATH', 'DSH_NODE_PATH',
+  'OAUTH_ACCESS_TTL_SEC', 'OAUTH_REFRESH_TTL_SEC', 'SYNC_WAIT_MS', 'MAX_OUTPUT_BYTES',
+  'DEFAULT_READ_LINES', 'MAX_JOB_TIMEOUT_MS', 'MAX_CONCURRENT_JOBS',
+])
+
+export function renderLaunchdEnvironment(values: Record<string, string>, credentialsDir: string, nodeSearchPath?: string): Record<string, string> {
+  return {
+    PATH: nodeSearchPath || '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin',
+    ...Object.fromEntries(Object.entries(values).filter(([key]) => SERVICE_ENV_KEYS.has(key))),
+    CREDENTIALS_DIRECTORY: credentialsDir,
+    ALLOW_CONTAINER_BIND: '0',
+  }
+}
 
 export interface LaunchdPlistOptions {
   label?: string

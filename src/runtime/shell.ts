@@ -142,25 +142,20 @@ export function killProcessTree(
   const platform = options.platform ?? process.platform
 
   if (platform === 'win32') {
+    const killRoot = () => {
+      try { process.kill(pid) } catch { /* already exited */ }
+    }
+    const systemRoot = process.env.SystemRoot ?? 'C:\\Windows'
+    if (!path.win32.isAbsolute(systemRoot)) { killRoot(); return }
     try {
-      const killer = spawn('taskkill', ['/T', '/F', '/PID', String(pid)], {
-        stdio: 'ignore',
-        windowsHide: true,
+      // Never resolve this trusted cleanup helper from a worktree or PATH.
+      const killer = spawn(path.win32.join(systemRoot, 'System32', 'taskkill.exe'), ['/T', '/F', '/PID', String(pid)], {
+        stdio: 'ignore', windowsHide: true,
       })
-      killer.once('error', () => {
-        try {
-          process.kill(pid)
-        } catch {
-          // already exited
-        }
-      })
+      killer.once('error', killRoot)
       killer.unref()
     } catch {
-      try {
-        process.kill(pid)
-      } catch {
-        // already exited
-      }
+      killRoot()
     }
     return
   }

@@ -23,12 +23,16 @@ COPY bin ./bin
 COPY deploy ./deploy
 
 USER rcm
+# MCP_BEARER_TOKEN (32-256 characters) is required at runtime: a non-loopback
+# listener refuses to start with no authentication.
 ENV NODE_ENV=production \
     HOST=0.0.0.0 \
     ALLOW_CONTAINER_BIND=1 \
     PORT=3101 \
     DEPLOYMENT_PROFILE=development \
     EXEC_BACKEND=local \
+    AUTH_MODE=bearer \
+    PUBLIC_BASE_URL=http://127.0.0.1:3101 \
     DATA_DIR=/var/lib/remote-coding-mcp/control \
     WORKSPACE_DIR=/var/lib/remote-coding-mcp/workspaces
 

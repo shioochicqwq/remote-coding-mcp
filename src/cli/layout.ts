@@ -1,4 +1,5 @@
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { CliError, currentGid, currentUid } from './util.js'
@@ -83,14 +84,20 @@ export function readPackageVersion(dir: string): string | null {
   }
 }
 
-export function resolveLayout(input: LayoutInput = {}, env: NodeJS.ProcessEnv = process.env): Layout {
+export function resolveLayout(
+  input: LayoutInput = {},
+  env: NodeJS.ProcessEnv = process.env,
+  { platform = process.platform, homeDir = os.homedir() }: { platform?: NodeJS.Platform; homeDir?: string } = {},
+): Layout {
   const root = locateRoot(env)
-  const prefix = assertSafePath(input.prefix ?? env.RCM_PREFIX ?? DEFAULT_PREFIX, '--prefix')
-  const etc = assertSafePath(input.etc ?? env.RCM_ETC ?? DEFAULT_ETC, '--etc')
-  const varRoot = assertSafePath(input.varRoot ?? env.RCM_VAR ?? DEFAULT_VAR, '--var')
-  const dataDir = assertSafePath(input.data ?? env.RCM_DATA ?? path.join(varRoot, 'control'), '--data')
-  const workspaceDir = assertSafePath(env.RCM_WORKSPACE_DIR ?? path.join(varRoot, 'workspaces'), 'workspace directory')
-  const unitDir = assertSafePath(input.unitDir ?? env.RCM_UNIT_DIR ?? DEFAULT_UNIT_DIR, 'systemd unit directory')
+  const userBase = platform === 'darwin' ? path.posix.join(homeDir, 'Library', 'Application Support', 'remote-coding-mcp') : undefined
+  const paths = platform === 'win32' ? path.win32 : path.posix
+  const prefix = assertSafePath(input.prefix ?? env.RCM_PREFIX ?? (userBase ? paths.join(userBase, 'app') : DEFAULT_PREFIX), '--prefix', platform)
+  const etc = assertSafePath(input.etc ?? env.RCM_ETC ?? (userBase ? paths.join(userBase, 'etc') : DEFAULT_ETC), '--etc', platform)
+  const varRoot = assertSafePath(input.varRoot ?? env.RCM_VAR ?? (userBase ? paths.join(userBase, 'var') : DEFAULT_VAR), '--var', platform)
+  const dataDir = assertSafePath(input.data ?? env.RCM_DATA ?? paths.join(varRoot, 'control'), '--data', platform)
+  const workspaceDir = assertSafePath(env.RCM_WORKSPACE_DIR ?? paths.join(varRoot, 'workspaces'), 'workspace directory', platform)
+  const unitDir = assertSafePath(input.unitDir ?? env.RCM_UNIT_DIR ?? DEFAULT_UNIT_DIR, 'systemd unit directory', platform)
   const unitName = input.unitName ?? env.RCM_UNIT ?? DEFAULT_UNIT
   if (!/^[A-Za-z0-9_.@-]+$/.test(unitName)) throw new CliError(`Invalid unit name "${unitName}".`)
   return {
@@ -101,17 +108,17 @@ export function resolveLayout(input: LayoutInput = {}, env: NodeJS.ProcessEnv = 
     varRoot,
     dataDir,
     workspaceDir,
-    releasesDir: path.join(prefix, 'releases'),
-    currentLink: path.join(prefix, 'isolated-current'),
+    releasesDir: paths.join(prefix, 'releases'),
+    currentLink: paths.join(prefix, 'isolated-current'),
     unitDir,
     unitName,
-    unitFile: path.join(unitDir, `${unitName}.service`),
-    envFile: path.join(etc, 'isolated.env'),
-    ownerPasswordFile: path.join(etc, 'isolated-owner-password'),
-    githubTokenFile: path.join(etc, 'github-token'),
-    clientsDir: path.join(etc, 'clients'),
-    clientSecretsDir: path.join(etc, 'client-secrets'),
-    stateFile: path.join(dataDir, 'state', 'workspaces.json'),
+    unitFile: paths.join(unitDir, `${unitName}.service`),
+    envFile: paths.join(etc, 'isolated.env'),
+    ownerPasswordFile: paths.join(etc, 'isolated-owner-password'),
+    githubTokenFile: paths.join(etc, 'github-token'),
+    clientsDir: paths.join(etc, 'clients'),
+    clientSecretsDir: paths.join(etc, 'client-secrets'),
+    stateFile: paths.join(dataDir, 'state', 'workspaces.json'),
   }
 }
 

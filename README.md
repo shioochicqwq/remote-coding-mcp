@@ -21,14 +21,14 @@
 | 平台 | 运行模式与服务管理 | 默认 Shell / 执行后端 | 推荐快速启动 |
 | --- | --- | --- | --- |
 | **Linux**（推荐生产） | `isolated + sandbox`（`bubblewrap` ≥ 0.12）或 `full-access`；`systemd` 托管（`rcm setup`） | `/bin/bash`（或 `PATH` 中 `bash` / `/bin/sh`）；`EXEC_BACKEND=sandbox` | `sudo bash scripts/install.sh` / `sudo rcm setup` |
-| **macOS**（Apple Silicon / Intel） | 原生用户态运行；`launchd` LaunchAgent 托管（`~/Library/LaunchAgents/io.rcm.server.plist`，无需 `root`） | `/bin/bash`（支持 Homebrew 路径）；`EXEC_BACKEND=local`（`--full-access`） | `brew install git ripgrep node` → `node bin/rcm.mjs setup`（或 `rcm dev`） |
-| **Windows（原生）** | 原生 `development` / `full-access`；依赖提示支持 `winget` | 优先探测 Git Bash（自动跳过 `System32\bash.exe` WSL shim），回退 `pwsh.exe` / `powershell.exe` | `winget install --id Git.Git -e` 等 → `node bin/rcm.mjs dev --init && node bin/rcm.mjs dev` |
-| **Windows（WSL2）** | 完整 Linux 体验（支持 `bubblewrap` 沙箱与 `systemd`） | 与 Linux 相同 | 在 WSL2 发行版内按 Linux 方式安装 |
-| **Docker Compose**（Linux / macOS / Windows） | 一键容器隔离（内置 Node 22 + Git + `ripgrep`，持久化卷 `/var/lib/remote-coding-mcp`） | 容器内 `/bin/bash`；仅绑定宿主机 `127.0.0.1:3101:3101` | 配置根目录 `.env` 后运行 `docker compose -f deploy/compose.yaml up -d` |
+| **macOS**（实验性） | 仅限本机、可信单用户；用当前登录用户的 `launchd` LaunchAgent 托管，不使用 `sudo` | `/bin/bash`；显式 `--full-access`，不提供执行或凭证隔离 | `brew install git ripgrep node` → 见下方 `launchd` 示例 |
+| **Windows 原生**（实验性） | 本机开发模式（bearer 或无认证），提供 `winget` 依赖提示；OAuth、模型代理和服务安装请用 WSL2 | 优先 Git Bash（跳过 WSL shim），回退 `pwsh.exe` / `powershell.exe` | 安装依赖后运行 `node bin/rcm.mjs dev`；需要 Linux 服务部署则使用 WSL2 |
+| **Windows（WSL2）** | 在支持所需命名空间和 systemd 的发行版里按 Linux 方式运行 | 与 Linux 相同 | 在 WSL2 发行版内按 Linux 方式安装 |
+| **Docker Compose**（开发） | 持久化 `rcm-data` 卷，MCP 要求 bearer 认证；不是 `bubblewrap` 沙箱 | 容器内 `/bin/bash`；宿主端口只发布到 `127.0.0.1:3101` | 配置根目录 `.env` 后运行 `docker compose -f deploy/compose.yaml up -d` |
 
 - **运行时与工具**：Node.js ≥ `20.19.0`（若启用 `@earendil-works/pi-coding-agent` 则需 Node.js ≥ `22.19.0`；`dsh` 桥接推荐 Node 24 且需 `process.execve`）、Git ≥ 2.40、ripgrep（`rg`）
 - **公网接入（生产）**：HTTPS 反向代理（如 Caddy）或 Cloudflare Tunnel，以及具备目标仓库权限的 GitHub Token
-- **独立 Model Broker**：除 Linux `systemd` socket activation 外，也支持 `--socket <path>` / `MODEL_BROKER_SOCKET` 独立直连模式（Linux/macOS UDS 自动设 `0600`，Windows 支持 `\\.\pipe\...` 命名管道），密钥可通过 `--deepseek-key-file` / `--openai-key-file` 或环境变量提供。
+- **独立 Model Broker**：除 Linux `systemd` socket activation 外，Linux/macOS 可用 `--socket <path>` 或 `MODEL_BROKER_SOCKET` 监听 Unix socket。先建立当前用户拥有的 `0700` 私有目录，socket 权限为 `0600`；若路径已被占用，确认旧进程已退出后再处理残留。建议通过 `--deepseek-key-file` / `--openai-key-file` 提供私有文件，不向工作区传递密钥。Windows 命名管道暂不支持，生产仍推荐 systemd 下的独立凭证身份。
 
 ### 方式一：从源码构建与本地运行（开发 / 调试）
 
@@ -80,7 +80,7 @@ sudo bash scripts/install.sh \
 
 非交互安装时，可向 `setup` 传递 `--non-interactive --port 3101 --public-url https://mcp.example.com --repos owner/repo --github-token-file /root/github-token`。
 
-服务只监听回环地址（`127.0.0.1` / `::1`）。可用 `rcm proxy init` 直接生成公网 HTTPS 反代配置或启动命令（参考 [`deploy/Caddyfile.example`](deploy/Caddyfile.example) 与 [`deploy/cloudflared.example.yml`](deploy/cloudflared.example.yml)）：
+Linux 服务默认只监听回环地址（`127.0.0.1` / `::1`）。可用 `rcm proxy init` 直接生成公网 HTTPS 反代配置或启动命令（参考 [`deploy/Caddyfile.example`](deploy/Caddyfile.example) 与 [`deploy/cloudflared.example.yml`](deploy/cloudflared.example.yml)）：
 
 ```bash
 rcm proxy init caddy --domain mcp.example.com --out /etc/caddy/Caddyfile
@@ -92,17 +92,16 @@ rcm proxy init tailscale
 
 ### 方式三：macOS `launchd` 服务与 Docker Compose
 
-- **macOS 用户态 `launchd` 服务（无需 `root`）**：
+- **macOS 用户态 `launchd` 服务（实验性）**：在当前用户的图形登录会话中运行，不要使用 `sudo`。工作区命令与 LaunchAgent 同账号，可访问该账号能访问的凭证和文件。仅用于可信单用户的本机环境，不要接入公网反代。`update` / `uninstall` 尚不管理 LaunchAgent；卸载前使用 `rcm stop`，再由操作者移除 plist。
   ```bash
   brew install git ripgrep node
   npm ci && npm run build
-  node bin/rcm.mjs setup --non-interactive --port 3101 --public-url https://mcp.example.com --repos owner/repo --yes
+  node bin/rcm.mjs setup --non-interactive --port 3101 --public-url http://127.0.0.1:3101 --repos owner/repo --full-access --yes
   node bin/rcm.mjs status   # 同时支持 start / stop / restart / logs
   ```
-- **Docker Compose（Linux / macOS / Windows 三端通用）**：
+- **Docker Compose（本机开发）**：用 Compose ≥ 2.24。先在仓库根目录创建仅自己可读的 `.env`，设置 `MCP_BEARER_TOKEN`（例如用 `openssl rand -hex 32` 生成随机值）；按需另填 `GITHUB_TOKEN` 与 `ALLOWED_REPOS`。不要用 `rcm dev --init` 代替这一步。Compose 固定使用 bearer；缺少有效 token 时不启动。持有 token 的客户端可在容器内以服务账号执行命令，不能把它当作对工作区或同 UID 凭证的隔离。
   ```bash
-  node bin/rcm.mjs dev --init              # 生成 .env，按需填入 GITHUB_TOKEN、ALLOWED_REPOS 与 AUTH 配置
-  docker compose -f deploy/compose.yaml up -d
+  docker compose -f deploy/compose.yaml up -d --build
   curl -fsS http://127.0.0.1:3101/healthz
   ```
 

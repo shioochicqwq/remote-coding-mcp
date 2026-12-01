@@ -158,11 +158,13 @@ test('which resolves Windows PATHEXT files without requiring POSIX X_OK', () => 
 test('model_broker socket validation and standalone direct UDS mode work without systemd', async () => {
   assert.equal(isWindowsNamedPipe('\\\\.\\pipe\\rcm-model-broker'), true)
   assert.equal(isWindowsNamedPipe('/run/rcm-models.sock'), false)
-  assert.doesNotThrow(() => assertModelBrokerSocketPath('\\\\.\\pipe\\rcm-model-broker'))
-  assert.doesNotThrow(() => assertModelBrokerSocketPath('/tmp/rcm-models.sock'))
+  assert.throws(() => assertModelBrokerSocketPath('\\\\.\\pipe\\rcm-model-broker'), /unsupported|not supported/i)
   assert.throws(() => assertModelBrokerSocketPath('relative.sock'))
+  if (process.platform === 'win32') return
+  assert.doesNotThrow(() => assertModelBrokerSocketPath('/tmp/rcm-models.sock'))
 
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rcm-mb-'))
+  // Keep the path below the shorter macOS sockaddr_un limit.
+  const dir = fs.mkdtempSync(path.join(fs.realpathSync('/tmp'), 'rcm-mb-'))
   const sockPath = path.join(dir, 'models.sock')
   const dsKeyFile = path.join(dir, 'ds.key')
   const cpaKeyFile = path.join(dir, 'cpa.key')
@@ -189,11 +191,9 @@ test('model_broker socket validation and standalone direct UDS mode work without
   try {
     assert.equal(broker.mode, 'socket')
     assert.equal(broker.socketPath, sockPath)
-    if (process.platform !== 'win32') {
-      const stat = fs.lstatSync(sockPath)
-      assert.equal(stat.isSocket(), true)
-      assert.equal(stat.mode & 0o777, 0o600)
-    }
+    const stat = fs.lstatSync(sockPath)
+    assert.equal(stat.isSocket(), true)
+    assert.equal(stat.mode & 0o777, 0o600)
 
     const client = new ModelBrokerClient(sockPath, 5000)
     const reply = await client.generate({

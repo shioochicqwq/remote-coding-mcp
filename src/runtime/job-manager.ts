@@ -131,6 +131,13 @@ export class JobManager {
       HOME: checkoutDir,
       GIT_TERMINAL_PROMPT: '0',
     }
+    if (process.platform === 'win32') {
+      if (process.env.SystemRoot) clean.SystemRoot = process.env.SystemRoot
+      // Windows tools otherwise see the operator's home in USERPROFILE or fail to start.
+      clean.USERPROFILE = checkoutDir
+      clean.TEMP = checkoutDir
+      clean.TMP = checkoutDir
+    }
     for (const [k, v] of Object.entries(process.env)) {
       if (!v) continue
       if (k in clean) continue
@@ -437,6 +444,8 @@ export class JobManager {
     }
     if (proc.pid) {
       killProcessTree(proc.pid, 'SIGTERM')
+      // Windows already uses a forced tree kill; don't target a reused PID later.
+      if (process.platform === 'win32') return
       setTimeout(() => {
         if (proc.exitCode === null && proc.pid) {
           killProcessTree(proc.pid, 'SIGKILL')

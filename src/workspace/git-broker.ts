@@ -1,5 +1,4 @@
 import { spawn } from 'node:child_process'
-import { existsSync } from 'node:fs'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { killProcessTree } from '../runtime/shell.js'
@@ -122,8 +121,10 @@ function trustedGit(
     env.RCM_GIT_AUTH_HEADER = `Authorization: Basic ${Buffer.from(`x-access-token:${opts.token}`).toString('base64')}`
     config.push(`--config-env=http.${opts.remote.url}.extraHeader=RCM_GIT_AUTH_HEADER`)
   }
-  const gitBin = isLinux && existsSync('/usr/bin/git') ? '/usr/bin/git' : 'git'
-  const usePrlimit = isLinux && existsSync('/usr/bin/prlimit')
+  // Preserve the existing Linux resource and executable boundary. Other
+  // platforms do not supply prlimit and are restricted to local usage.
+  const gitBin = isLinux ? '/usr/bin/git' : 'git'
+  const usePrlimit = isLinux
   const spawnFile = usePrlimit ? '/usr/bin/prlimit' : gitBin
   const spawnArgs = usePrlimit
     ? ['--as=805306368:805306368', '--cpu=60:60', '--fsize=67108864:67108864', '--', gitBin, ...config, ...args]
@@ -225,7 +226,7 @@ export class GitBroker {
   private async staging<T>(callback: (dir: string) => Promise<T>): Promise<T> {
     await fs.mkdir(this.root, { mode: 0o700, recursive: true })
     const stat = await fs.lstat(this.root)
-    if (!stat.isDirectory() || (process.platform !== 'win32' && ((stat.mode & 0o077) !== 0 || stat.uid !== process.getuid?.()))) {
+    if (!stat.isDirectory() || (stat.mode & 0o077) !== 0 || stat.uid !== process.getuid?.()) {
       throw new Error('Git broker root must be owner-only and owned by the broker.')
     }
     const dir = await fs.mkdtemp(path.join(this.root, 'transfer-'))
