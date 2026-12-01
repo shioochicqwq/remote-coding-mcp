@@ -472,14 +472,21 @@ umask 077
 TMP_DIR="$(mktemp -d /tmp/rcm-install.XXXXXX)"
 STAGING=""
 LINK_STAGE=""
+# A staged path may already have been published or removed; resolve quietly so the
+# trap never prints an error on a path that no longer exists.
+secure_stage_path() {
+  resolved="$(realpath -e -- "$1" 2>/dev/null)" || return 1
+  [ "$resolved" = "$1" ]
+}
+
 cleanup() {
-  if [ -n "$LINK_STAGE" ] && [ "$(realpath -e -- "$LINK_STAGE")" = "$LINK_STAGE" ]; then
+  if [ -n "$LINK_STAGE" ] && secure_stage_path "$LINK_STAGE"; then
     rm -rf -- "$LINK_STAGE"
   fi
-  if [ -n "$STAGING" ] && [ "$(realpath -e -- "$STAGING")" = "$STAGING" ]; then
+  if [ -n "$STAGING" ] && secure_stage_path "$STAGING"; then
     rm -rf -- "$STAGING"
   fi
-  if [ "$(realpath -e -- "$TMP_DIR")" = "$TMP_DIR" ]; then
+  if secure_stage_path "$TMP_DIR"; then
     rm -rf -- "$TMP_DIR"
   fi
 }
@@ -611,6 +618,7 @@ else
       die "$TARGET appeared during installation; aborting"
     fi
     mv "$STAGING" "$TARGET"
+    STAGING=""
     chmod -R u=rwX,go=rX "$TARGET"
     log "extracted ${VERSION} to $TARGET"
   fi
