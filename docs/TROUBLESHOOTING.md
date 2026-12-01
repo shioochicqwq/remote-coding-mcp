@@ -100,12 +100,12 @@ sudo ls -l /etc/remote-coding-mcp/clients
 sudo rcm doctor --json    # permissions, oauth-registry, oauth-endpoints, public-url
 ```
 
-- **Callback must match exactly**: scheme, host, port, path, trailing slash. There is no prefix matching. If your Gemini client displays a different redirect URI than the default, rotate it with `sudo rcm connect --rotate --redirect-uri <URI>`.
+- **Callback must match exactly**: scheme, host, port, path, trailing slash. There is no prefix matching. Register the callback shown by Gemini with `sudo rcm connect --redirect-uri '<URI>'`. If already registered, `sudo rcm connect --rotate --redirect-uri '<URI>'` preserves the Client ID and workspace ownership, but requires reauthorization.
 - **Allowed shapes**: any exact `https://` URL; `http://` only for `127.0.0.1`, `[::1]`, or `localhost` with an explicit port.
 - **Rejected shapes**: user info, fragments, and pre-bound callback parameters such as `code`, `state`, `error`, `error_description`, `error_uri`, or `iss`. Register the bare callback the client shows.
 - **Registry permissions**: the directory must reject all access except its owner and the service group. The shipped layout is `root:remote-coding-mcp` mode `2750`; each record must be owned by the same UID as the directory, must not be group-writable, and must grant nothing to others. The server refuses to start when the directory or a record is unsafe, so a bad `chmod` shows up as a startup failure, not a login failure.
 - **`rcm client create` refuses the output path**: the secret output directory must be private (`0700`) and owned by you. `/root` is fine for root; a shared directory is not.
-- **Revoked client**: revocation is immediate and needs no restart. Existing access tokens keep their TTL; re-register and reconnect if you need a new client.
+- **Revoked client**: revocation invalidates its access and refresh tokens immediately, with no restart. To change a Gemini secret without losing the workspace identity, rotate it instead of revoking the client.
 - **No consent page appears**: expected with `OAUTH_CLIENT_REGISTRY` set. The client authenticates with its own ID and secret; there is no owner-approval form and `/oauth/register` returns `404`.
 - **Clock skew**: access tokens default to one hour and refresh tokens to 30 days. A large clock difference produces immediate expiry.
 

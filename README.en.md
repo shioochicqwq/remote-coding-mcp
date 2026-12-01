@@ -25,7 +25,9 @@ On a Linux host (Debian/Ubuntu recommended, x86-64 / arm64), run the one-line in
 curl -fsSL https://raw.githubusercontent.com/shioochicqwq/remote-coding-mcp/main/scripts/install.sh | sudo bash
 ```
 
-The installer checks prerequisites (Git, ripgrep, Node.js ≥ `20.19.0`, `bubblewrap`) and offers to install missing packages, verifies the release archive with SHA-256, and launches the interactive 5-step setup wizard (`rcm setup`):
+The script defaults to the latest stable [GitHub Release](https://github.com/shioochicqwq/remote-coding-mcp/releases); it does not build the service from `main`. The wizard and `rcm connect` below require a release archive containing those features. If none has been published yet, follow the [deployment guide](docs/DEPLOYMENT.md) to build and install an offline archive.
+
+The installer checks prerequisites (Git, ripgrep, Node.js ≥ `20.19.0`, `bubblewrap`), verifies the release archive with SHA-256, and launches the packaged `rcm setup`. The new interactive wizard covers:
 
 1. Environment and sandbox check
 2. GitHub credential and allowed repositories (`ALLOWED_REPOS`)
@@ -46,7 +48,7 @@ sudo rcm connect
 1. Open Gemini App's custom MCP / Connected Apps settings and choose to add a custom MCP server.
 2. Enter the **MCP URL** (for example `https://mcp.example.com/mcp`, or an enabled per-runtime endpoint such as `/mcp/native`).
 3. Enter the **Client ID** and **Client Secret** from the server's `0600` secret file in the OAuth settings.
-   - If your Gemini client displays a callback URI different from the default (`https://gemini.google.com/oauth/callback`), run `sudo rcm connect --rotate --redirect-uri <displayed-callback-uri>` to register an exact **Redirect URI** match.
+   - Use the exact callback URI displayed by Gemini. On first registration use `sudo rcm connect --redirect-uri '<displayed-callback-uri>'`; to change an existing registration use `sudo rcm connect --rotate --redirect-uri '<displayed-callback-uri>'`. Rotation requires reauthorization but preserves the Client ID and existing workspace ownership.
 4. Save and complete the browser OAuth approval flow.
 
 ### Your first message to Gemini

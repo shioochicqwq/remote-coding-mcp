@@ -25,7 +25,9 @@ Gemini App (or other MCP client)
 curl -fsSL https://raw.githubusercontent.com/shioochicqwq/remote-coding-mcp/main/scripts/install.sh | sudo bash
 ```
 
-安装脚本会自动检查并提示安装依赖（Git、ripgrep、Node.js ≥ `20.19.0`、`bubblewrap`），校验发布包 SHA-256 后进入交互式 5 步向导（`rcm setup`），依次完成：
+脚本默认安装 [GitHub Releases](https://github.com/shioochicqwq/remote-coding-mcp/releases) 上的最新正式版，不会从 `main` 构建服务。下面的向导和 `rcm connect` 需要包含这些功能的发布包；若尚未发布，请按[部署文档](docs/DEPLOYMENT.md)从源码构建并离线安装。
+
+安装脚本会检查依赖（Git、ripgrep、Node.js ≥ `20.19.0`、`bubblewrap`），校验发布包 SHA-256 后启动包内的 `rcm setup`。新版交互向导依次完成：
 
 1. 环境与沙箱检测
 2. GitHub 凭证与授权仓库（`ALLOWED_REPOS`）配置
@@ -46,7 +48,7 @@ sudo rcm connect
 1. 打开 Gemini App 的自定义 MCP / Connected Apps 配置界面，选择添加自定义 MCP 服务器。
 2. 填入 **MCP URL**（如 `https://mcp.example.com/mcp`，或指定某个已启用运行时的专属端点如 `/mcp/native`）。
 3. 在 OAuth 配置中填入服务端生成的 **Client ID** 与 **Client Secret**（从上述 `0600` 文件读取）。
-   - 如果你的 Gemini 客户端页面显示了与默认值（`https://gemini.google.com/oauth/callback`）不同的回调地址，请执行 `sudo rcm connect --rotate --redirect-uri <页面显示的回调地址>` 重新登记精确匹配的 **Redirect URI**。
+   - 请使用 Gemini 页面显示的精确回调地址。首次登记用 `sudo rcm connect --redirect-uri '<页面显示的回调地址>'`；更改已登记的地址用 `sudo rcm connect --rotate --redirect-uri '<页面显示的回调地址>'`。轮换后需要重新授权，但 Client ID 与已有工作区归属不变。
 4. 保存并完成浏览器 OAuth 授权确认。
 
 ### 发给 Gemini 的第一条消息
