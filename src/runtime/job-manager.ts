@@ -13,6 +13,7 @@ import {
 } from '../net/dependency-proxy.js'
 import { SANDBOX_WORKSPACE, buildSandboxLaunch } from './sandbox.js'
 import { sandboxRuntime } from './sandbox-runner.js'
+import { killProcessTree, resolveShell } from './shell.js'
 
 const SENSITIVE_ENV_RE =
   /TOKEN|SECRET|PASSWORD|PASSWD|KEY|AUTH|COOKIE|CREDENTIAL|PRIVATE|SSH_|GITHUB_|OAUTH_/i
@@ -86,8 +87,17 @@ async function waitForJob<T>(finished: Promise<T>, waitMs: number): Promise<T | 
   }
 }
 
-function withinRoot(root: string, target: string): boolean {
-  return target === root || target.startsWith(`${root}/`)
+export function withinRoot(root: string, target: string, platform: NodeJS.Platform = process.platform): boolean {
+  const pathImpl = platform === 'win32' ? path.win32 : path.posix
+  const normRoot = pathImpl.resolve(root)
+  const normTarget = pathImpl.resolve(target)
+  const rel = platform === 'win32'
+    ? pathImpl.relative(normRoot.toLowerCase(), normTarget.toLowerCase())
+    : pathImpl.relative(normRoot, normTarget)
+  if (rel === '') return true
+  if (rel === '..' || rel.startsWith(`..${pathImpl.sep}`)) return false
+  if (pathImpl.isAbsolute(rel)) return false
+  return true
 }
 
 export class JobManager {
@@ -404,10 +414,12 @@ export class JobManager {
       ]
       return spawn('podman', podmanArgs, { detached: true, stdio: [stdinMode, 'pipe', 'pipe'] })
     }
-    return spawn('bash', ['--noprofile', '--norc', '-c', command], {
+    const shell = resolveShell()
+    return spawn(shell.file, shell.argsFor(command), {
       cwd: workingDir.hostPath,
       env: this.buildScrubbedEnv(workingDir.root),
-      detached: true,
+      detached: process.platform !== 'win32',
+      windowsHide: true,
       stdio: [stdinMode, 'pipe', 'pipe'],
     })
   }
@@ -424,22 +436,10 @@ export class JobManager {
       cleanup.unref()
     }
     if (proc.pid) {
-      try {
-        process.kill(-proc.pid, 'SIGTERM')
-      } catch {
-        try {
-          proc.kill('SIGTERM')
-        } catch {
-          // already exited
-        }
-      }
+      killProcessTree(proc.pid, 'SIGTERM')
       setTimeout(() => {
         if (proc.exitCode === null && proc.pid) {
-          try {
-            process.kill(-proc.pid, 'SIGKILL')
-          } catch {
-            // ignore
-          }
+          killProcessTree(proc.pid, 'SIGKILL')
         }
       }, 2000).unref()
     }

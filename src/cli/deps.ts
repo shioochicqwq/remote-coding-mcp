@@ -1,6 +1,6 @@
 import fs from 'node:fs'
 
-export type DistroFamily = 'debian' | 'fedora' | 'arch' | 'alpine' | 'macos' | 'unknown'
+export type DistroFamily = 'debian' | 'fedora' | 'arch' | 'alpine' | 'macos' | 'windows' | 'unknown'
 
 export type DependencyKey =
   | 'git'
@@ -75,6 +75,9 @@ export function detectDistro(options: DistroDetectOptions = {}): DistroInfo {
   const platform = options.platform ?? process.platform
   if (platform === 'darwin') {
     return { family: 'macos', id: 'macos', label: 'macOS' }
+  }
+  if (platform === 'win32') {
+    return { family: 'windows', id: 'windows', label: 'Windows' }
   }
   if (platform !== 'linux') {
     return { family: 'unknown', id: platform, label: platform }
@@ -172,6 +175,14 @@ const MACOS_BREW_PKG: Partial<Record<CanonicalDep, string>> = {
   cloudflared: 'cloudflared',
 }
 
+const WINDOWS_WINGET_PKG: Partial<Record<CanonicalDep, string>> = {
+  git: 'Git.Git',
+  rg: 'BurntSushi.ripgrep.MSVC',
+  node: 'OpenJS.NodeJS.LTS',
+  caddy: 'CaddyServer.Caddy',
+  cloudflared: 'Cloudflare.cloudflared',
+}
+
 const GENERIC_PKG_NAME: Record<CanonicalDep, string> = {
   git: 'git (>= 2.40)',
   rg: 'ripgrep',
@@ -240,9 +251,22 @@ export function installCommandFor(
       commands.push(`brew install ${brewPkgs.join(' ')}`)
     }
     if (normalized.includes('bwrap')) {
-      commands.push('bubblewrap is Linux-only (use --no-service on macOS or run on Linux)')
+      commands.push('bubblewrap is Linux-only (macOS uses launchd with EXEC_BACKEND=local / --full-access)')
     }
     return commands.join(' ; ')
+  }
+
+  if (distro.family === 'windows') {
+    const wingetPkgs = normalized.map((d) => WINDOWS_WINGET_PKG[d]).filter((p): p is string => Boolean(p))
+    for (const pkg of wingetPkgs) {
+      commands.push(`winget install --id ${pkg} -e`)
+    }
+    if (normalized.includes('bwrap')) {
+      commands.push('bubblewrap is Linux-only (use EXEC_BACKEND=local natively on Windows, or run inside WSL2 / Docker Compose)')
+    }
+    if (commands.length > 0) {
+      return commands.join(' ; ')
+    }
   }
 
   return `Install ${normalized.map((d) => GENERIC_PKG_NAME[d]).join(', ')} using your OS package manager`

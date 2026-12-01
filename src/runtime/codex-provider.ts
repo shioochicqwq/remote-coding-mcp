@@ -15,6 +15,7 @@ import type { WorkspaceManager } from '../workspace/manager.js'
 import type { JobRecord, StateStore } from '../workspace/store.js'
 import type { ExecResult } from './job-manager.js'
 import { resolveJailedPath } from './pareto-edit.js'
+import { resolveShell } from './shell.js'
 import type {
   AuthorizedWorkspaceContext,
   RuntimeHandle,
@@ -520,10 +521,11 @@ export class CodexAppServerProvider implements RuntimeProvider {
         resolveFinished(current)
       }
 
+      const shell = resolveShell()
       void this.sendRequest(
         'command/exec',
         {
-          command: ['/bin/bash', '--noprofile', '--norc', '-c', input.command],
+          command: [shell.file, ...shell.argsFor(input.command)],
           cwd: resolvedCwd,
           processId,
           streamStdoutStderr: true,

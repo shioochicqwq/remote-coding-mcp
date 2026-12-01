@@ -44,13 +44,16 @@ export interface LayoutInput {
 
 const SYSTEM_ROOTS = ['/etc', '/opt', '/var', '/usr', '/srv', '/root', '/boot', '/snap']
 
-export function assertSafePath(target: string, label: string): string {
-  if (!target.startsWith('/')) throw new CliError(`${label} must be an absolute path, got "${target}".`)
-  const normalised = path.posix.normalize(target)
-  if (normalised !== target || target === '/') {
+export function assertSafePath(target: string, label: string, platform: NodeJS.Platform = process.platform): string {
+  const pathImpl = platform === 'win32' ? path.win32 : path.posix
+  if (!pathImpl.isAbsolute(target)) throw new CliError(`${label} must be an absolute path, got "${target}".`)
+  const normalised = pathImpl.normalize(target)
+  const parsedRoot = pathImpl.parse(target).root
+  if (normalised !== target || target === parsedRoot) {
     throw new CliError(`${label} must be a normalised absolute path without a trailing slash, got "${target}".`)
   }
-  const segments = target.split('/').filter(Boolean)
+  const withoutRoot = target.slice(parsedRoot.length)
+  const segments = withoutRoot.split(pathImpl.sep).filter(Boolean)
   if (segments.length < 2) {
     throw new CliError(`Refusing to use ${label} "${target}": refusing a top-level directory.`)
   }

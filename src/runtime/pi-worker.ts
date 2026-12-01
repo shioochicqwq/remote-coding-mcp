@@ -160,7 +160,9 @@ function isObject(value: unknown): value is Record<string, unknown> {
 }
 
 function main(): void {
-  process.umask(0o077)
+  if (process.platform !== 'win32' && typeof process.umask === 'function') {
+    process.umask(0o077)
+  }
   // These APIs commonly log SDK diagnostics; arbitrary stderr is not returned to clients.
   console.log = (...args: unknown[]) => console.error(...args)
   console.info = (...args: unknown[]) => console.error(...args)

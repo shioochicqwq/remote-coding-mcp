@@ -12,22 +12,29 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       git ca-certificates ripgrep bash \
     && rm -rf /var/lib/apt/lists/* \
     && useradd -r -u 10001 -m -d /home/rcm -s /bin/bash rcm \
-    && mkdir -p /var/lib/remote-coding-mcp \
+    && mkdir -p /var/lib/remote-coding-mcp/control /var/lib/remote-coding-mcp/workspaces \
     && chown -R rcm:rcm /var/lib/remote-coding-mcp
 
 WORKDIR /app
 COPY --from=builder /app/package.json /app/package-lock.json ./
 RUN npm ci --ignore-scripts --omit=dev --no-audit --no-fund
 COPY --from=builder /app/dist ./dist
+COPY bin ./bin
+COPY deploy ./deploy
 
 USER rcm
 ENV NODE_ENV=production \
-    HOST=127.0.0.1 \
-    DEPLOYMENT_PROFILE=preview \
-    PORT=3100 \
-    DATA_DIR=/var/lib/remote-coding-mcp
+    HOST=0.0.0.0 \
+    ALLOW_CONTAINER_BIND=1 \
+    PORT=3101 \
+    DEPLOYMENT_PROFILE=development \
+    EXEC_BACKEND=local \
+    DATA_DIR=/var/lib/remote-coding-mcp/control \
+    WORKSPACE_DIR=/var/lib/remote-coding-mcp/workspaces
+
+EXPOSE 3101
 
 HEALTHCHECK --interval=15s --timeout=3s --retries=3 \
-  CMD node -e "fetch('http://127.0.0.1:3100/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+  CMD node -e "fetch('http://127.0.0.1:' + (process.env.PORT || 3101) + '/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
 
-CMD ["node", "dist/src/index.js", "--preview"]
+CMD ["node", "dist/src/index.js"]

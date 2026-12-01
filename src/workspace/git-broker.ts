@@ -1,6 +1,8 @@
 import { spawn } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import fs from 'node:fs/promises'
 import path from 'node:path'
+import { killProcessTree } from '../runtime/shell.js'
 
 export type WorkerGit = (
   checkoutDir: string,
@@ -99,14 +101,18 @@ function trustedGit(
   opts: { input?: Buffer; maxOutputBytes?: number; remote?: Remote; token?: string } = {},
 ): Promise<GitResult> {
   const maxOutputBytes = opts.maxOutputBytes ?? MAX_METADATA_BYTES
+  const isWin32 = process.platform === 'win32'
+  const isLinux = process.platform === 'linux'
+  const nullDevice = isWin32 ? 'NUL' : '/dev/null'
   const env: NodeJS.ProcessEnv = {
-    PATH: '/usr/bin:/bin', HOME: root, XDG_CONFIG_HOME: root, LC_ALL: 'C',
-    GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null', GIT_CONFIG_NOSYSTEM: '1',
+    PATH: isLinux ? '/usr/bin:/bin' : (process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin'),
+    HOME: root, XDG_CONFIG_HOME: root, LC_ALL: 'C',
+    GIT_CONFIG_GLOBAL: nullDevice, GIT_CONFIG_SYSTEM: nullDevice, GIT_CONFIG_NOSYSTEM: '1',
     GIT_CEILING_DIRECTORIES: path.dirname(root), GIT_TERMINAL_PROMPT: '0',
     GIT_ALLOW_PROTOCOL: opts.remote?.protocol ?? '',
   }
   const config = [
-    '--no-replace-objects', '-c', 'core.hooksPath=/dev/null', '-c', 'credential.helper=',
+    '--no-replace-objects', '-c', `core.hooksPath=${nullDevice}`, '-c', 'credential.helper=',
     '-c', 'protocol.allow=never', '-c', 'http.followRedirects=false', '-c', 'http.sslVerify=true',
     '-c', 'push.followTags=false', '-c', 'fetch.fsckObjects=true', '-c', 'transfer.bundleURI=false',
     '-c', 'gc.auto=0', '-c', 'pack.threads=1', '-c', 'pack.windowMemory=32m', '-c', 'pack.deltaCacheSize=32m',
@@ -116,17 +122,26 @@ function trustedGit(
     env.RCM_GIT_AUTH_HEADER = `Authorization: Basic ${Buffer.from(`x-access-token:${opts.token}`).toString('base64')}`
     config.push(`--config-env=http.${opts.remote.url}.extraHeader=RCM_GIT_AUTH_HEADER`)
   }
+  const gitBin = isLinux && existsSync('/usr/bin/git') ? '/usr/bin/git' : 'git'
+  const usePrlimit = isLinux && existsSync('/usr/bin/prlimit')
+  const spawnFile = usePrlimit ? '/usr/bin/prlimit' : gitBin
+  const spawnArgs = usePrlimit
+    ? ['--as=805306368:805306368', '--cpu=60:60', '--fsize=67108864:67108864', '--', gitBin, ...config, ...args]
+    : [...config, ...args]
   return new Promise((resolve, reject) => {
-    const child = spawn('/usr/bin/prlimit', [
-      '--as=805306368:805306368', '--cpu=60:60', '--fsize=67108864:67108864', '--',
-      '/usr/bin/git', ...config, ...args,
-    ], { cwd: root, detached: true, env, stdio: ['pipe', 'pipe', 'pipe'] })
+    const child = spawn(spawnFile, spawnArgs, {
+      cwd: root,
+      detached: !isWin32,
+      windowsHide: true,
+      env,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    })
     let aborted: Error | undefined
     function abort(error: Error) {
       if (aborted) return
       aborted = error
       if (child.pid) {
-        try { process.kill(-child.pid, 'SIGKILL') } catch { /* already exited */ }
+        killProcessTree(child.pid, 'SIGKILL')
       }
     }
     const timer = setTimeout(() => abort(new Error('Git broker operation timed out.')), GIT_TIMEOUT_MS)
@@ -210,7 +225,7 @@ export class GitBroker {
   private async staging<T>(callback: (dir: string) => Promise<T>): Promise<T> {
     await fs.mkdir(this.root, { mode: 0o700, recursive: true })
     const stat = await fs.lstat(this.root)
-    if (!stat.isDirectory() || (stat.mode & 0o077) !== 0 || stat.uid !== process.getuid?.()) {
+    if (!stat.isDirectory() || (process.platform !== 'win32' && ((stat.mode & 0o077) !== 0 || stat.uid !== process.getuid?.()))) {
       throw new Error('Git broker root must be owner-only and owned by the broker.')
     }
     const dir = await fs.mkdtemp(path.join(this.root, 'transfer-'))

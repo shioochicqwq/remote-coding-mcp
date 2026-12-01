@@ -21,6 +21,14 @@ import { createClient, validateClientName, type CreateClientResult } from './cli
 import { formatInstallHint, type DependencyKey } from './deps.js'
 import { renderDoctorReport, runDoctor } from './doctor.js'
 import {
+  LAUNCHD_LABEL,
+  launchdBootstrap,
+  launchdLogPaths,
+  launchdPlistPath,
+  readLaunchdLogs,
+  renderLaunchdPlist,
+} from './launchd.js'
+import {
   ensureServiceUser,
   lookupUser,
   nodeVersionOk,
@@ -274,16 +282,29 @@ function toolchainChecks(
       ),
     )
   }
-  const systemd = tools.systemctl
-  checks.push(
-    makeCheck(
-      'systemd',
-      'systemd',
-      systemd ? 'PASS' : installService ? 'FAIL' : 'WARN',
-      systemd ? `systemctl at ${systemd}` : 'systemctl is not available',
-      systemd ? undefined : 'A systemd host is required to run the service; --no-service can still prepare files.',
-    ),
-  )
+  if (process.platform === 'darwin') {
+    const launchctl = which('launchctl')
+    checks.push(
+      makeCheck(
+        'launchd',
+        'launchd',
+        launchctl ? 'PASS' : installService ? 'FAIL' : 'WARN',
+        launchctl ? `launchctl at ${launchctl}` : 'launchctl is not available',
+        launchctl ? undefined : 'launchctl is required to manage the macOS LaunchAgent.',
+      ),
+    )
+  } else {
+    const systemd = tools.systemctl
+    checks.push(
+      makeCheck(
+        'systemd',
+        'systemd',
+        systemd ? 'PASS' : installService ? 'FAIL' : 'WARN',
+        systemd ? `systemctl at ${systemd}` : 'systemctl is not available',
+        systemd ? undefined : 'A systemd host is required to run the service; --no-service can still prepare files.',
+      ),
+    )
+  }
   const failures = checks.filter((check) => check.status === 'FAIL')
   return checks.concat(
     failures.length === 0
@@ -493,10 +514,12 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
   const flags = parsed.flags
   if (parsed.positional.length > 0) unknownPositionals('setup', parsed.positional)
   const nonInteractive = booleanFlag(flags, 'non-interactive')
+  const isDarwin = process.platform === 'darwin'
+  const darwinBase = isDarwin ? path.join(os.homedir(), 'Library', 'Application Support', 'remote-coding-mcp') : null
   const values: SetupValues = {
-    prefix: stringFlag(flags, 'prefix') ?? process.env.RCM_PREFIX,
-    etc: stringFlag(flags, 'etc') ?? process.env.RCM_ETC,
-    varRoot: stringFlag(flags, 'var') ?? process.env.RCM_VAR,
+    prefix: stringFlag(flags, 'prefix') ?? process.env.RCM_PREFIX ?? (darwinBase ? path.join(darwinBase, 'app') : undefined),
+    etc: stringFlag(flags, 'etc') ?? process.env.RCM_ETC ?? (darwinBase ? path.join(darwinBase, 'etc') : undefined),
+    varRoot: stringFlag(flags, 'var') ?? process.env.RCM_VAR ?? (darwinBase ? path.join(darwinBase, 'var') : undefined),
     dataDir: stringFlag(flags, 'data'),
     port: numberFlag(flags, 'port'),
     publicUrl: stringFlag(flags, 'public-url'),
@@ -547,9 +570,12 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
     ...(stringFlag(flags, 'unit-dir') !== undefined ? { 'unit-dir': stringFlag(flags, 'unit-dir') } : {}),
     ...(stringFlag(flags, 'unit-name') !== undefined ? { 'unit-name': stringFlag(flags, 'unit-name') } : {}),
   })
-  const installService = values.installService && process.platform === 'linux'
-  if (values.installService && process.platform !== 'linux') {
-    throw new CliError('The isolated service requires Linux.', 'Run "rcm setup --no-service" to prepare files only.')
+  const installService = values.installService && (process.platform === 'linux' || isDarwin)
+  if (values.installService && !installService) {
+    throw new CliError(
+      'Service installation is supported on Linux (systemd) and macOS (launchd).',
+      'Run "rcm setup --no-service" to prepare files only, or use "rcm dev" / Docker Compose.',
+    )
   }
   const existingEnvText = readFileSyncOrNull(layout.envFile)
   const existingEnvValues = parseEnvText(existingEnvText)
@@ -558,7 +584,13 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
   if (booleanFlag(flags, 'full-access') && booleanFlag(flags, 'sandboxed')) {
     throw new CliError('--full-access and --sandboxed are mutually exclusive.')
   }
-  const fullAccess = values.fullAccess ?? existingFullAccess
+  if (isDarwin && values.fullAccess === false) {
+    throw new CliError(
+      '--sandboxed (bubblewrap) is only available on Linux.',
+      'Omit --sandboxed on macOS to run with EXEC_BACKEND=local under launchd.',
+    )
+  }
+  const fullAccess = isDarwin ? true : (values.fullAccess ?? existingFullAccess)
   if (values.clientName) {
     validateClientName(values.clientName)
     if (!values.clientRedirect) throw new CliError('--client-name requires --client-redirect.')
@@ -567,7 +599,7 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
     }
     if (values.clientOut && !path.isAbsolute(values.clientOut)) throw new CliError('--client-out must be an absolute path.')
   }
-  if (needsRoot(layout, installService) && !isRoot()) {
+  if (needsRoot(layout, isDarwin ? false : installService) && !isRoot()) {
     const systemPaths = [layout.prefix, layout.etc, layout.varRoot, ...(installService ? [layout.unitDir] : [])].filter((entry) =>
       ['/etc', '/opt', '/var', '/usr', '/srv', '/root', '/boot', '/snap'].some((root) => entry === root || entry.startsWith(`${root}/`)),
     )
@@ -690,10 +722,10 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
       throw new CliError('Setup cancelled.', 'Re-run when ready; no changes were made.')
     }
   }
-  const serviceUser = installService
+  const serviceUser = installService && !isDarwin
     ? await ensureServiceUser(SERVICE_USER)
     : (() => {
-        const found = lookupUser(SERVICE_USER)
+        const found = !isDarwin ? lookupUser(SERVICE_USER) : null
         return found ? { ...found, created: false } : { name: SERVICE_USER, uid: currentUid(), gid: currentGid(), created: false }
       })()
   const rootOwner = ownerForRoot()
@@ -728,7 +760,45 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
     output.note(`updated isolated.env keys: ${merged.changedKeys.join(', ')} (EXEC_BACKEND=${fullAccess ? 'local' : 'sandbox'})`)
   }
   let needsRestart = changed.length > 0
-  if (installService) {
+  let installedPlistPath: string | null = null
+  if (installService && isDarwin) {
+    const entryScript = path.join(layout.root, 'dist', 'src', 'index.js')
+    if (!fs.existsSync(entryScript)) {
+      throw new CliError(`Build output is missing dist/src/index.js under ${layout.root}.`, 'Run "npm run build" and re-run "rcm setup".')
+    }
+    const credsDir = path.join(layout.etc, 'credentials')
+    record('credentials-dir', await ensureDir(credsDir, { mode: 0o700 }))
+    const ownerPw = readFileSyncOrNull(layout.ownerPasswordFile)
+    if (ownerPw) {
+      record('cred-owner-password', await writeManagedFile(path.join(credsDir, 'oauth-owner-password'), ownerPw, { mode: 0o600 }))
+    }
+    const ghTok = readFileSyncOrNull(layout.githubTokenFile)
+    if (ghTok) {
+      record('cred-github-token', await writeManagedFile(path.join(credsDir, 'github-token'), ghTok, { mode: 0o600 }))
+    }
+    const { stdoutLog, stderrLog } = launchdLogPaths(layout.dataDir)
+    await ensureDir(path.dirname(stdoutLog), { mode: 0o700 })
+    const plistPath = launchdPlistPath()
+    await ensureDir(path.dirname(plistPath), { mode: 0o755 })
+    const plistEnv: Record<string, string> = {
+      PATH: process.env.PATH ?? '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin',
+      ...parseEnvText(merged.text),
+      CREDENTIALS_DIRECTORY: credsDir,
+    }
+    const plistContent = renderLaunchdPlist({
+      label: LAUNCHD_LABEL,
+      nodePath: process.execPath,
+      entryScript,
+      workingDirectory: layout.root,
+      env: plistEnv,
+      stdoutLog,
+      stderrLog,
+    })
+    record('launchd-plist', await writeManagedFile(plistPath, plistContent, { mode: 0o600 }))
+    installedPlistPath = plistPath
+    output.note(`loading LaunchAgent ${LAUNCHD_LABEL} (${plistPath})`)
+    await launchdBootstrap(plistPath, LAUNCHD_LABEL)
+  } else if (installService) {
     if (!fs.existsSync(path.join(layout.root, 'dist', 'src', 'index.js'))) {
       throw new CliError(`Release is missing dist/src/index.js under ${layout.root}.`, 'Reinstall the release.')
     }
@@ -773,6 +843,13 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
   if (installService) {
     const health = await waitForHealth(port, { timeoutMs: 45_000 })
     if (!health.ok) {
+      if (isDarwin) {
+        const tail = readLaunchdLogs(layout.dataDir, 20)
+        throw new CliError(
+          `The LaunchAgent did not become healthy: ${health.lastError ?? 'no health response'}`,
+          `Inspect logs with "rcm logs --lines 100".${tail ? `\n${tail.split('\n').slice(-6).join('\n')}` : ''}`,
+        )
+      }
       const journal = await run(which('journalctl') ?? 'journalctl', ['-u', `${layout.unitName}.service`, '-n', '20', '--no-pager'], {
         timeoutMs: 15_000,
       })
@@ -833,7 +910,7 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
       workspaces: layout.workspaceDir,
       clients: layout.clientsDir,
       env_file: layout.envFile,
-      unit_file: layout.unitFile,
+      unit_file: installedPlistPath ?? layout.unitFile,
       current: layout.currentLink,
     },
   }

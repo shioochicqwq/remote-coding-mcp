@@ -3,6 +3,15 @@ import { booleanFlag, numberFlag, parseFlags, unknownPositionals } from './args.
 import { LAYOUT_FLAGS, layoutFromFlags } from './flags.js'
 import { installedVersion } from './layout.js'
 import {
+  LAUNCHD_LABEL,
+  getLaunchdStatus,
+  launchdPlistPath,
+  launchdRestart,
+  launchdStart,
+  launchdStop,
+  readLaunchdLogs,
+} from './launchd.js'
+import {
   CliError,
   createOutput,
   formatBytes,
@@ -61,6 +70,31 @@ export async function runServiceAction(action: ServiceAction, argv: readonly str
   const output = createOutput(booleanFlag(parsed.flags, 'json'))
   if (parsed.positional.length > 0) unknownPositionals(action, parsed.positional)
   const layout = layoutFromFlags(parsed.flags)
+  if (process.platform === 'darwin') {
+    const plistPath = launchdPlistPath()
+    if (action === 'start') await launchdStart(plistPath, LAUNCHD_LABEL)
+    else if (action === 'stop') {
+      await launchdStop(LAUNCHD_LABEL)
+      output.line(`Stopped ${LAUNCHD_LABEL} (launchd).`)
+      return 0
+    } else {
+      await launchdRestart(plistPath, LAUNCHD_LABEL)
+    }
+    const env = loadServerEnv(layout)
+    const wait = await waitForHealth(env.port, { timeoutMs: 30_000 })
+    if (!wait.ok) {
+      const tail = readLaunchdLogs(env.dataDir, 20)
+      output.error(
+        `${action === 'start' ? 'Start' : 'Restart'} did not become healthy: ${wait.lastError ?? 'no health response'}`,
+      )
+      if (tail) output.line(tail)
+      return 1
+    }
+    output.line(
+      `${action === 'start' ? 'Started' : 'Restarted'} ${LAUNCHD_LABEL} (launchd): version ${wait.health?.version ?? 'unknown'} on ${env.host}:${env.port}`,
+    )
+    return 0
+  }
   requireServiceRoot(layout, action)
   const systemctl = await requireSystemctl()
   const result = await run(systemctl, [action, `${layout.unitName}.service`], { timeoutMs: 60_000 })
@@ -134,21 +168,31 @@ export async function runStatus(argv: readonly string[]): Promise<number> {
   const layout = layoutFromFlags(parsed.flags)
   const env = loadServerEnv(layout)
   const installed = installedVersion(layout)
-  const show = await systemctlShow(layout.unitName)
+  const isDarwin = process.platform === 'darwin'
+  const ldStatus = isDarwin ? await getLaunchdStatus(LAUNCHD_LABEL) : null
+  const show = isDarwin ? null : await systemctlShow(layout.unitName)
   const health = await fetchHealth(env.port)
   const storage = [storageUsage('data', env.dataDir), storageUsage('workspaces', env.workspaceDir)]
-  const unitInstalled = show.ok && show.fields.LoadState !== 'not-found'
-  const active = show.ok ? show.fields.ActiveState ?? 'unknown' : 'unknown'
-  const sub = show.ok ? show.fields.SubState ?? 'unknown' : 'unknown'
-  const enabled = show.ok ? show.fields.UnitFileState ?? 'unknown' : 'unknown'
-  const running = show.ok && isServiceRunning(show.fields)
+  const unitInstalled = isDarwin ? Boolean(ldStatus?.installed) : Boolean(show?.ok && show.fields.LoadState !== 'not-found')
+  const active = isDarwin
+    ? (ldStatus?.running ? 'active' : (ldStatus?.state ?? 'unknown'))
+    : (show?.ok ? show.fields.ActiveState ?? 'unknown' : 'unknown')
+  const sub = isDarwin
+    ? (ldStatus?.state ?? 'unknown')
+    : (show?.ok ? show.fields.SubState ?? 'unknown' : 'unknown')
+  const enabled = isDarwin
+    ? (ldStatus?.loaded ? 'loaded' : 'unloaded')
+    : (show?.ok ? show.fields.UnitFileState ?? 'unknown' : 'unknown')
+  const running = isDarwin ? Boolean(ldStatus?.running) : Boolean(show?.ok && isServiceRunning(show.fields))
+  const unitName = isDarwin ? LAUNCHD_LABEL : layout.unitName
+  const unitPid = isDarwin ? (ldStatus?.pid !== null && ldStatus?.pid !== undefined ? String(ldStatus.pid) : null) : (show?.fields.MainPID ?? null)
   const healthReportsFullAccess = health.status === 200 && health.health?.execBackend === 'local'
   const fullAccess = health.status === 200 && health.health ? healthReportsFullAccess : isFullAccess(env)
   const isolation = fullAccess ? 'none (full access)' : 'bubblewrap sandbox'
   const summary = {
     version: health.health?.version ?? installed,
     installed_version: installed,
-    unit: { name: layout.unitName, installed: unitInstalled, enabled, active, sub, pid: show.fields.MainPID ?? null },
+    unit: { name: unitName, installed: unitInstalled, enabled, active, sub, pid: unitPid },
     listen: { host: env.host, port: env.port },
     public_url: env.publicBaseUrl || null,
     profile: health.health?.profile ?? (env.profile || null),
@@ -168,10 +212,16 @@ export async function runStatus(argv: readonly string[]): Promise<number> {
   }
   output.line(`remote-coding-mcp ${summary.version ?? 'unknown'}`)
   if (!unitInstalled) {
-    output.line(`unit:     ${layout.unitName}.service is not installed (run "sudo rcm setup")`)
+    output.line(
+      isDarwin
+        ? `launchd:  ${LAUNCHD_LABEL} is not installed (run "rcm setup")`
+        : `unit:     ${layout.unitName}.service is not installed (run "sudo rcm setup")`,
+    )
   } else {
     output.line(
-      `unit:     ${layout.unitName}.service  ${enabled}, ${active}${sub !== 'unknown' ? ` (${sub})` : ''}${summary.unit.pid ? `, pid ${summary.unit.pid}` : ''}`,
+      isDarwin
+        ? `launchd:  ${LAUNCHD_LABEL}  ${enabled}, ${active}${summary.unit.pid ? `, pid ${summary.unit.pid}` : ''}`
+        : `unit:     ${layout.unitName}.service  ${enabled}, ${active}${sub !== 'unknown' ? ` (${sub})` : ''}${summary.unit.pid ? `, pid ${summary.unit.pid}` : ''}`,
     )
   }
   output.line(`listen:   ${env.host}:${env.port}${env.publicBaseUrl ? `  (${env.publicBaseUrl})` : ''}`)
@@ -228,6 +278,13 @@ export async function runLogs(argv: readonly string[]): Promise<number> {
   const lines = numberFlag(parsed.flags, 'lines') ?? 100
   if (!Number.isInteger(lines) || lines < 1 || lines > 10_000) {
     throw new CliError('--lines must be an integer between 1 and 10000.')
+  }
+  if (process.platform === 'darwin') {
+    const env = loadServerEnv(layout)
+    const text = readLaunchdLogs(env.dataDir, lines)
+    if (text) output.line(text)
+    else output.line(`No launchd log entries found under ${env.dataDir}/logs.`)
+    return 0
   }
   const journalctl = which('journalctl')
   if (!journalctl) throw new CliError('journalctl is not available on this host.')

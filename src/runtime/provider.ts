@@ -1,3 +1,4 @@
+import path from 'node:path'
 import type { ExecBackend, ServerConfig } from '../config.js'
 
 export type RuntimeProviderId = 'native' | 'pi' | 'dsh' | 'codex'
@@ -116,7 +117,7 @@ export function evaluateRuntimeMatrix(input: {
         reason: 'Pi provider MVP supports RUNTIME_TOOL_MODE=native only; compatible mode is not claimed because Pi edit semantics differ from atomic batch_edit.',
       }
     }
-    if (!input.runtimeInstallPath || !input.runtimeInstallPath.startsWith('/')) {
+    if (!input.runtimeInstallPath || !path.isAbsolute(input.runtimeInstallPath)) {
       return {
         allowed: false,
         effectiveIsolation,
@@ -148,7 +149,7 @@ export function evaluateRuntimeMatrix(input: {
         reason: 'Codex app-server adapter supports RUNTIME_TOOL_MODE=native only (exec_command / write_stdin projection alongside RCM file tools).',
       }
     }
-    if (!input.runtimeInstallPath || !input.runtimeInstallPath.startsWith('/')) {
+    if (!input.runtimeInstallPath || !path.isAbsolute(input.runtimeInstallPath)) {
       return {
         allowed: false,
         effectiveIsolation,
@@ -180,7 +181,7 @@ export function evaluateRuntimeMatrix(input: {
         reason: 'DSH coding bridge supports RUNTIME_TOOL_MODE=native only.',
       }
     }
-    if (!input.runtimeInstallPath || !input.runtimeInstallPath.startsWith('/')) {
+    if (!input.runtimeInstallPath || !path.isAbsolute(input.runtimeInstallPath)) {
       return {
         allowed: false,
         effectiveIsolation,

@@ -16,10 +16,23 @@ export interface ModelBrokerRequest {
   max_output_tokens: number
 }
 
+export function isWindowsNamedPipe(socketPath: string): boolean {
+  return /^\\\\\.\\pipe\\[^\\\0]+$/i.test(socketPath)
+}
+
 export function assertModelBrokerSocketPath(socketPath: string): void {
+  if (socketPath.includes('\0')) {
+    throw new Error('MODEL_BROKER_SOCKET must be an absolute Unix socket path of at most 107 bytes.')
+  }
+  if (isWindowsNamedPipe(socketPath)) {
+    if (socketPath.length > 256) {
+      throw new Error('MODEL_BROKER_SOCKET named pipe path is too long.')
+    }
+    return
+  }
   // Linux sockaddr_un has 108 bytes for a filesystem path, including the terminating NUL.
   // Reject longer paths rather than relying on the platform to avoid truncating them.
-  if (!posix.isAbsolute(socketPath) || socketPath.includes('\0') || Buffer.byteLength(socketPath) > 107) {
+  if (!posix.isAbsolute(socketPath) || Buffer.byteLength(socketPath) > 107) {
     throw new Error('MODEL_BROKER_SOCKET must be an absolute Unix socket path of at most 107 bytes.')
   }
 }

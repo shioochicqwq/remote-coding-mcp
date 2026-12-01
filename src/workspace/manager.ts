@@ -2,7 +2,7 @@ import type { RuntimeProviderId } from '../runtime/provider.js'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { spawn } from 'node:child_process'
 import crypto from 'node:crypto'
-import { constants } from 'node:fs'
+import { constants, existsSync } from 'node:fs'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -265,23 +265,43 @@ async function runControlGit(
   }
 
   try {
+    const isWin32 = process.platform === 'win32'
     if (opts.githubToken) {
       askpassDir = await fs.mkdtemp(path.join(os.tmpdir(), 'rcm-askpass-'))
-      const askpassFile = path.join(askpassDir, 'askpass.sh')
-      const script = [
-        '#!/bin/sh',
-        'case "$1" in',
-        '  *Username*|*username*) printf "%s\\n" "x-access-token" ;;',
-        '  *) printf "%s\\n" "$RCM_EPHEMERAL_GH_TOKEN" ;;',
-        'esac',
-        '',
-      ].join('\n')
-      await fs.writeFile(askpassFile, script, { mode: 0o700 })
-      env.GIT_ASKPASS = askpassFile
+      if (isWin32) {
+        const askpassFile = path.join(askpassDir, 'askpass.cmd')
+        const script = [
+          '@echo off',
+          'setlocal EnableDelayedExpansion',
+          'set "PROMPT=%~1"',
+          'echo !PROMPT! | findstr /I "Username" >nul',
+          'if %ERRORLEVEL%==0 (',
+          '  echo x-access-token',
+          ') else (',
+          '  echo !RCM_EPHEMERAL_GH_TOKEN!',
+          ')',
+          '',
+        ].join('\r\n')
+        await fs.writeFile(askpassFile, script)
+        env.GIT_ASKPASS = askpassFile
+      } else {
+        const askpassFile = path.join(askpassDir, 'askpass.sh')
+        const script = [
+          '#!/bin/sh',
+          'case "$1" in',
+          '  *Username*|*username*) printf "%s\\n" "x-access-token" ;;',
+          '  *) printf "%s\\n" "$RCM_EPHEMERAL_GH_TOKEN" ;;',
+          'esac',
+          '',
+        ].join('\n')
+        await fs.writeFile(askpassFile, script, { mode: 0o700 })
+        env.GIT_ASKPASS = askpassFile
+      }
       env.RCM_EPHEMERAL_GH_TOKEN = opts.githubToken
     }
 
-    const safeArgs = ['-c', 'core.hooksPath=/dev/null', ...args]
+    const nullDevice = isWin32 ? 'NUL' : '/dev/null'
+    const safeArgs = ['-c', `core.hooksPath=${nullDevice}`, ...args]
 
     return await new Promise<GitResult>((resolve, reject) => {
       const proc = spawn('git', safeArgs, {
@@ -337,19 +357,23 @@ async function runHostWorkerGit(
   maxOutputBytes: number,
 ): ReturnType<WorkerGit> {
   return new Promise((resolve, reject) => {
+    const isWin32 = process.platform === 'win32'
+    const isLinux = process.platform === 'linux'
+    const nullDevice = isWin32 ? 'NUL' : '/dev/null'
     const env: NodeJS.ProcessEnv = {
-      PATH: '/usr/bin:/bin',
+      PATH: isLinux ? '/usr/bin:/bin' : (process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin'),
       HOME: checkoutDir,
       LANG: 'C.UTF-8',
       LC_ALL: 'C',
       GIT_TERMINAL_PROMPT: '0',
       GIT_CONFIG_NOSYSTEM: '1',
-      GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_CONFIG_GLOBAL: nullDevice,
       GIT_ALLOW_PROTOCOL: '',
       XDG_CONFIG_HOME: checkoutDir,
     }
-    const proc = spawn('/usr/bin/git', ['--no-replace-objects', '-c', 'core.hooksPath=/dev/null', ...args], {
-      cwd: checkoutDir, env, stdio: ['pipe', 'pipe', 'pipe'],
+    const gitBin = isLinux && existsSync('/usr/bin/git') ? '/usr/bin/git' : 'git'
+    const proc = spawn(gitBin, ['--no-replace-objects', '-c', `core.hooksPath=${nullDevice}`, ...args], {
+      cwd: checkoutDir, env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],
     })
     const out: Buffer[] = []
     const err: Buffer[] = []

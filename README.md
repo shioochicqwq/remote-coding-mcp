@@ -16,11 +16,19 @@
 
 ## 快速开始
 
-### 环境要求
+### 环境要求与平台支持矩阵
 
-- **操作系统**：Linux（生产 `isolated + sandbox` 模式需要非特权 user namespace 与 `bubblewrap` ≥ 0.12）
+| 平台 | 运行模式与服务管理 | 默认 Shell / 执行后端 | 推荐快速启动 |
+| --- | --- | --- | --- |
+| **Linux**（推荐生产） | `isolated + sandbox`（`bubblewrap` ≥ 0.12）或 `full-access`；`systemd` 托管（`rcm setup`） | `/bin/bash`（或 `PATH` 中 `bash` / `/bin/sh`）；`EXEC_BACKEND=sandbox` | `sudo bash scripts/install.sh` / `sudo rcm setup` |
+| **macOS**（Apple Silicon / Intel） | 原生用户态运行；`launchd` LaunchAgent 托管（`~/Library/LaunchAgents/io.rcm.server.plist`，无需 `root`） | `/bin/bash`（支持 Homebrew 路径）；`EXEC_BACKEND=local`（`--full-access`） | `brew install git ripgrep node` → `node bin/rcm.mjs setup`（或 `rcm dev`） |
+| **Windows（原生）** | 原生 `development` / `full-access`；依赖提示支持 `winget` | 优先探测 Git Bash（自动跳过 `System32\bash.exe` WSL shim），回退 `pwsh.exe` / `powershell.exe` | `winget install --id Git.Git -e` 等 → `node bin/rcm.mjs dev --init && node bin/rcm.mjs dev` |
+| **Windows（WSL2）** | 完整 Linux 体验（支持 `bubblewrap` 沙箱与 `systemd`） | 与 Linux 相同 | 在 WSL2 发行版内按 Linux 方式安装 |
+| **Docker Compose**（Linux / macOS / Windows） | 一键容器隔离（内置 Node 22 + Git + `ripgrep`，持久化卷 `/var/lib/remote-coding-mcp`） | 容器内 `/bin/bash`；仅绑定宿主机 `127.0.0.1:3101:3101` | 配置根目录 `.env` 后运行 `docker compose -f deploy/compose.yaml up -d` |
+
 - **运行时与工具**：Node.js ≥ `20.19.0`（若启用 `@earendil-works/pi-coding-agent` 则需 Node.js ≥ `22.19.0`；`dsh` 桥接推荐 Node 24 且需 `process.execve`）、Git ≥ 2.40、ripgrep（`rg`）
 - **公网接入（生产）**：HTTPS 反向代理（如 Caddy）或 Cloudflare Tunnel，以及具备目标仓库权限的 GitHub Token
+- **独立 Model Broker**：除 Linux `systemd` socket activation 外，也支持 `--socket <path>` / `MODEL_BROKER_SOCKET` 独立直连模式（Linux/macOS UDS 自动设 `0600`，Windows 支持 `\\.\pipe\...` 命名管道），密钥可通过 `--deepseek-key-file` / `--openai-key-file` 或环境变量提供。
 
 ### 方式一：从源码构建与本地运行（开发 / 调试）
 
@@ -81,6 +89,22 @@ rcm proxy init tailscale
 ```
 
 > 不要在 `/mcp*` 或 `/oauth/*` 前启用 Cloudflare Access 或浏览器人机挑战。
+
+### 方式三：macOS `launchd` 服务与 Docker Compose
+
+- **macOS 用户态 `launchd` 服务（无需 `root`）**：
+  ```bash
+  brew install git ripgrep node
+  npm ci && npm run build
+  node bin/rcm.mjs setup --non-interactive --port 3101 --public-url https://mcp.example.com --repos owner/repo --yes
+  node bin/rcm.mjs status   # 同时支持 start / stop / restart / logs
+  ```
+- **Docker Compose（Linux / macOS / Windows 三端通用）**：
+  ```bash
+  node bin/rcm.mjs dev --init              # 生成 .env，按需填入 GITHUB_TOKEN、ALLOWED_REPOS 与 AUTH 配置
+  docker compose -f deploy/compose.yaml up -d
+  curl -fsS http://127.0.0.1:3101/healthz
+  ```
 
 ### 健康检查（`/healthz`）
 

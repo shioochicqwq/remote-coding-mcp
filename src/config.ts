@@ -84,7 +84,8 @@ export function isLoopbackHost(host: string): boolean {
 
 export function assertSafeStartup(config: ServerConfig): void {
   if (config.modelBrokerSocket) assertModelBrokerSocketPath(config.modelBrokerSocket)
-  if (!isLoopbackHost(config.host)) throw new Error('The service must listen on loopback.')
+  const containerBindAllowed = parseBoolEnv('ALLOW_CONTAINER_BIND', false) && (config.host === '0.0.0.0' || config.host === '::')
+  if (!isLoopbackHost(config.host) && !containerBindAllowed) throw new Error('The service must listen on loopback.')
   const publicUrl = new URL(config.publicBaseUrl)
   if (publicUrl.origin !== config.publicBaseUrl ||
       !(publicUrl.protocol === 'https:' || (publicUrl.protocol === 'http:' && isLoopbackHost(publicUrl.hostname)))) {

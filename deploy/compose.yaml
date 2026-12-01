@@ -5,26 +5,33 @@ services:
     build:
       context: ..
       dockerfile: deploy/Containerfile
-    image: remote-coding-mcp:0.1.1-preview.1
-    network_mode: none
+    image: remote-coding-mcp:0.3.0-preview.2
     restart: unless-stopped
+    ports:
+      - "127.0.0.1:3101:3101"
     env_file:
-      - ../.env
+      - path: ../.env
+        required: false
     environment:
-      DEPLOYMENT_PROFILE: preview
-      AUTH_MODE: oauth21
-      HOST: "127.0.0.1"
-      PORT: "3100"
-      DATA_DIR: /var/lib/remote-coding-mcp
+      HOST: "0.0.0.0"
+      ALLOW_CONTAINER_BIND: "1"
+      PORT: "3101"
+      DEPLOYMENT_PROFILE: "${DEPLOYMENT_PROFILE:-development}"
+      EXEC_BACKEND: "${EXEC_BACKEND:-local}"
+      ALLOW_UNSANDBOXED_EXEC: "${ALLOW_UNSANDBOXED_EXEC:-1}"
+      AUTH_MODE: "${AUTH_MODE:-bearer}"
+      PUBLIC_BASE_URL: "${PUBLIC_BASE_URL:-http://127.0.0.1:3101}"
+      DATA_DIR: /var/lib/remote-coding-mcp/control
+      WORKSPACE_DIR: /var/lib/remote-coding-mcp/workspaces
     volumes:
-      - /var/lib/remote-coding-mcp-preview-container:/var/lib/remote-coding-mcp:rw
-    read_only: true
-    tmpfs:
-      - /tmp:rw,nosuid,nodev,size=128m
+      - rcm-data:/var/lib/remote-coding-mcp
     cap_drop:
       - ALL
     security_opt:
       - no-new-privileges:true
     pids_limit: 256
-    mem_limit: 1536m
+    mem_limit: 2g
     cpus: "2.0"
+
+volumes:
+  rcm-data:
