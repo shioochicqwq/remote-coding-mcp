@@ -2,7 +2,7 @@
 
 [中文](README.md) | [English](README.en.md)
 
-一个自托管的 MCP（Model Context Protocol）服务（当前版本：`v0.3.0-preview.2`），为支持 OAuth 2.1 的 AI 客户端提供持久化、隔离的远程编码工作区，并通过服务端可信 Git 组件向 GitHub 交付代码。
+一个自托管的 MCP（Model Context Protocol）服务（当前版本：`v0.3.0-preview.3`），为支持 OAuth 2.1 的 AI 客户端提供持久化、隔离的远程编码工作区，并通过服务端可信 Git 组件向 GitHub 交付代码。
 
 ## 核心特性
 
@@ -72,9 +72,9 @@ npm start
 
 ```bash
 umask 022
-npm run build:release -- --version 0.3.0-preview.2 --with-node
+npm run build:release -- --version 0.3.0-preview.3 --with-node
 sudo bash scripts/install.sh \
-  --tarball release-artifacts/remote-coding-mcp-0.3.0-preview.2-linux-x64.tar.gz \
+  --tarball release-artifacts/remote-coding-mcp-0.3.0-preview.3-linux-x64.tar.gz \
   --sha256sums release-artifacts/SHA256SUMS
 ```
 
@@ -117,7 +117,7 @@ curl -fsS http://127.0.0.1:3101/healthz  # 使用 setup 时配置的端口；源
 {
   "ok": true,
   "service": "remote-coding-mcp",
-  "version": "0.3.0-preview.2",
+  "version": "0.3.0-preview.3",
   "auth_mode": "oauth21",
   "deployment_profile": "isolated",
   "exec_backend": "sandbox",

@@ -101,3 +101,8 @@
 
 - PR #6 扩展 Shell 探测、macOS 用户级 LaunchAgent、Windows 本机开发和 Docker Compose；原生 macOS/Windows 标记为实验性，Windows OAuth 和模型代理仍需 WSL2。Compose 固定开发档案，并强制带足够长度的 bearer token 才接受非回环绑定；已存在的 Linux `prlimit` Git 资源限制不变。
 - 处理模型代理经当前发布软链启动的回归，独立 socket 限于私有目录，保留 systemd 独立凭证模式。未修改线上服务或配置。
+
+## 2026-12-01 — v0.3.0-preview.3：发布 CLI 与跨平台改动
+
+- 版本号升到 `0.3.0-preview.3`，纳入 PR #4–#6 的文档、CLI 体验、离线安装校验、macOS/Windows 预览与模型代理入口修复。
+- 生产切换保留上一版本目录与配置备份，主服务与模型代理分别验证健康后再确认；失败按版本指针和配置回滚。

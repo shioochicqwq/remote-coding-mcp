@@ -4,7 +4,7 @@ import { parseDependencyAllowHosts } from './net/host-policy.js'
 import { assertModelBrokerSocketPath } from './net/model-broker.js'
 import { evaluateRuntimeMatrix, type RuntimeProviderId, type RuntimeToolMode } from './runtime/provider.js'
 
-export const SERVICE_VERSION = '0.3.0-preview.2'
+export const SERVICE_VERSION = '0.3.0-preview.3'
 
 export type AuthMode = 'oauth21' | 'bearer' | 'none'
 export type ExecBackend = 'local' | 'podman' | 'sandbox'
