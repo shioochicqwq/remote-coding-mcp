@@ -21,7 +21,7 @@ function root(command: string, args: string[]) {
   return res
 }
 
-function fixture(t: TestContext, option: 'valid' | 'bad-node' | 'symlink' | 'wrong-package' = 'valid') {
+function fixture(t: TestContext, option: 'valid' | 'bundled-node' | 'bad-node' | 'symlink' | 'wrong-package' = 'valid') {
   const input = fs.mkdtempSync('/tmp/rcm-offline-input.')
   const mktemp = root('/usr/bin/mktemp', ['-d', '/tmp/rcm-offline-root.XXXXXX'])
   assert.equal(mktemp.status, 0, mktemp.stderr)
@@ -44,7 +44,9 @@ function fixture(t: TestContext, option: 'valid' | 'bad-node' | 'symlink' | 'wro
   fs.writeFileSync(path.join(src, 'package.json'), option === 'wrong-package' ? `{\n "version": "${version}",\n invalid\n}\n` : JSON.stringify({ version }))
   fs.writeFileSync(path.join(src, 'dist/src/index.js'), '')
   fs.writeFileSync(path.join(src, 'bin/rcm.mjs'), 'console.log("fixture rcm setup")\n')
-  if (option === 'bad-node') {
+  if (option === 'bundled-node') {
+    fs.writeFileSync(path.join(src, 'bin/node'), `#!/bin/sh\nexec '${process.execPath.replaceAll("'", "'\\''")}' "$@"\n`, { mode: 0o755 })
+  } else if (option === 'bad-node') {
     fs.writeFileSync(path.join(src, 'bin/node'), '#!/bin/sh\nexit 1\n', { mode: 0o755 })
   } else if (option === 'symlink') {
     fs.symlinkSync('bin/rcm.mjs', path.join(src, 'fixture-link'))
@@ -108,6 +110,15 @@ test('offline installer honors explicit checksum paths, publishes verified root-
   assert.notEqual(again.status, 0)
   assert.match(again.stderr, /refusing to substitute an existing release/)
   assert.equal(fs.readlinkSync(f.link), `releases/${version}`)
+})
+
+test('offline --no-setup prints a command using the verified bundled Node', { skip }, t => {
+  const f = fixture(t, 'bundled-node')
+  f.checksums()
+  const result = f.install(['--no-setup'])
+  assert.equal(result.status, 0, result.stdout + result.stderr)
+  assert.ok(result.stdout.includes(`next: sudo '${f.prefix}/releases/${version}/bin/node' '${f.prefix}/isolated-current/bin/rcm.mjs' setup --prefix '${f.prefix}'`))
+  assert.doesNotMatch(result.stdout, /fixture rcm setup/)
 })
 
 test('offline installer refuses a symlinked release directory', { skip }, t => {

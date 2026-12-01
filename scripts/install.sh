@@ -556,7 +556,7 @@ else
   fi
   VERSION="${VERSION#v}"
   case "$VERSION" in
-    *[!0-9A-Za-z.+-]*) die "invalid version: $VERSION" ;;
+    ''|[!0-9]*|*[!0-9A-Za-z.+-]*) die "invalid version: $VERSION" ;;
   esac
 
   ARTIFACT="remote-coding-mcp-${VERSION}-linux-${ARCH}.tar.gz"
@@ -672,32 +672,29 @@ LINK_STAGE=""
 log "isolated-current -> releases/${VERSION}"
 ensure_cli_symlink
 
+print_next_setup_command() {
+  # The PATH launcher uses /usr/bin/env node. The verified runtime may only be
+  # present in the release, so always use the exact Node selected above.
+  log "next: sudo $(quote "$NODE_BIN") $(quote "$PREFIX/isolated-current/bin/rcm.mjs") setup --prefix $(quote "$PREFIX")"
+}
+
 if [ "$NO_SETUP" -eq 1 ]; then
   log "release ${VERSION} is installed at ${PREFIX}/isolated-current (--no-setup)"
-  if [ "$PREFIX" = "/opt/remote-coding-mcp" ]; then
-    log "next: run 'sudo rcm setup'"
-  else
-    log "next: run 'sudo ${NODE_BIN} ${PREFIX}/isolated-current/bin/rcm.mjs setup --prefix ${PREFIX}'"
-  fi
+  print_next_setup_command
   exit 0
 fi
 
-if [ "$NON_INTERACTIVE" -eq 0 ]; then
-  if [ ! -t 0 ]; then
-    # curl | bash leaves stdin as a pipe, but an interactive terminal may still be
-    # available. Reattach it so the setup wizard works; otherwise finish with a hint.
-    if has_tty; then
-      exec < /dev/tty
-    else
-      log "no interactive terminal is available for the setup wizard"
-      log "release ${VERSION} is installed at ${PREFIX}/isolated-current"
-      if [ "$PREFIX" = "/opt/remote-coding-mcp" ]; then
-        log "next: run 'sudo rcm setup'"
-      else
-        log "next: run 'sudo ${NODE_BIN} ${PREFIX}/isolated-current/bin/rcm.mjs setup --prefix ${PREFIX}'"
-      fi
-      exit 0
-    fi
+SETUP_TTY=0
+if [ "$NON_INTERACTIVE" -eq 0 ] && [ ! -t 0 ]; then
+  # Leave the shell's input intact while it is still reading the piped script.
+  # Only the final exec should receive the terminal as stdin.
+  if has_tty; then
+    SETUP_TTY=1
+  else
+    log "no interactive terminal is available for the setup wizard"
+    log "release ${VERSION} is installed at ${PREFIX}/isolated-current"
+    print_next_setup_command
+    exit 0
   fi
 fi
 
@@ -714,4 +711,8 @@ fi
 log "running rcm setup"
 cleanup
 trap - EXIT
-eval "$SETUP_CMD"
+if [ "$SETUP_TTY" -eq 1 ]; then
+  eval "$SETUP_CMD" < /dev/tty
+else
+  eval "$SETUP_CMD"
+fi
