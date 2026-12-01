@@ -175,8 +175,8 @@ build_tree() {
     cp_node_modules "$ROOT/node_modules" "$PKG/node_modules"
   else
     stage_sources
-    log "clean dependency install (npm ci --ignore-scripts)"
-    ( cd "$SRC" && npm ci --ignore-scripts --no-audit --no-fund )
+    log "clean dependency install (npm ci, install scripts disabled)"
+    ( cd "$SRC" && npm_config_ignore_scripts=true npm ci --no-audit --no-fund )
     log "compiling (npm run build)"
     ( cd "$SRC" && npm run build )
     cp -a "$SRC/dist" "$PKG/dist"
@@ -211,7 +211,7 @@ log "pruning development dependencies"
   cd "$PKG"
   cp "$ROOT/package.json" package.json
   cp "$ROOT/package-lock.json" package-lock.json
-  npm prune --omit=dev --ignore-scripts --no-audit --no-fund >/dev/null
+  npm_config_ignore_scripts=true npm prune --omit=dev --no-audit --no-fund >/dev/null
 )
 rm -rf "$PKG/node_modules/.cache" "$PKG/node_modules/.bin"
 cp "$ROOT/package.json" "$PKG/package.json"
