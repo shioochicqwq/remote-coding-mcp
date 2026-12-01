@@ -1,4 +1,5 @@
 import fs from 'node:fs'
+import { formatInstallHint } from './deps.js'
 import {
   CliError,
   errorMessage,
@@ -122,7 +123,7 @@ export async function probeSandbox(options: { runAsUser?: string } = {}): Promis
     return {
       ok: false,
       detail: 'bubblewrap is not installed',
-      hint: 'Install bubblewrap >= 0.12 (Debian/Ubuntu: apt-get install bubblewrap).',
+      hint: `Install bubblewrap >= 0.12. ${formatInstallHint('bwrap')}`,
       stderr: '',
       command: [],
     }

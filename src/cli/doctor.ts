@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { isMountPoint, type Layout, installedVersion } from './layout.js'
+import { formatInstallHint, type DependencyKey } from './deps.js'
 import {
   CliError,
   type Check,
@@ -90,6 +91,7 @@ export async function runDoctor(layout: Layout, options: DoctorOptions = {}): Pr
 
 function checkRuntime(layout: Layout, tools: Awaited<ReturnType<typeof detectToolchain>>, _checks: Check[]): Check {
   const details: string[] = []
+  const missingOrOutdated: DependencyKey[] = []
   const state: { status: CheckStatus } = { status: 'PASS' }
   const bump = (next: CheckStatus) => {
     state.status = mergeStatus(state.status, next)
@@ -98,25 +100,35 @@ function checkRuntime(layout: Layout, tools: Awaited<ReturnType<typeof detectToo
     details.push(`Node ${process.version}`)
   } else {
     bump('FAIL')
+    missingOrOutdated.push('node')
     details.push(`Node ${process.version} is below the required >= 20.19`)
   }
   if (tools.git.path) {
     details.push(`Git ${tools.git.versionNumbers?.join('.') ?? 'unknown'}`)
-    if (!tools.git.versionNumbers || !versionAtLeast(tools.git.versionNumbers, REQUIRED_GIT)) bump('WARN')
+    if (!tools.git.versionNumbers || !versionAtLeast(tools.git.versionNumbers, REQUIRED_GIT)) {
+      bump('WARN')
+      missingOrOutdated.push('git')
+    }
   } else {
     bump('FAIL')
+    missingOrOutdated.push('git')
     details.push('Git is not installed')
   }
   if (tools.rg.path) details.push(`ripgrep ${tools.rg.versionNumbers?.join('.') ?? 'unknown'}`)
   else {
     bump('FAIL')
+    missingOrOutdated.push('rg')
     details.push('ripgrep is not installed')
   }
   if (tools.bwrap.path) {
     details.push(`bubblewrap ${tools.bwrap.versionNumbers?.join('.') ?? 'unknown'}`)
-    if (!tools.bwrap.versionNumbers || !versionAtLeast(tools.bwrap.versionNumbers, REQUIRED_BWRAP)) bump('FAIL')
+    if (!tools.bwrap.versionNumbers || !versionAtLeast(tools.bwrap.versionNumbers, REQUIRED_BWRAP)) {
+      bump('FAIL')
+      missingOrOutdated.push('bwrap')
+    }
   } else {
     bump('FAIL')
+    missingOrOutdated.push('bwrap')
     details.push('bubblewrap is not installed')
   }
   const releaseNode = path.join(layout.currentLink, 'bin', 'node')
@@ -132,11 +144,12 @@ function checkRuntime(layout: Layout, tools: Awaited<ReturnType<typeof detectToo
     bump('WARN')
     details.push('no installed release at isolated-current')
   }
+  const depHint = missingOrOutdated.length > 0 ? ` ${formatInstallHint(missingOrOutdated)}` : ''
   const hint =
     state.status === 'FAIL'
-      ? 'Install Node >= 20.19, Git >= 2.40, ripgrep and bubblewrap >= 0.12, then re-run rcm setup.'
+      ? `Install Node >= 20.19, Git >= 2.40, ripgrep and bubblewrap >= 0.12, then re-run rcm setup.${depHint}`
       : state.status === 'WARN'
-        ? 'Upgrade Git/bubblewrap, or run "sudo rcm setup" to install the release runtime.'
+        ? `Upgrade Git/bubblewrap, or run "sudo rcm setup" to install the release runtime.${depHint}`
         : undefined
   return makeCheck('runtime', 'runtime versions', state.status, details.join('; '), hint)
 }
