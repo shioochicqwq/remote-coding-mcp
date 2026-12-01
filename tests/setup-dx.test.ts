@@ -7,17 +7,19 @@ import path from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { layoutFromFlags } from '../src/cli/flags.js'
+import { validateSandboxedRuntimeConfig } from '../src/cli/setup.js'
 import {
   detectSudoUser,
   discoverGithubCredentials,
   evaluateRuntimeChoices,
+  probeGhCliAuth,
   resolveLoopbackPort,
   runConnectGithubStep,
   runSelectRuntimeStep,
   runtimeEnvOverrides,
   verifyGithubToken,
 } from '../src/cli/setup-steps.js'
-import type { Output, PromptChoice, RunResult } from '../src/cli/util.js'
+import type { Output, PromptChoice, RunOptions, RunResult } from '../src/cli/util.js'
 import type { RuntimeProbe } from '../src/runtime/provider.js'
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
@@ -98,9 +100,9 @@ test('detectSudoUser identifies non-root SUDO_USER only when running as root', (
 test('discoverGithubCredentials probes SUDO_USER gh auth separately via runuser', async () => {
   const { base, layout } = makeTempLayout()
   try {
-    const calls: Array<{ cmd: string; args: readonly string[] }> = []
-    const fakeRun = async (cmd: string, args: readonly string[]): Promise<RunResult> => {
-      calls.push({ cmd, args })
+    const calls: Array<{ cmd: string; args: readonly string[]; env?: NodeJS.ProcessEnv }> = []
+    const fakeRun = async (cmd: string, args: readonly string[], opts?: RunOptions): Promise<RunResult> => {
+      calls.push({ cmd, args, env: opts?.env })
       if (cmd === '/usr/sbin/runuser' && args.includes('alice')) {
         return { code: 0, stdout: 'gho_sudo_user_token_12345\n', stderr: '', timedOut: false }
       }
@@ -108,11 +110,15 @@ test('discoverGithubCredentials probes SUDO_USER gh auth separately via runuser'
     }
 
     const discovery = await discoverGithubCredentials(layout, {
-      env: { SUDO_USER: 'alice' },
+      env: {
+        SUDO_USER: 'alice', PATH: '/home/alice/bin', HOME: '/home/alice',
+        GH_CONFIG_DIR: '/home/alice/.config/gh', GITHUB_TOKEN: 'test-environment-credential',
+        OAUTH_ADMIN_PASSWORD: 'test-admin-credential', NODE_OPTIONS: '--no-warnings',
+      },
       isRootFn: () => true,
       ghPath: '/usr/bin/gh',
       runuserPath: '/usr/sbin/runuser',
-      runFn: fakeRun as typeof import('../src/cli/util.js').run,
+      runFn: fakeRun,
     })
 
     assert.equal(discovery.sudoUser, 'alice')
@@ -120,10 +126,59 @@ test('discoverGithubCredentials probes SUDO_USER gh auth separately via runuser'
     assert.equal(discovery.ghSudoUser?.loggedIn, true)
     assert.equal(discovery.ghSudoUser?.token, 'gho_sudo_user_token_12345')
     assert.equal(discovery.ghSudoUser?.asUser, 'alice')
-    assert.ok(calls.some((c) => c.cmd === '/usr/sbin/runuser' && c.args[0] === '-u' && c.args[1] === 'alice'))
+    assert.equal(calls.length, 2)
+    assert.equal(calls[0]?.cmd, '/usr/bin/gh')
+    assert.notEqual(calls[0]?.env?.HOME, '/home/alice')
+    assert.deepEqual(calls[1]?.args, ['-u', 'alice', '--', '/usr/bin/gh', 'auth', 'token'])
+    assert.equal(calls[1]?.cmd, '/usr/sbin/runuser')
+    assert.deepEqual(calls[1]?.env, { PATH: '/usr/local/bin:/usr/bin:/bin', GH_PROMPT_DISABLED: '1' })
+    for (const call of calls) {
+      for (const key of ['GITHUB_TOKEN', 'OAUTH_ADMIN_PASSWORD', 'NODE_OPTIONS', 'GH_CONFIG_DIR']) {
+        assert.equal(call.env?.[key], undefined)
+      }
+    }
+    assert.equal(discovery.envToken, 'test-environment-credential')
   } finally {
     fs.rmSync(base, { recursive: true, force: true })
   }
+})
+
+test('explicit GitHub token file does not inspect alternative accounts', async (t) => {
+  const { base, layout } = makeTempLayout()
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }))
+  const file = path.join(base, 'github-token')
+  fs.writeFileSync(file, 'test-explicit-credential\n', { mode: 0o600 })
+  const discovery = await discoverGithubCredentials(layout, {
+    explicitFile: file,
+    env: { SUDO_USER: 'alice', GITHUB_TOKEN: 'test-environment-credential' },
+    isRootFn: () => true,
+    ghPath: '/usr/bin/gh',
+    runuserPath: '/usr/sbin/runuser',
+    runFn: async () => assert.fail('explicit-file mode must not launch gh or runuser'),
+  })
+  assert.deepEqual(discovery.explicitFile, { path: file, token: 'test-explicit-credential' })
+  assert.equal(discovery.envToken, null)
+  assert.equal(discovery.ghSudoUser, null)
+  assert.equal(discovery.ghCurrent.loggedIn, false)
+})
+
+test('current non-root gh auth preserves account configuration without passing parent credentials', async () => {
+  const probe = await probeGhCliAuth({
+    env: { HOME: '/home/alice', GH_CONFIG_DIR: '/home/alice/gh', GH_HOST: 'github.com', OAUTH_ADMIN_PASSWORD: 'test-admin' },
+    ghPath: '/usr/bin/gh',
+    isRootFn: () => false,
+    runFn: async (command, args, options) => {
+      assert.equal(command, '/usr/bin/gh')
+      assert.deepEqual(args, ['auth', 'token'])
+      assert.equal(options?.env?.HOME, '/home/alice')
+      assert.equal(options?.env?.GH_CONFIG_DIR, '/home/alice/gh')
+      assert.equal(options?.env?.GH_HOST, 'github.com')
+      assert.equal(options?.env?.OAUTH_ADMIN_PASSWORD, undefined)
+      return { code: 0, stdout: 'test-account-credential\n', stderr: '', timedOut: false }
+    },
+  })
+  assert.equal(probe.loggedIn, true)
+  assert.equal(probe.token, 'test-account-credential')
 })
 
 test('runConnectGithubStep requires confirmation for SUDO_USER gh import, retries on invalid hidden token, and enforces explicit owner/repo', async () => {
@@ -392,6 +447,95 @@ test('runSelectRuntimeStep honors --sandboxed flag and blocks switching to full-
   assert.equal(selection.provider, 'native')
   assert.equal(selection.fullAccess, false)
   assert.ok(warns.some((w) => /--sandboxed/i.test(w)))
+})
+
+test('full-access consent is discarded for each abandoned or invalid runtime candidate', async () => {
+  for (const manualPath of ['', 'relative-entry.js', '/nonexistent/pi/dist/index.js']) {
+    const { output } = createMemoryOutput()
+    const choices = ['pi', 'codex', 'native']
+    const confirmationQuestions: string[] = []
+    const selection = await runSelectRuntimeStep({
+      prompter: {
+        async choose<T extends string>(): Promise<T> { return choices.shift() as T },
+        async askYesNo(question) {
+          confirmationQuestions.push(question)
+          return confirmationQuestions.length === 1
+        },
+        async ask() { return manualPath },
+      },
+      output,
+      deploymentProfile: 'isolated',
+      execBackend: 'sandbox',
+      fullAccess: false,
+      probes: [],
+      inspectPath: () => false,
+    })
+    assert.equal(selection.provider, 'native')
+    assert.equal(selection.fullAccess, false)
+    assert.equal(selection.switchedToFullAccess, false)
+    assert.equal(confirmationQuestions.length, 2)
+    assert.match(confirmationQuestions[0]!, /Pi/)
+    assert.match(confirmationQuestions[1]!, /Codex/)
+  }
+})
+
+test('setup selects runtime paths without requiring runtime code to be executable by setup', async (t) => {
+  const { base } = makeTempLayout()
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }))
+  const launcher = path.join(base, 'codex.mjs')
+  // Inert fixture: present and readable but not a working runtime.
+  fs.writeFileSync(launcher, '// Launcher placeholder; readiness is not tested by setup.\n')
+  for (const manual of [false, true]) {
+    const { output, lines } = createMemoryOutput()
+    const selection = await runSelectRuntimeStep({
+      prompter: {
+        async choose<T extends string>(): Promise<T> { return 'codex' as T },
+        async askYesNo() { return true },
+        async ask() { assert.equal(manual, true); return launcher },
+      },
+      output,
+      deploymentProfile: 'isolated',
+      execBackend: 'sandbox',
+      fullAccess: false,
+      ...(manual ? { probes: [] } : { existingEnvValues: { CODEX_INSTALL_PATH: launcher } }),
+    })
+    assert.equal(selection.installPath, launcher)
+    assert.equal(selection.fullAccess, true)
+    assert.equal(selection.switchedToFullAccess, true)
+    assert.ok(lines.some((line) => /checks installation paths only/.test(line)))
+  }
+})
+
+test('sandboxed setup rejects external defaults, explicit providers and path-implied providers', () => {
+  const cases: Array<[Record<string, string>, RegExp]> = [
+    [{ RUNTIME_PROVIDER: 'pi', RUNTIME_INSTALL_PATH: '/opt/pi' }, /pi:/i],
+    [{ ENABLED_RUNTIME_PROVIDERS: 'native,codex' }, /codex:/i],
+    [{ RUNTIME_PROVIDER: 'native', ENABLED_RUNTIME_PROVIDERS: 'native', DSH_INSTALL_PATH: '/opt/dsh/bridge' }, /dsh:/i],
+  ]
+  assert.doesNotThrow(() => validateSandboxedRuntimeConfig({ RUNTIME_PROVIDER: 'native', ENABLED_RUNTIME_PROVIDERS: 'native' }))
+  for (const [values, message] of cases) {
+    assert.throws(() => validateSandboxedRuntimeConfig(values), message)
+  }
+})
+
+test('noninteractive --sandboxed refuses incompatible configuration before persisting changes', (t) => {
+  const { base, layout } = makeTempLayout()
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }))
+  const previous = 'EXEC_BACKEND=local\nALLOW_UNSANDBOXED_EXEC=1\nENABLED_RUNTIME_PROVIDERS=native\nPI_INSTALL_PATH=/opt/pi\n'
+  fs.writeFileSync(layout.envFile, previous, { mode: 0o600 })
+  const result = spawnSync(process.execPath, [path.join(repoRoot, 'bin', 'rcm.mjs'), 'setup',
+    '--non-interactive', '--no-service', '--sandboxed', '--yes', '--json',
+    '--prefix', layout.prefix, '--etc', layout.etc, '--var', layout.varRoot,
+    '--port', '3101', '--public-url', 'http://127.0.0.1:3101', '--repos', 'octocat/hello-world',
+  ], { encoding: 'utf8' })
+  assert.equal(result.status, 1, result.stderr)
+  const failure = JSON.parse(result.stdout)
+  assert.match(failure.error, /cannot configure sandboxed mode.*pi:/i)
+  assert.match(failure.hint, /no providers were disabled/i)
+  assert.equal(fs.readFileSync(layout.envFile, 'utf8'), previous)
+  assert.equal(fs.existsSync(layout.prefix), false)
+  assert.equal(fs.existsSync(layout.varRoot), false)
+  assert.equal(fs.existsSync(layout.ownerPasswordFile), false)
 })
 
 // ---------------------------------------------------------------------------

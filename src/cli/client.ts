@@ -1,3 +1,4 @@
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import {
@@ -5,6 +6,7 @@ import {
   createManualClient,
   listManualClients,
   revokeManualClient,
+  rotateManualClient,
   validManualRedirect,
 } from '../auth/client-registry.js'
 import { loadServerEnv } from './serverenv.js'
@@ -147,11 +149,13 @@ export async function revokeRegisteredClient(layout: Layout, clientId: string): 
   }
 }
 
-export function findClientSecret(
+export async function findClientSecret(
   layout: Layout,
   clientId: string,
   preferredFiles: readonly string[] = [],
-): { secretFile: string; clientSecret: string } | null {
+): Promise<string | null> {
+  const registered = (await listManualClients(registryDir(layout))).find(client => client.clientId === clientId)
+  if (!registered) return null
   const candidates: string[] = []
   const seen = new Set<string>()
   const addCandidate = (target: string) => {
@@ -171,18 +175,23 @@ export function findClientSecret(
   }
   for (const candidate of candidates) {
     try {
-      const raw = fs.readFileSync(candidate, 'utf8')
-      const parsed = JSON.parse(raw) as { client_id?: unknown; client_secret?: unknown }
-      if (
-        typeof parsed.client_id === 'string' &&
-        parsed.client_id === clientId &&
-        typeof parsed.client_secret === 'string' &&
-        parsed.client_secret.trim().length > 0
-      ) {
-        return { secretFile: candidate, clientSecret: parsed.client_secret }
+      const fd = fs.openSync(candidate, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
+      try {
+        const st = fs.fstatSync(fd)
+        if (!st.isFile() || st.uid !== currentUid() || (st.mode & 0o777) !== 0o600 || st.size > 16_384) continue
+        const buffer = Buffer.alloc(16_385)
+        const bytes = fs.readSync(fd, buffer)
+        if (bytes > 16_384) continue
+        const parsed = JSON.parse(buffer.toString('utf8', 0, bytes)) as { client_id?: unknown; client_secret?: unknown }
+        if (parsed.client_id === clientId && typeof parsed.client_secret === 'string' &&
+            crypto.createHash('sha256').update(parsed.client_secret).digest('base64url') === registered.clientSecretHash) {
+          return candidate
+        }
+      } finally {
+        fs.closeSync(fd)
       }
     } catch {
-      // skip unreadable or malformed files
+      // skip unreadable, malformed or superseded files
     }
   }
   return null
@@ -199,28 +208,21 @@ export function validateClientName(name: string): string {
   return trimmed
 }
 
-function privateOutputDirectory(layout: Layout, target: string, output: Output): void {
+function privateOutputDirectory(layout: Layout, target: string): void {
   const directory = path.dirname(target)
-  const stat = statOrNull(directory)
-  if (!stat) {
+  if (!statOrNull(directory)) {
     if (!isRoot() && (isSystemPath(directory) || isSystemPath(layout.etc))) {
       throw new CliError(`Cannot create ${directory} without root.`, 'Re-run with sudo.')
     }
     fs.mkdirSync(directory, { recursive: true, mode: 0o700 })
-    fs.chmodSync(directory, 0o700)
-    return
   }
+  const stat = fs.statSync(directory)
   if (!stat.isDirectory()) throw new CliError(`${directory} is not a directory.`)
-  if (stat.uid !== currentUid() && !isRoot()) {
+  if (stat.uid !== currentUid()) {
     throw new CliError(`${directory} is not owned by you; the credential output directory must be private and yours.`)
   }
   if ((stat.mode & 0o077) !== 0) {
-    if (isRoot()) {
-      fs.chmodSync(directory, 0o700)
-      output.note(`Tightened ${directory} to mode 0700 so the client secret stays private.`)
-    } else {
-      throw new CliError(`${directory} has mode ${octal(stat.mode)}; the credential output directory must be private (0700).`)
-    }
+    throw new CliError(`${directory} has mode ${octal(stat.mode)}; the credential output directory must be private (0700).`)
   }
 }
 
@@ -231,7 +233,7 @@ export async function createClient(options: {
   outFile?: string
   output: Output
 }): Promise<CreateClientResult> {
-  const { layout, output } = options
+  const { layout } = options
   const name = validateClientName(options.name)
   if (!validManualRedirect(options.redirectUri)) {
     throw new CliError(
@@ -254,7 +256,7 @@ export async function createClient(options: {
   if (fs.existsSync(outputFile)) {
     throw new CliError(`Refusing to overwrite the existing credential file ${outputFile}.`, 'Choose another --out path; secrets are never overwritten.')
   }
-  privateOutputDirectory(layout, outputFile, output)
+  privateOutputDirectory(layout, outputFile)
   try {
     await createManualClient(registryDir(layout), name, options.redirectUri, outputFile)
   } catch (error) {
@@ -279,6 +281,23 @@ export async function createClient(options: {
     redirectUri: typeof record.redirect_uri === 'string' ? record.redirect_uri : options.redirectUri,
     secretFile: outputFile,
     secret: record.client_secret,
+  }
+}
+
+export async function rotateRegisteredClient(
+  layout: Layout, clientId: string, redirectUri: string, outFile: string,
+): Promise<void> {
+  const dir = registryDir(layout)
+  if (!isRoot() && (isSystemPath(layout.etc) || isSystemPath(dir))) {
+    throw new CliError(`Managing ${dir} requires root.`, 'Re-run with sudo.')
+  }
+  if (!path.isAbsolute(outFile)) throw new CliError('--out must be an absolute path.')
+  privateOutputDirectory(layout, outFile)
+  try {
+    await rotateManualClient(dir, clientId, redirectUri, outFile)
+  } catch (error) {
+    throw new CliError(`Rotating OAuth credentials failed: ${error instanceof Error ? error.message : String(error)}`,
+      'Check the registry and provide a new file in a private directory owned by you.')
   }
 }
 

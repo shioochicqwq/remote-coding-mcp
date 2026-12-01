@@ -12,6 +12,7 @@ import { connectGemini } from '../src/cli/connect.js'
 import { renderDoctorReport, type DoctorReport } from '../src/cli/doctor.js'
 import { layoutFromFlags } from '../src/cli/flags.js'
 import {
+  applyConfigureHttpsStep,
   detectCaddyImportDir,
   runConfigureHttpsStep,
   verifyPublicEndpoint,
@@ -87,7 +88,8 @@ function runRcmCli(args: string[], layout: ReturnType<typeof layoutFromFlags>) {
 // 1. verifyPublicEndpoint against real local HTTP test servers
 // ---------------------------------------------------------------------------
 
-test('verifyPublicEndpoint validates /healthz, OAuth discovery routes, and unauthorized POST /mcp 401', async () => {
+test('verifyPublicEndpoint validates /healthz, exact OAuth origin, and unauthorized POST /mcp 401', async () => {
+  let metadataOrigin = ''
   const server = http.createServer((req, res) => {
     const url = req.url ?? '/'
     if (req.method === 'GET' && url === '/healthz') {
@@ -105,24 +107,24 @@ test('verifyPublicEndpoint validates /healthz, OAuth discovery routes, and unaut
     if (req.method === 'GET' && url === '/.well-known/oauth-protected-resource') {
       res.writeHead(200, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify({
-        resource: 'http://127.0.0.1/mcp',
-        authorization_servers: ['http://127.0.0.1'],
+        resource: `${metadataOrigin}/mcp`,
+        authorization_servers: [metadataOrigin],
       }))
       return
     }
     if (req.method === 'GET' && url === '/.well-known/oauth-authorization-server') {
       res.writeHead(200, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify({
-        issuer: 'http://127.0.0.1',
-        authorization_endpoint: 'http://127.0.0.1/oauth/authorize',
-        token_endpoint: 'http://127.0.0.1/oauth/token',
+        issuer: metadataOrigin,
+        authorization_endpoint: `${metadataOrigin}/oauth/authorize`,
+        token_endpoint: `${metadataOrigin}/oauth/token`,
       }))
       return
     }
     if (req.method === 'POST' && url === '/mcp') {
       res.writeHead(401, {
         'Content-Type': 'application/json',
-        'WWW-Authenticate': 'Bearer resource_metadata="http://127.0.0.1/.well-known/oauth-protected-resource"',
+        'WWW-Authenticate': `Bearer resource_metadata="${metadataOrigin}/.well-known/oauth-protected-resource"`,
       })
       res.end(JSON.stringify({ error: 'unauthorized' }))
       return
@@ -136,6 +138,7 @@ test('verifyPublicEndpoint validates /healthz, OAuth discovery routes, and unaut
   const origin = `http://127.0.0.1:${addr.port}`
 
   try {
+    metadataOrigin = origin
     const result = await verifyPublicEndpoint(origin, { timeoutMs: 3000 })
     assert.equal(result.ok, true)
     assert.equal(result.reachable, true)
@@ -143,6 +146,12 @@ test('verifyPublicEndpoint validates /healthz, OAuth discovery routes, and unaut
     assert.equal(result.checks.length, 4)
     assert.ok(result.checks.every((c) => c.ok))
     assert.equal(result.nextSteps.length, 0)
+
+    metadataOrigin = 'https://old.example.test'
+    const stale = await verifyPublicEndpoint(origin, { timeoutMs: 3000 })
+    assert.equal(stale.ok, false)
+    assert.deepEqual(stale.checks.filter(check => !check.ok).map(check => check.id),
+      ['oauth-protected-resource', 'oauth-authorization-server', 'mcp-unauthorized'])
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()))
   }
@@ -210,7 +219,7 @@ test('Caddy import detection never modifies main Caddyfile and rolls back failed
 
     assert.equal(detectCaddyImportDir(caddyfile), sitesDir)
 
-    const { output, warns } = createMemoryOutput()
+    const { output } = createMemoryOutput()
     const prompter = {
       async choose<T extends string>(_q: string, _c: readonly PromptChoice<T>[]): Promise<T> {
         return 'caddy' as T
@@ -230,7 +239,7 @@ test('Caddy import detection never modifies main Caddyfile and rolls back failed
       return { code: 0, stdout: 'active\n', stderr: '', timedOut: false }
     }
 
-    const res = await runConfigureHttpsStep({
+    const plan = await runConfigureHttpsStep({
       layout,
       port: 3101,
       prompter,
@@ -241,15 +250,17 @@ test('Caddy import detection never modifies main Caddyfile and rolls back failed
       runFn: fakeRun as typeof import('../src/cli/util.js').run,
     })
 
-    assert.equal(res.publicUrl, 'https://mcp.test.example')
+    assert.equal(plan.publicUrl, 'https://mcp.test.example')
+    const snippet = path.join(sitesDir, 'remote-coding-mcp.caddy')
+    assert.equal(fs.existsSync(snippet), false, 'collection must not change proxy files')
+    const res = await applyConfigureHttpsStep(plan, { output })
+    assert.equal(res.status, 'failed')
     assert.equal(res.applied, false)
-    // Main Caddyfile untouched
+    assert.equal(res.snippetPath, null)
+    if (res.status === 'failed') assert.match(res.error, /caddy validate failed/i)
     assert.equal(fs.readFileSync(caddyfile, 'utf8'), originalCaddyfile)
-    // Failed snippet in sites-enabled was rolled back
-    assert.equal(fs.existsSync(path.join(sitesDir, 'remote-coding-mcp.caddy')), false)
-    // Fallback snippet written under etc
-    assert.ok(res.snippetPath && fs.existsSync(res.snippetPath))
-    assert.ok(warns.some((w) => w.includes('caddy validate failed')))
+    assert.equal(fs.existsSync(snippet), false, 'failed candidate must be removed')
+    assert.equal(fs.existsSync(path.join(layout.etc, 'caddy-remote-coding-mcp.caddy')), false)
   } finally {
     fs.rmSync(base, { recursive: true, force: true })
   }
@@ -268,14 +279,13 @@ test('connectGemini is idempotent, honest when secret is missing, supports confi
     const { output } = createMemoryOutput()
     const fakeHealth = async () => ({ health: null, status: null, error: 'offline', rawBody: '' })
 
-    // 1. First connect creates a Gemini client and 0600 secret/config files
+    // 1. First connect creates a Gemini client and one 0600 credential file
     const first = await connectGemini({ layout, output, fetchHealthFn: fakeHealth })
     assert.equal(first.status, 'created')
     assert.equal(first.mcpUrl, 'https://mcp.example.com/mcp')
     assert.ok(first.secretFile && fs.existsSync(first.secretFile))
-    assert.ok(first.configFile && fs.existsSync(first.configFile))
     assert.equal(fs.statSync(first.secretFile).mode & 0o777, 0o600)
-    assert.equal(fs.statSync(first.configFile).mode & 0o777, 0o600)
+    assert.deepEqual(fs.readdirSync(layout.clientSecretsDir), [path.basename(first.secretFile)])
 
     // 2. Second connect reuses the existing Gemini client without duplicates
     const second = await connectGemini({ layout, output, runtime: 'pi', fetchHealthFn: fakeHealth })
@@ -291,29 +301,35 @@ test('connectGemini is idempotent, honest when secret is missing, supports confi
     )
 
     // 4. Delete secret file -> honest reporting, never pretends to export a lost secret
+    const originalSecretFile = fs.readFileSync(first.secretFile)
     fs.rmSync(first.secretFile, { force: true })
-    fs.rmSync(first.configFile, { force: true })
-    const missing = await connectGemini({
-      layout,
-      output,
-      prompter: { async askYesNo() { return false } },
-      fetchHealthFn: fakeHealth,
-    })
+    const missing = await connectGemini({ layout, output, assumeYes: true, fetchHealthFn: fakeHealth })
     assert.equal(missing.status, 'existing-secret-missing')
     assert.equal(missing.clientId, first.clientId)
     assert.equal(missing.secretFile, null)
     assert.equal((await listRegisteredClients(layout)).length, 1)
 
-    // 5. Confirmed rotation revokes old client and issues a fresh one
-    const rotated = await connectGemini({
-      layout,
-      output,
-      prompter: { async askYesNo() { return true } },
-      fetchHealthFn: fakeHealth,
-    })
+    // 5. Rotation requires an explicit operation and confirmation.
+    const rotation = { layout, output, rotate: true, fetchHealthFn: fakeHealth }
+    await assert.rejects(() => connectGemini(rotation), /not confirmed/)
+    const occupied = path.join(layout.clientSecretsDir, 'already-used.json')
+    fs.writeFileSync(occupied, '{}', { mode: 0o600 })
+    const registryFile = path.join(layout.clientsDir, `${first.clientId}.json`)
+    const original = fs.readFileSync(registryFile, 'utf8')
+    await assert.rejects(() => connectGemini({ ...rotation, assumeYes: true, outFile: occupied }), /Rotating OAuth credentials failed/)
+    assert.equal(fs.readFileSync(registryFile, 'utf8'), original)
+    assert.equal(fs.readFileSync(occupied, 'utf8'), '{}')
+
+    fs.writeFileSync(first.secretFile, originalSecretFile, { mode: 0o600 })
+    const redirectUri = 'https://gemini.example.test/exact-callback'
+    const rotated = await connectGemini({ ...rotation, redirectUri, prompter: { async askYesNo() { return true } } })
     assert.equal(rotated.status, 'rotated')
-    assert.notEqual(rotated.clientId, first.clientId)
+    assert.equal(rotated.clientId, first.clientId)
+    assert.equal(rotated.redirectUri, redirectUri)
     assert.ok(rotated.secretFile && fs.existsSync(rotated.secretFile))
+    const again = await connectGemini({ layout, output, fetchHealthFn: fakeHealth })
+    assert.equal(again.secretFile, rotated.secretFile)
+    assert.equal(again.redirectUri, redirectUri)
     assert.equal((await listRegisteredClients(layout)).length, 1)
   } finally {
     fs.rmSync(base, { recursive: true, force: true })

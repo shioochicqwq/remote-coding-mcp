@@ -2,6 +2,7 @@ import { booleanFlag, parseFlags, unknownPositionals } from './args.js'
 import { connectGemini, renderConnectSummary } from './connect.js'
 import { LAYOUT_FLAGS, layoutFromFlags } from './flags.js'
 import {
+  applyConfigureHttpsStep,
   renderEndpointVerification,
   runConfigureHttpsStep,
   verifyPublicEndpoint,
@@ -20,6 +21,7 @@ import {
   isServiceRunning,
   loadServerEnv,
   systemctlShow,
+  trustedRootExecutable,
   validateAllowedRepos,
   waitForHealth,
 } from './serverenv.js'
@@ -75,6 +77,15 @@ export interface ApplyConfigOptions {
   caddyfilePath?: string
 }
 
+function requireSupportedSection(section: ConfigSection, isDarwin: boolean): void {
+  if (isDarwin && section !== 'advanced' && section !== 'gemini') {
+    throw new CliError(
+      `rcm config ${section} does not apply changes to the macOS LaunchAgent. No settings were changed.`,
+      'Run "rcm setup" to reconfigure the LaunchAgent.',
+    )
+  }
+}
+
 function ownerForRoot(): { uid?: number; gid?: number } {
   return isRoot() ? { uid: 0, gid: 0 } : {}
 }
@@ -99,24 +110,22 @@ async function maybeRestartService(
   output: Output,
   runFn: typeof run,
   whichFn: (cmd: string) => string | null,
-  isDarwin: boolean,
 ): Promise<boolean> {
-  if (isDarwin) {
-    output.line('Run "rcm restart" to apply the updated configuration.')
+  if (!isRoot()) {
+    output.line('Run "sudo rcm restart" to apply the updated configuration.')
     return false
   }
-  const systemctl = whichFn('systemctl')
+  const systemctl = runFn !== run
+    ? whichFn('systemctl')
+    : whichFn === which ? trustedRootExecutable(['/usr/bin/systemctl', '/bin/systemctl']) : null
   if (!systemctl) {
     output.line('Restart the service manually to apply the updated configuration.')
     return false
   }
-  const show = await systemctlShow(layout.unitName)
+  const childEnv = { PATH: '/usr/sbin:/usr/bin:/sbin:/bin' }
+  const show = await systemctlShow(layout.unitName, { systemctl, runFn, env: childEnv })
   if (!show.ok || !isServiceRunning(show.fields)) {
     output.line('Start or restart the service with "sudo rcm restart" to apply changes.')
-    return false
-  }
-  if (!isRoot()) {
-    output.line('Run "sudo rcm restart" to apply the updated configuration.')
     return false
   }
   const shouldRestart = await prompter.askYesNo(`Restart ${layout.unitName}.service now to apply changes?`, true)
@@ -124,7 +133,7 @@ async function maybeRestartService(
     output.line('Changes saved. Run "sudo rcm restart" when ready to apply them.')
     return false
   }
-  const res = await runFn(systemctl, ['restart', `${layout.unitName}.service`], { timeoutMs: 60_000 })
+  const res = await runFn(systemctl, ['restart', `${layout.unitName}.service`], { timeoutMs: 60_000, env: childEnv })
   if (res.code !== 0) {
     output.warn(`Restart failed: ${firstLine(res.stderr) || `exit ${res.code}`}`)
     output.line('Your updated configuration was saved; inspect "rcm logs --lines 50" and "rcm doctor".')
@@ -146,8 +155,9 @@ export async function applyConfigSection(
 ): Promise<ApplyConfigResult> {
   const { layout, prompter, output } = options
   const isDarwin = options.isDarwin ?? process.platform === 'darwin'
+  requireSupportedSection(section, isDarwin)
   const runFn = options.runFn ?? run
-  const whichFn = options.whichFn ?? ((cmd: string) => which(cmd))
+  const whichFn = options.whichFn ?? which
   const env = loadServerEnv(layout)
 
   if (!env.envFileExists && section !== 'advanced') {
@@ -232,7 +242,7 @@ export async function applyConfigSection(
         ? `✓ Updated GitHub credentials${check.login ? ` (@${check.login})` : ''}`
         : `✓ Saved GitHub credentials (offline; API verification skipped)`,
     )
-    const restarted = await maybeRestartService(layout, env.port, prompter, output, runFn, whichFn, isDarwin)
+    const restarted = await maybeRestartService(layout, env.port, prompter, output, runFn, whichFn)
     return { section, changed: true, needsRestart: !restarted, restarted }
   }
 
@@ -248,12 +258,12 @@ export async function applyConfigSection(
       return { section, changed: false, needsRestart: false, restarted: false }
     }
     output.line(`✓ Updated allowed repositories: ${repos.join(', ')}`)
-    const restarted = await maybeRestartService(layout, env.port, prompter, output, runFn, whichFn, isDarwin)
+    const restarted = await maybeRestartService(layout, env.port, prompter, output, runFn, whichFn)
     return { section, changed: true, needsRestart: !restarted, restarted }
   }
 
   if (section === 'endpoint') {
-    const httpsStep = await runConfigureHttpsStep({
+    const plan = await runConfigureHttpsStep({
       layout,
       port: env.port,
       prompter,
@@ -261,13 +271,28 @@ export async function applyConfigSection(
       existingPublicUrl: env.publicBaseUrl || undefined,
       isDarwin,
       caddyfilePath: options.caddyfilePath,
-      runFn,
-      whichFn,
+      runFn: options.runFn,
+      whichFn: options.whichFn,
     })
+    const manual = plan.action.kind !== 'caddy-auto'
+    if (manual && env.publicBaseUrl !== plan.publicUrl && !await prompter.askYesNo(
+      `Save ${plan.publicUrl} as the endpoint without automatically applying a proxy configuration?`,
+      false,
+    )) {
+      output.line('Cancelled; the existing endpoint was left untouched.')
+      return { section, changed: false, needsRestart: false, restarted: false }
+    }
+    const httpsStep = await applyConfigureHttpsStep(plan, { output })
+    if (httpsStep.status === 'failed') {
+      throw new CliError(httpsStep.error, 'PUBLIC_BASE_URL was not changed. Correct the Caddy configuration and run "rcm config endpoint" again.')
+    }
     const changedKeys = await updateEnvKeysPreservingRest(layout, { PUBLIC_BASE_URL: httpsStep.publicUrl })
+    if (changedKeys.length > 0) {
+      output.line(`✓ Saved endpoint origin: ${httpsStep.publicUrl}${manual ? ' (proxy configuration is manual)' : ''}`)
+    }
     const changed = changedKeys.length > 0 || httpsStep.applied
     const restarted = changedKeys.length > 0
-      ? await maybeRestartService(layout, env.port, prompter, output, runFn, whichFn, isDarwin)
+      ? await maybeRestartService(layout, env.port, prompter, output, runFn, whichFn)
       : false
 
     if (!isLoopbackHostname(new URL(httpsStep.publicUrl).hostname)) {
@@ -292,14 +317,9 @@ export async function applyConfigSection(
       existingEnvValues: env.values,
     })
 
-    const updates: Record<string, string> = {}
-    const removeKeys: string[] = []
-    if (selection.provider === 'native') {
-      updates.RUNTIME_PROVIDER = 'native'
-      updates.RUNTIME_TOOL_MODE = 'compatible'
-    } else {
-      Object.assign(updates, runtimeEnvOverrides(selection))
-    }
+    const updates = runtimeEnvOverrides(selection, env.values)
+    const priorProvider = (env.values.RUNTIME_PROVIDER ?? 'native').trim().toLowerCase()
+    const removeKeys = selection.provider === 'native' && priorProvider !== 'native' ? ['RUNTIME_INSTALL_PATH'] : []
     if (selection.switchedToFullAccess) {
       updates.EXEC_BACKEND = 'local'
       updates.ALLOW_UNSANDBOXED_EXEC = '1'
@@ -311,7 +331,7 @@ export async function applyConfigSection(
       return { section, changed: false, needsRestart: false, restarted: false }
     }
     output.line(`✓ Updated runtime configuration (${changedKeys.join(', ')})`)
-    const restarted = await maybeRestartService(layout, env.port, prompter, output, runFn, whichFn, isDarwin)
+    const restarted = await maybeRestartService(layout, env.port, prompter, output, runFn, whichFn)
     return { section, changed: true, needsRestart: !restarted, restarted }
   }
 
@@ -375,6 +395,8 @@ export async function runConfig(argv: readonly string[]): Promise<number> {
   if (parsed.positional.length > 1) unknownPositionals('config', parsed.positional.slice(1))
 
   const explicitSection = parseConfigSection(parsed.positional[0])
+  const isDarwin = process.platform === 'darwin'
+  if (explicitSection) requireSupportedSection(explicitSection, isDarwin)
   const output = createOutput(false)
   const layout = layoutFromFlags(parsed.flags)
 
@@ -398,15 +420,18 @@ export async function runConfig(argv: readonly string[]): Promise<number> {
   try {
     let section: ConfigSection | null = explicitSection
     if (!section) {
-      const menu: PromptChoice<ConfigSection>[] = [
+      const linuxSettings: PromptChoice<ConfigSection>[] = [
         { value: 'github', label: 'GitHub access', detail: 'update token or GitHub CLI credentials' },
         { value: 'repos', label: 'Allowed repositories', detail: 'update ALLOWED_REPOS policy' },
         { value: 'endpoint', label: 'Network endpoint', detail: 'HTTPS origin & Caddy / Cloudflare setup' },
         { value: 'runtime', label: 'Coding runtimes', detail: 'Native / Pi / Codex / DSH' },
+      ]
+      const menu: PromptChoice<ConfigSection>[] = [
+        ...(isDarwin ? [] : linuxSettings),
         { value: 'gemini', label: 'Gemini connection', detail: 'view, register, or rotate Gemini OAuth client' },
         { value: 'advanced', label: 'Advanced settings', detail: 'model broker, env file, low-level tools' },
       ]
-      section = await prompter.choose<ConfigSection>('What would you like to configure?', menu, 'endpoint')
+      section = await prompter.choose<ConfigSection>('What would you like to configure?', menu, isDarwin ? 'advanced' : 'endpoint')
     }
 
     await applyConfigSection(section, {

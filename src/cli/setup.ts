@@ -1,7 +1,7 @@
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
-import { validManualRedirect } from '../auth/client-registry.js'
+import { listManualClients, validManualRedirect } from '../auth/client-registry.js'
 import { booleanFlag, numberFlag, parseFlags, stringFlag, unknownPositionals, type ParsedFlags } from './args.js'
 import { LAYOUT_FLAGS, layoutFromFlags } from './flags.js'
 import {
@@ -14,14 +14,17 @@ import {
   type Layout,
 } from './layout.js'
 import { CLIENT_PRESETS, createClient, validateClientName, type CreateClientResult } from './client.js'
-import { connectGemini, type ConnectGeminiResult } from './connect.js'
+import { connectGemini, isGeminiClient, type ConnectGeminiResult } from './connect.js'
 import { formatInstallHint, type DependencyKey } from './deps.js'
 import { renderDoctorReport, runDoctor } from './doctor.js'
+import { resolveEnabledRuntimeProviders, resolveProviderInstallPath } from './runtime.js'
+import { evaluateRuntimeMatrix } from '../runtime/provider.js'
 import {
+  applyConfigureHttpsStep,
   renderEndpointVerification,
   runConfigureHttpsStep,
   verifyPublicEndpoint,
-  type ConfigureHttpsStepResult,
+  type ConfigureHttpsPlan,
   type PublicEndpointVerification,
 } from './https-setup.js'
 import {
@@ -111,8 +114,10 @@ interface SetupValues {
   /** True when the user explicitly confirmed full-access during the interactive runtime step. */
   fullAccessConfirmed?: boolean
   runtimeSelection?: SelectRuntimeStepResult | null
-  httpsStep?: ConfigureHttpsStepResult | null
+  httpsStep?: ConfigureHttpsPlan
   connectGeminiNow?: boolean
+  geminiRedirect?: string
+  geminiClientId?: string
 }
 
 interface SetupResult {
@@ -167,7 +172,7 @@ export function setupHelp(): string {
     '  --full-access              DANGEROUS: run workspace commands without a sandbox',
     '                             (writes EXEC_BACKEND=local and ALLOW_UNSANDBOXED_EXEC=1;',
     '                             requires confirmation or --yes)',
-    '  --sandboxed                explicitly re-enable the sandbox and remove ALLOW_UNSANDBOXED_EXEC',
+    '  --sandboxed                re-enable the sandbox (requires no incompatible enabled runtimes)',
     '  --yes                      accept confirmations',
     '  --json                     print one JSON object (progress goes to stderr)',
     '',
@@ -206,14 +211,6 @@ function validateSetupValues(values: SetupValues, nonInteractive: boolean): {
   const publicUrl = validatePublicUrl(values.publicUrl ?? '')
   const repos = validateAllowedRepos(values.repos ?? '')
   return { port, publicUrl, repos }
-}
-
-function hasExistingOAuthClients(clientsDir: string): boolean {
-  try {
-    return fs.readdirSync(clientsDir).some((entry) => entry.endsWith('.json'))
-  } catch {
-    return false
-  }
 }
 
 async function collectInteractive(
@@ -325,18 +322,29 @@ async function collectInteractive(
         values.clientRedirect = await prompter.ask('Exact client redirect URI', CLIENT_PRESETS.gemini.redirectUri)
       }
     } else {
-      const alreadyHasClients = hasExistingOAuthClients(layout.clientsDir)
-      const connectNow = await prompter.askYesNo(
-        alreadyHasClients
-          ? 'Reuse or register the Gemini OAuth client now?'
-          : 'Register a Gemini OAuth client now?',
-        true,
-      )
-      values.connectGeminiNow = connectNow
-      if (connectNow) {
-        output.line(`  ✓ Will configure Gemini OAuth client (${CLIENT_PRESETS.gemini.redirectUri})`)
+      const registered = statOrNull(layout.clientsDir) ? await listManualClients(layout.clientsDir) : []
+      const candidates = registered.filter((client) => isGeminiClient({ clientName: client.clientName, redirectUri: client.redirectUris[0]! }))
+      if (candidates.length > 1) {
+        output.warn('Multiple Gemini OAuth clients are registered. Select one after setup with "rcm connect --client-id ID".')
       } else {
-        output.line('  Skipped for now; you can connect Gemini anytime with "rcm connect".')
+        const existing = candidates[0]
+        values.connectGeminiNow = await prompter.askYesNo(
+          existing ? 'Reuse the registered Gemini OAuth client now?' : 'Register a Gemini OAuth client now?',
+          true,
+        )
+        if (values.connectGeminiNow && existing) {
+          values.geminiClientId = existing.clientId
+          output.line(`  ✓ Will reuse Gemini OAuth callback ${existing.redirectUris[0]}`)
+        } else if (values.connectGeminiNow) {
+          const redirect = await prompter.ask('Exact OAuth callback URI shown by Gemini (Enter to accept the preset)', CLIENT_PRESETS.gemini.redirectUri)
+          if (!validManualRedirect(redirect)) {
+            throw new CliError('Invalid Gemini callback URI.', 'Use the exact HTTPS or explicit-port HTTP loopback callback shown by Gemini.')
+          }
+          values.geminiRedirect = redirect
+          output.line(`  ✓ Will configure Gemini OAuth client (${redirect})`)
+        } else {
+          output.line('  Skipped for now; you can connect Gemini anytime with "rcm connect".')
+        }
       }
     }
     output.line('')
@@ -543,6 +551,35 @@ function ensureUnitDir(layout: Layout): void {
   fs.mkdirSync(layout.unitDir, { recursive: true, mode: 0o755 })
 }
 
+/** Validate the same default, explicit, and path-implied providers the server enables. */
+export function validateSandboxedRuntimeConfig(values: Record<string, string>): void {
+  const ids = ['native', 'pi', 'dsh', 'codex']
+  const defaultProvider = (values.RUNTIME_PROVIDER ?? 'native').trim().toLowerCase()
+  const defaultMode = (values.RUNTIME_TOOL_MODE ?? (defaultProvider === 'native' ? 'compatible' : 'native')).trim().toLowerCase()
+  const explicitProviders = (values.ENABLED_RUNTIME_PROVIDERS ?? '').split(',').map((id) => id.trim().toLowerCase()).filter(Boolean)
+  const hint = 'Keep full access, or deliberately migrate external workspaces and change the runtime configuration before re-running setup. No providers were disabled.'
+  if (!ids.includes(defaultProvider) || explicitProviders.some((id) => !ids.includes(id))) {
+    throw new CliError('Cannot configure sandboxed mode: invalid runtime provider configuration.', hint)
+  }
+  if (defaultMode !== 'native' && defaultMode !== 'compatible') {
+    throw new CliError('Cannot configure sandboxed mode: invalid RUNTIME_TOOL_MODE.', hint)
+  }
+  const incompatible = resolveEnabledRuntimeProviders(values).flatMap((id) => {
+    const matrix = evaluateRuntimeMatrix({
+      runtimeProvider: id,
+      runtimeToolMode: id === defaultProvider ? defaultMode : 'native',
+      runtimeInstallPath: resolveProviderInstallPath(id, values),
+      deploymentProfile: 'isolated',
+      execBackend: 'sandbox',
+      allowUnsandboxedExec: false,
+    })
+    return matrix.allowed ? [] : [`${id}: ${matrix.reason ?? 'not supported in sandboxed mode'}`]
+  })
+  if (incompatible.length > 0) {
+    throw new CliError(`Cannot configure sandboxed mode with the existing runtime settings (${incompatible.join('; ')}).`, hint)
+  }
+}
+
 function desiredEnv(
   layout: Layout,
   values: { port: number; publicUrl: string; repos: string[] },
@@ -563,14 +600,7 @@ function desiredEnv(
     DATA_DIR: layout.dataDir,
     WORKSPACE_DIR: layout.workspaceDir,
   }
-  if (runtimeSelection) {
-    if (runtimeSelection.provider !== 'native') {
-      Object.assign(base, runtimeEnvOverrides(runtimeSelection))
-    } else if (priorEnv?.RUNTIME_PROVIDER && priorEnv.RUNTIME_PROVIDER !== 'native') {
-      base.RUNTIME_PROVIDER = 'native'
-      base.RUNTIME_TOOL_MODE = 'compatible'
-    }
-  }
+  Object.assign(base, runtimeEnvOverrides(runtimeSelection ?? null, priorEnv))
   return base
 }
 
@@ -685,42 +715,6 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
     validateLaunchAgentSetup(values.fullAccess)
     if (isRoot()) throw new CliError('Run macOS LaunchAgent setup as the logged-in user, not with sudo.')
   }
-  let interactiveInspection: EnvironmentInspection | null = null
-  if (!nonInteractive) {
-    // Seed the wizard with the current installation so re-running setup does not
-    // silently change the port, public URL, repository policy or isolation mode.
-    const preliminary = layoutFromFlags({
-      prefix: values.prefix,
-      etc: values.etc,
-      var: values.varRoot,
-      data: values.dataDir,
-      ...(stringFlag(flags, 'unit-dir') !== undefined ? { 'unit-dir': stringFlag(flags, 'unit-dir') } : {}),
-      ...(stringFlag(flags, 'unit-name') !== undefined ? { 'unit-name': stringFlag(flags, 'unit-name') } : {}),
-    })
-    let prior: Record<string, string> = {}
-    try {
-      prior = parseEnvText(readFileSyncOrNull(preliminary.envFile))
-    } catch {
-      prior = {}
-    }
-    if (values.port === undefined) {
-      const priorPort = parsePort(prior.PORT)
-      if (priorPort !== null) values.port = priorPort
-    }
-    if (!values.publicUrl && prior.PUBLIC_BASE_URL) values.publicUrl = prior.PUBLIC_BASE_URL
-    if (!values.repos && prior.ALLOWED_REPOS) values.repos = prior.ALLOWED_REPOS
-    const priorFullAccess = prior.EXEC_BACKEND === 'local' && prior.ALLOW_UNSANDBOXED_EXEC === '1'
-    interactiveInspection = await collectInteractive(
-      values,
-      preliminary,
-      prior,
-      priorFullAccess,
-      booleanFlag(flags, 'sandboxed'),
-      isDarwin,
-      output,
-    )
-  }
-  const { port, publicUrl, repos } = validateSetupValues(values, nonInteractive)
   const layout = layoutFromFlags({
     prefix: values.prefix,
     etc: values.etc,
@@ -729,6 +723,24 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
     ...(stringFlag(flags, 'unit-dir') !== undefined ? { 'unit-dir': stringFlag(flags, 'unit-dir') } : {}),
     ...(stringFlag(flags, 'unit-name') !== undefined ? { 'unit-name': stringFlag(flags, 'unit-name') } : {}),
   })
+  const explicitSandboxed = booleanFlag(flags, 'sandboxed')
+  const prior = parseEnvText(readFileSyncOrNull(layout.envFile))
+  if (explicitSandboxed) validateSandboxedRuntimeConfig(prior)
+
+  let interactiveInspection: EnvironmentInspection | null = null
+  if (!nonInteractive) {
+    // Seed the wizard with the current installation so re-running setup does not
+    // silently change the port, public URL, repository policy or isolation mode.
+    if (values.port === undefined) {
+      const priorPort = parsePort(prior.PORT)
+      if (priorPort !== null) values.port = priorPort
+    }
+    if (!values.publicUrl && prior.PUBLIC_BASE_URL) values.publicUrl = prior.PUBLIC_BASE_URL
+    if (!values.repos && prior.ALLOWED_REPOS) values.repos = prior.ALLOWED_REPOS
+    const priorFullAccess = prior.EXEC_BACKEND === 'local' && prior.ALLOW_UNSANDBOXED_EXEC === '1'
+    interactiveInspection = await collectInteractive(values, layout, prior, priorFullAccess, explicitSandboxed, isDarwin, output)
+  }
+  const { port, publicUrl, repos } = validateSetupValues(values, nonInteractive)
   const installService = values.installService && (process.platform === 'linux' || isDarwin)
   if (values.installService && !installService) {
     throw new CliError(
@@ -742,6 +754,14 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
     existingEnvValues.EXEC_BACKEND === 'local' && existingEnvValues.ALLOW_UNSANDBOXED_EXEC === '1'
   if (isDarwin && installService) validateLaunchAgentSetup(values.fullAccess, publicUrl)
   const fullAccess = values.fullAccess ?? existingFullAccess
+  if (!fullAccess) validateSandboxedRuntimeConfig(existingEnvValues)
+  const desired = desiredEnv(layout, { port, publicUrl, repos }, fullAccess, values.runtimeSelection, existingEnvValues)
+  const removeKeys = fullAccess ? [] : ['ALLOW_UNSANDBOXED_EXEC']
+  const previousDefault = (existingEnvValues.RUNTIME_PROVIDER ?? 'native').trim().toLowerCase()
+  if (values.runtimeSelection?.provider === 'native' && previousDefault !== 'native') removeKeys.push('RUNTIME_INSTALL_PATH')
+  const merged = mergeEnvText(existingEnvText, desired, removeKeys)
+  if (!fullAccess) validateSandboxedRuntimeConfig(parseEnvText(merged.text))
+
   if (values.clientName) {
     validateClientName(values.clientName)
     if (!values.clientRedirect) throw new CliError('--client-name requires --client-redirect.')
@@ -900,6 +920,10 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
       throw new CliError('Setup cancelled.', 'Re-run when ready; no changes were made.')
     }
   }
+  if (values.httpsStep) {
+    const endpoint = await applyConfigureHttpsStep(values.httpsStep, { output })
+    if (endpoint.status === 'failed') throw new CliError(endpoint.error)
+  }
   const serviceUser = installService && !isDarwin
     ? await ensureServiceUser(SERVICE_USER)
     : (() => {
@@ -931,8 +955,6 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
   if (credential.token) {
     record('github-token', await writeManagedFile(layout.githubTokenFile, `${credential.token}\n`, { mode: 0o600, ...rootOwner }))
   }
-  const desired = desiredEnv(layout, { port, publicUrl, repos }, fullAccess, values.runtimeSelection, existingEnvValues)
-  const merged = mergeEnvText(existingEnvText, desired, fullAccess ? [] : ['ALLOW_UNSANDBOXED_EXEC'])
   record('env', await writeManagedFile(layout.envFile, merged.text, { mode: 0o600, ...rootOwner }))
   if (merged.changedKeys.length > 0) {
     output.note(`updated isolated.env keys: ${merged.changedKeys.join(', ')} (EXEC_BACKEND=${fullAccess ? 'local' : 'sandbox'})`)
@@ -1060,6 +1082,8 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
     geminiConnect = await connectGemini({
       layout,
       output,
+      redirectUri: values.geminiRedirect,
+      clientId: values.geminiClientId,
       outFile: values.clientOut,
     })
   }
@@ -1137,8 +1161,8 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
 
     output.line('')
     output.line(`MCP URL:         ${mcpUrl}`)
-    if (geminiConnect && (geminiConnect.configFile || geminiConnect.secretFile)) {
-      output.line(`Private config:  ${geminiConnect.configFile ?? geminiConnect.secretFile} (mode 0600)`)
+    if (geminiConnect?.secretFile) {
+      output.line(`Secret file:     ${geminiConnect.secretFile} (mode 0600)`)
       output.line(`Client ID:       ${geminiConnect.clientId}`)
     } else if (client) {
       output.line(`Client ID:       ${client.clientId}`)

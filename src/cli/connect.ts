@@ -1,4 +1,4 @@
-import fs from 'node:fs'
+import crypto from 'node:crypto'
 import path from 'node:path'
 import { validManualRedirect } from '../auth/client-registry.js'
 import type { RuntimeProviderId } from '../runtime/provider.js'
@@ -8,8 +8,7 @@ import {
   createClient,
   findClientSecret,
   listRegisteredClients,
-  renderClientExport,
-  revokeRegisteredClient,
+  rotateRegisteredClient,
   type RegisteredClientInfo,
 } from './client.js'
 import { LAYOUT_FLAGS, layoutFromFlags } from './flags.js'
@@ -21,8 +20,6 @@ import {
   CliError,
   Prompter,
   createOutput,
-  isRoot,
-  writeManagedFile,
   type Output,
 } from './util.js'
 
@@ -37,7 +34,8 @@ export function connectHelp(): string {
     '',
     'Options:',
     '  --runtime <provider>  target a specific enabled runtime endpoint (native|pi|codex|dsh)',
-    '  --rotate              revoke the existing Gemini client and issue fresh credentials',
+    '  --rotate              rotate the selected Gemini secret in place (requires reconnecting)',
+    '  --client-id ID        select a specific registered Gemini client',
     '  --redirect-uri URI    override the default Gemini OAuth callback URI',
     '  --out FILE            absolute path for the 0600 private credential file',
     '  --verify              run live public endpoint verification (/healthz, OAuth, /mcp 401)',
@@ -57,7 +55,6 @@ export interface ConnectGeminiResult {
   runtime: RuntimeProviderId | null
   enabledRuntimes: RuntimeProviderId[]
   secretFile: string | null
-  configFile: string | null
   serviceHealthy: boolean
   endpointConfigured: boolean
   endpointVerification?: PublicEndpointVerification
@@ -68,6 +65,7 @@ export interface ConnectGeminiOptions {
   output: Output
   runtime?: string
   rotate?: boolean
+  clientId?: string
   redirectUri?: string
   outFile?: string
   verifyEndpoint?: boolean
@@ -77,12 +75,13 @@ export interface ConnectGeminiOptions {
   fetchHealthFn?: typeof fetchHealth
 }
 
+export function isGeminiClient(client: Pick<RegisteredClientInfo, 'clientName' | 'redirectUri'>): boolean {
+  return client.clientName.trim().toLowerCase() === 'gemini' || client.redirectUri === CLIENT_PRESETS.gemini.redirectUri
+}
+
 export function findExistingGeminiClient(clients: readonly RegisteredClientInfo[]): RegisteredClientInfo | null {
-  const geminiRedirect = CLIENT_PRESETS.gemini.redirectUri
-  const byRedirect = clients.find((c) => c.redirectUri === geminiRedirect)
-  if (byRedirect) return byRedirect
-  const byName = clients.find((c) => c.clientName.trim().toLowerCase() === 'gemini')
-  return byName ?? null
+  const candidates = clients.filter(isGeminiClient)
+  return candidates.length === 1 ? candidates[0]! : null
 }
 
 function parseRuntimeOption(raw: string | undefined): RuntimeProviderId | null {
@@ -97,40 +96,8 @@ function parseRuntimeOption(raw: string | undefined): RuntimeProviderId | null {
   )
 }
 
-async function writePrivateGeminiConfig(
-  layout: Layout,
-  params: {
-    clientId: string
-    clientName: string
-    redirectUri: string
-    clientSecret: string
-    mcpUrl: string
-  },
-): Promise<string> {
-  const configPath = path.join(layout.clientSecretsDir, 'gemini-mcp.json')
-  const rendered = renderClientExport({
-    clientId: params.clientId,
-    clientName: params.clientName,
-    redirectUri: params.redirectUri,
-    clientSecret: params.clientSecret,
-    endpoint: params.mcpUrl,
-    format: 'gemini',
-  })
-  const owner = isRoot() ? { uid: 0, gid: 0 } : {}
-  await writeManagedFile(configPath, rendered, { mode: 0o600, ...owner })
-  return configPath
-}
-
-function nextSecretPathForRotation(layout: Layout, preferred?: string): string {
-  const base = preferred ? path.resolve(preferred) : path.join(layout.clientSecretsDir, 'gemini.json')
-  if (!fs.existsSync(base)) return base
-  const ext = path.extname(base) || '.json'
-  const stem = base.slice(0, base.length - ext.length)
-  for (let i = 1; i <= 99; i += 1) {
-    const candidate = `${stem}-${i}${ext}`
-    if (!fs.existsSync(candidate)) return candidate
-  }
-  return `${stem}-${Date.now()}${ext}`
+function newSecretPath(layout: Layout, preferred?: string): string {
+  return preferred ?? path.join(layout.clientSecretsDir, `gemini-${crypto.randomBytes(12).toString('hex')}.json`)
 }
 
 /**
@@ -152,12 +119,23 @@ export async function connectGemini(options: ConnectGeminiOptions): Promise<Conn
     )
   }
 
-  const redirectUri = options.redirectUri ?? CLIENT_PRESETS.gemini.redirectUri
+  if (options.outFile !== undefined && !path.isAbsolute(options.outFile)) {
+    throw new CliError('--out must be an absolute path.')
+  }
+  const candidates = (await listRegisteredClients(layout)).filter(isGeminiClient)
+  if (!options.clientId && candidates.length > 1) {
+    throw new CliError('Multiple Gemini OAuth clients are registered.', 'Pass the intended --client-id from "rcm client list".')
+  }
+  const existing = options.clientId ? candidates.find(client => client.clientId === options.clientId) : candidates[0]
+  if (!existing && (options.clientId || options.rotate)) {
+    throw new CliError('No matching Gemini OAuth client to reuse or rotate.', 'Run "rcm client list", or "rcm connect" to register a fresh client.')
+  }
+  const redirectUri = options.redirectUri ?? existing?.redirectUri ?? CLIENT_PRESETS.gemini.redirectUri
   if (!validManualRedirect(redirectUri)) {
-    throw new CliError(
-      `Invalid redirect URI "${redirectUri}".`,
-      'Use an exact HTTPS callback or an explicit-port HTTP loopback callback without fragments or query parameters.',
-    )
+    throw new CliError('Invalid redirect URI.', 'Use an exact HTTPS or explicit-port HTTP loopback callback.')
+  }
+  if (existing && redirectUri !== existing.redirectUri && !options.rotate) {
+    throw new CliError('Changing the registered redirect URI requires --rotate.', 'Use the exact callback displayed by the client.')
   }
 
   const endpointConfigured = Boolean(env.publicBaseUrl)
@@ -180,146 +158,47 @@ export async function connectGemini(options: ConnectGeminiOptions): Promise<Conn
     }
   }
 
-  const clients = await listRegisteredClients(layout)
-  const existing = findExistingGeminiClient(clients)
-  const defaultSecretPath = options.outFile
-    ? path.resolve(options.outFile)
-    : path.join(layout.clientSecretsDir, 'gemini.json')
-
   let status: ConnectGeminiStatus
   let clientId: string
   let clientName: string
-  let resolvedRedirectUri: string
-  let secretFile: string | null = null
-  let configFile: string | null = null
+  let secretFile: string | null
 
-  if (existing && !options.rotate) {
-    const recovered = findClientSecret(layout, existing.clientId, [defaultSecretPath])
-    if (recovered) {
-      status = 'reused'
-      clientId = existing.clientId
-      clientName = existing.clientName
-      resolvedRedirectUri = existing.redirectUri
-      secretFile = recovered.secretFile
-      try {
-        configFile = await writePrivateGeminiConfig(layout, {
-          clientId,
-          clientName,
-          redirectUri: resolvedRedirectUri,
-          clientSecret: recovered.clientSecret,
-          mcpUrl,
-        })
-      } catch {
-        configFile = recovered.secretFile
-      }
+  if (existing) {
+    clientId = existing.clientId
+    clientName = existing.clientName
+    if (options.rotate) {
+      const confirmed = options.assumeYes || (await options.prompter?.askYesNo(
+        `Rotate credentials for ${clientId}? Existing OAuth sessions will expire immediately; workspaces stay attached to this ID.`,
+        false,
+      ))
+      if (!confirmed) throw new CliError('Credential rotation was not confirmed.', 'Use --rotate --yes only if you are ready to reconnect.')
+      secretFile = newSecretPath(layout, options.outFile)
+      await rotateRegisteredClient(layout, clientId, redirectUri, secretFile)
+      status = 'rotated'
     } else {
-      // Secret file is missing or unreadable: be honest, never pretend to export it.
-      let shouldRotate = false
-      if (options.assumeYes) {
-        shouldRotate = true
-      } else if (options.prompter) {
-        output.warn(`Existing Gemini OAuth client "${existing.clientId}" is registered, but its private secret file is not recoverable (only a hash is stored on the server).`)
-        shouldRotate = await options.prompter.askYesNo(
-          'Revoke the old Gemini client and register a new one with fresh credentials?',
-          false,
-        )
-      }
-
-      if (shouldRotate) {
-        await revokeRegisteredClient(layout, existing.clientId)
-        const targetOut = nextSecretPathForRotation(layout, options.outFile)
-        const created = await createClient({
-          layout,
-          name: CLIENT_PRESETS.gemini.label,
-          redirectUri,
-          outFile: targetOut,
-          output,
-        })
-        status = 'rotated'
-        clientId = created.clientId
-        clientName = created.clientName
-        resolvedRedirectUri = created.redirectUri
-        secretFile = created.secretFile
-        configFile = await writePrivateGeminiConfig(layout, {
-          clientId,
-          clientName,
-          redirectUri: resolvedRedirectUri,
-          clientSecret: created.secret,
-          mcpUrl,
-        })
-      } else {
-        status = 'existing-secret-missing'
-        clientId = existing.clientId
-        clientName = existing.clientName
-        resolvedRedirectUri = existing.redirectUri
-        secretFile = null
-        configFile = null
-      }
+      secretFile = await findClientSecret(layout, clientId, options.outFile ? [options.outFile] : [])
+      status = secretFile ? 'reused' : 'existing-secret-missing'
     }
-  } else if (existing && options.rotate) {
-    await revokeRegisteredClient(layout, existing.clientId)
-    // Remove stale default secret file only if it belonged to the revoked client
-    const oldMatch = findClientSecret(layout, existing.clientId, [defaultSecretPath])
-    if (oldMatch) {
-      try {
-        fs.rmSync(oldMatch.secretFile, { force: true })
-      } catch {
-        // ignore if unable to delete; nextSecretPathForRotation will pick a fresh filename
-      }
-    }
-    const targetOut = nextSecretPathForRotation(layout, options.outFile)
-    const created = await createClient({
-      layout,
-      name: CLIENT_PRESETS.gemini.label,
-      redirectUri,
-      outFile: targetOut,
-      output,
-    })
-    status = 'rotated'
-    clientId = created.clientId
-    clientName = created.clientName
-    resolvedRedirectUri = created.redirectUri
-    secretFile = created.secretFile
-    configFile = await writePrivateGeminiConfig(layout, {
-      clientId,
-      clientName,
-      redirectUri: resolvedRedirectUri,
-      clientSecret: created.secret,
-      mcpUrl,
-    })
   } else {
-    const targetOut = nextSecretPathForRotation(layout, options.outFile)
     const created = await createClient({
-      layout,
-      name: CLIENT_PRESETS.gemini.label,
-      redirectUri,
-      outFile: targetOut,
-      output,
+      layout, name: CLIENT_PRESETS.gemini.label, redirectUri,
+      outFile: newSecretPath(layout, options.outFile), output,
     })
     status = 'created'
     clientId = created.clientId
     clientName = created.clientName
-    resolvedRedirectUri = created.redirectUri
     secretFile = created.secretFile
-    configFile = await writePrivateGeminiConfig(layout, {
-      clientId,
-      clientName,
-      redirectUri: resolvedRedirectUri,
-      clientSecret: created.secret,
-      mcpUrl,
-    })
   }
 
   return {
     status,
     clientId,
     clientName,
-    redirectUri: resolvedRedirectUri,
+    redirectUri,
     mcpUrl,
     runtime: requestedRuntime,
     enabledRuntimes,
     secretFile,
-    configFile,
     serviceHealthy,
     endpointConfigured,
     ...(endpointVerification ? { endpointVerification } : {}),
@@ -330,7 +209,7 @@ export function renderConnectSummary(result: ConnectGeminiResult, output: Output
   if (result.status === 'created') {
     output.line(`✓ Registered Gemini OAuth client (${result.clientId})`)
   } else if (result.status === 'rotated') {
-    output.line(`✓ Rotated Gemini OAuth client (${result.clientId})`)
+    output.line(`✓ Rotated the secret for Gemini OAuth client (${result.clientId}); reconnect with the new secret.`)
   } else if (result.status === 'reused') {
     output.line(`✓ Reusing existing Gemini OAuth client (${result.clientId})`)
   } else {
@@ -356,14 +235,11 @@ export function renderConnectSummary(result: ConnectGeminiResult, output: Output
     if (result.secretFile) {
       output.line(`  Secret file:      ${result.secretFile} (mode 0600)`)
     }
-    if (result.configFile && result.configFile !== result.secretFile) {
-      output.line(`  Private config:   ${result.configFile} (mode 0600)`)
-    }
     output.line('')
     output.line('Connect in Gemini App:')
     output.line('  1. Open Gemini App -> Apps / Connected MCP servers -> Add custom MCP server')
     output.line(`  2. Enter MCP URL: ${result.mcpUrl}`)
-    output.line(`  3. Enter OAuth Client ID and Client Secret from ${result.secretFile ?? result.configFile ?? 'your private 0600 file'}`)
+    output.line(`  3. Enter OAuth Client ID and Client Secret from ${result.secretFile ?? 'your private 0600 file'}`)
     output.line('  4. Complete the browser OAuth approval flow')
   }
 
@@ -390,6 +266,7 @@ export async function runConnect(argv: readonly string[]): Promise<number> {
     ...LAYOUT_FLAGS,
     runtime: 'string',
     rotate: 'boolean',
+    'client-id': 'string',
     'redirect-uri': 'string',
     out: 'string',
     verify: 'boolean',
@@ -410,7 +287,7 @@ export async function runConnect(argv: readonly string[]): Promise<number> {
   const assumeYes = booleanFlag(parsed.flags, 'yes')
 
   let prompter: Prompter | undefined
-  if (!json && !assumeYes && !rotate && process.stdin.isTTY) {
+  if (!json && !assumeYes && rotate && process.stdin.isTTY) {
     prompter = new Prompter()
   }
 
@@ -420,6 +297,7 @@ export async function runConnect(argv: readonly string[]): Promise<number> {
       output,
       runtime: stringFlag(parsed.flags, 'runtime'),
       rotate,
+      clientId: stringFlag(parsed.flags, 'client-id'),
       redirectUri: stringFlag(parsed.flags, 'redirect-uri'),
       outFile: stringFlag(parsed.flags, 'out'),
       verifyEndpoint: booleanFlag(parsed.flags, 'verify'),
@@ -427,9 +305,10 @@ export async function runConnect(argv: readonly string[]): Promise<number> {
       prompter,
     })
 
+    const ok = result.status !== 'existing-secret-missing' && result.endpointVerification?.ok !== false
     if (json) {
       output.jsonOut({
-        ok: result.status !== 'existing-secret-missing',
+        ok,
         status: result.status,
         client_id: result.clientId,
         client_name: result.clientName,
@@ -438,16 +317,14 @@ export async function runConnect(argv: readonly string[]): Promise<number> {
         runtime: result.runtime,
         enabled_runtimes: result.enabledRuntimes,
         secret_file: result.secretFile,
-        config_file: result.configFile,
         service_healthy: result.serviceHealthy,
         endpoint_configured: result.endpointConfigured,
         ...(result.endpointVerification ? { endpoint_verification: result.endpointVerification } : {}),
       })
-      return result.status === 'existing-secret-missing' ? 1 : 0
+    } else {
+      renderConnectSummary(result, output)
     }
-
-    renderConnectSummary(result, output)
-    return 0
+    return ok ? 0 : 1
   } finally {
     prompter?.close()
   }

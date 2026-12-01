@@ -1,3 +1,4 @@
+import fs from 'node:fs'
 import net from 'node:net'
 import path from 'node:path'
 import { detectDistro, formatInstallHint, type DependencyKey, type DistroInfo } from './deps.js'
@@ -5,28 +6,31 @@ import { getLaunchdStatus, LAUNCHD_LABEL } from './launchd.js'
 import { SERVICE_USER, type Layout } from './layout.js'
 import {
   detectToolchain,
-  findExecutable,
   lookupUser,
   nodeVersionOk,
   probeSandbox,
   REQUIRED_BWRAP,
   REQUIRED_GIT,
-  REQUIRED_NODE,
   type SandboxProbe,
   type Toolchain,
 } from './probe.js'
-import { PROVIDER_PATH_ENV_KEY, resolveProviderInstallPath } from './runtime.js'
+import { PROVIDER_PATH_ENV_KEY, resolveEnabledRuntimeProviders, resolveProviderInstallPath } from './runtime.js'
 import {
+  detectSudoUser,
   fetchHealth,
   isServiceRunning,
   loadServerEnv,
+  probeGhCliAuth,
+  readExplicitGithubToken,
   systemctlShow,
   validateAllowedRepos,
+  type GhAuthProbe,
   type ServerEnv,
 } from './serverenv.js'
 import {
   CliError,
   httpRequest,
+  isExecutableFile,
   isRoot,
   parseVersion,
   readFileSyncOrNull,
@@ -43,7 +47,7 @@ import {
   type RuntimeProviderId,
   type RuntimeToolMode,
 } from '../runtime/provider.js'
-import { detectInstalledRuntimes, probeRuntimeProvider } from '../runtime/registry.js'
+export { detectSudoUser, probeGhCliAuth, type GhAuthProbe } from './serverenv.js'
 
 export const SETUP_STEP_TITLES = [
   'Check environment',
@@ -278,13 +282,6 @@ export function formatEnvironmentLines(inspection: EnvironmentInspection): strin
 // Step 2: Connect GitHub (sudo-aware gh detection, hidden token input, API check)
 // ---------------------------------------------------------------------------
 
-export interface GhAuthProbe {
-  available: boolean
-  loggedIn: boolean
-  token: string | null
-  asUser: string | null
-}
-
 export interface GithubDiscovery {
   explicitFile: { path: string; token: string } | null
   stored: { path: string; token: string } | null
@@ -299,60 +296,6 @@ export interface GithubVerificationResult {
   status: 'valid' | 'invalid' | 'unreachable'
   login?: string
   reason?: string
-}
-
-const VALID_UNIX_USERNAME = /^[a-z_][a-z0-9_-]*[$]?$/i
-
-/** Return the invoking non-root username when running under sudo. */
-export function detectSudoUser(
-  env: NodeJS.ProcessEnv = process.env,
-  isRootFn: () => boolean = isRoot,
-): string | null {
-  if (!isRootFn()) return null
-  const candidate = env.SUDO_USER?.trim()
-  if (!candidate || candidate === 'root') return null
-  if (!VALID_UNIX_USERNAME.test(candidate)) return null
-  return candidate
-}
-
-/** Probe GitHub CLI auth token, optionally under a specific Unix user (e.g. SUDO_USER). */
-export async function probeGhCliAuth(options: {
-  asUser?: string | null
-  runFn?: typeof run
-  ghPath?: string | null
-  isRootFn?: () => boolean
-  runuserPath?: string | null
-} = {}): Promise<GhAuthProbe> {
-  const gh = options.ghPath !== undefined ? options.ghPath : findExecutable(['gh', '/usr/bin/gh', '/usr/local/bin/gh'])
-  if (!gh) {
-    return { available: false, loggedIn: false, token: null, asUser: options.asUser ?? null }
-  }
-  const runFn = options.runFn ?? run
-  const isRootFn = options.isRootFn ?? isRoot
-  const asUser = options.asUser ?? null
-
-  let command = gh
-  let args: string[] = ['auth', 'token']
-  if (asUser && isRootFn()) {
-    const runuser = options.runuserPath !== undefined
-      ? options.runuserPath
-      : findExecutable(['runuser', '/usr/sbin/runuser', '/sbin/runuser'])
-    if (!runuser) {
-      return { available: true, loggedIn: false, token: null, asUser }
-    }
-    command = runuser
-    args = ['-u', asUser, '--', gh, 'auth', 'token']
-  }
-
-  const result = await runFn(command, args, {
-    timeoutMs: 10_000,
-    env: { ...process.env, GH_PROMPT_DISABLED: '1' },
-  })
-  const token = result.stdout.trim()
-  if (result.code === 0 && token && !/\s/.test(token)) {
-    return { available: true, loggedIn: true, token, asUser }
-  }
-  return { available: true, loggedIn: false, token: null, asUser }
 }
 
 export async function discoverGithubCredentials(
@@ -370,15 +313,16 @@ export async function discoverGithubCredentials(
   const isRootFn = options.isRootFn ?? isRoot
   const sudoUser = detectSudoUser(env, isRootFn)
 
-  let explicitFile: { path: string; token: string } | null = null
-  if (options.explicitFile) {
-    const resolved = path.resolve(options.explicitFile)
-    const raw = readFileSyncOrNull(resolved)
-    if (raw === null) throw new CliError(`Cannot read --github-token-file ${resolved}.`)
-    const token = raw.trim()
-    if (!token) throw new CliError(`--github-token-file ${resolved} is empty.`)
-    if (/\s/.test(token)) throw new CliError(`--github-token-file ${resolved} contains whitespace; use a single-line token.`)
-    explicitFile = { path: resolved, token }
+  if (options.explicitFile !== undefined) {
+    return {
+      explicitFile: readExplicitGithubToken(options.explicitFile),
+      stored: null,
+      envToken: null,
+      ghAvailable: false,
+      ghCurrent: { available: false, loggedIn: false, token: null, asUser: null },
+      ghSudoUser: null,
+      sudoUser,
+    }
   }
 
   let stored: { path: string; token: string } | null = null
@@ -393,29 +337,15 @@ export async function discoverGithubCredentials(
   const envTokenRaw = env.GITHUB_TOKEN?.trim()
   const envToken = envTokenRaw && !/\s/.test(envTokenRaw) ? envTokenRaw : null
 
-  const ghPath = options.ghPath !== undefined ? options.ghPath : findExecutable(['gh', '/usr/bin/gh', '/usr/local/bin/gh'])
-  const ghCurrent = await probeGhCliAuth({
-    asUser: null,
-    runFn: options.runFn,
-    ghPath,
-    isRootFn,
-    runuserPath: options.runuserPath,
-  })
-  const ghSudoUser = sudoUser
-    ? await probeGhCliAuth({
-        asUser: sudoUser,
-        runFn: options.runFn,
-        ghPath,
-        isRootFn,
-        runuserPath: options.runuserPath,
-      })
-    : null
+  const probeOptions = { env, runFn: options.runFn, ghPath: options.ghPath, isRootFn, runuserPath: options.runuserPath }
+  const ghCurrent = await probeGhCliAuth(probeOptions)
+  const ghSudoUser = sudoUser ? await probeGhCliAuth({ ...probeOptions, asUser: sudoUser }) : null
 
   return {
-    explicitFile,
+    explicitFile: null,
     stored,
     envToken,
-    ghAvailable: ghPath !== null,
+    ghAvailable: ghCurrent.available || (ghSudoUser?.available ?? false),
     ghCurrent,
     ghSudoUser,
     sudoUser,
@@ -627,7 +557,7 @@ export async function runConnectGithubStep(options: {
 }
 
 // ---------------------------------------------------------------------------
-// Step 3: Select coding runtime (real probes + strict isolation matrix)
+// Step 3: Select coding runtime (filesystem discovery + strict isolation matrix)
 // ---------------------------------------------------------------------------
 
 export interface RuntimeChoice {
@@ -649,6 +579,67 @@ const RUNTIME_LABELS: Record<RuntimeProviderId, string> = {
 }
 
 const RUNTIME_ORDER: readonly RuntimeProviderId[] = ['native', 'pi', 'codex', 'dsh']
+const PI_PACKAGES = ['@earendil-works/pi-coding-agent', '@mariozechner/pi-coding-agent']
+
+function isRegularFile(target: string): boolean {
+  return fs.statSync(target, { throwIfNoEntry: false })?.isFile() ?? false
+}
+
+/** Inspect filesystem shape only: never import a Pi entry or launch Codex or DSH. */
+export function inspectRuntimeInstallPath(id: Exclude<RuntimeProviderId, 'native'>, target: string): boolean {
+  if (!path.isAbsolute(target) || target.trim() !== target || /[\r\n\0]/.test(target)) return false
+  try {
+    if (id === 'pi') {
+      if (isRegularFile(target)) return true
+      return isRegularFile(path.join(target, 'package.json')) ||
+        PI_PACKAGES.some((pkg) => isRegularFile(path.join(target, 'node_modules', pkg, 'package.json')))
+    }
+    return isRegularFile(target) && (/\.[cm]?js$/.test(target) || isExecutableFile(target))
+  } catch {
+    return false
+  }
+}
+
+function discoverRuntimeInstallPath(id: Exclude<RuntimeProviderId, 'native'>, values: Record<string, string>): string | null {
+  const configured = resolveProviderInstallPath(id, values) || (id === 'dsh' ? process.env.DSH_INSTALL_PATH?.trim() : '')
+  if (configured) return inspectRuntimeInstallPath(id, configured) ? configured : null
+  if (id === 'dsh') return null // `dsh` itself is not the coding bridge launcher.
+  const fromPath = which(id, { env: process.env })
+  if (id === 'codex') {
+    return fromPath && inspectRuntimeInstallPath(id, fromPath) ? fromPath : null
+  }
+
+  if (fromPath && path.isAbsolute(fromPath)) {
+    try {
+      let current = path.dirname(fs.realpathSync(fromPath))
+      for (let depth = 0; depth < 4; depth += 1, current = path.dirname(current)) {
+        if (isRegularFile(path.join(current, 'package.json'))) return current
+      }
+    } catch {
+      // Fall back to standard global package locations.
+    }
+  }
+  for (const root of ['/usr/local/lib/node_modules', '/usr/lib/node_modules']) {
+    for (const pkg of PI_PACKAGES) {
+      const candidate = path.join(root, pkg)
+      if (inspectRuntimeInstallPath(id, candidate)) return candidate
+    }
+  }
+  return null
+}
+
+function unverifiedRuntimeProbe(id: Exclude<RuntimeProviderId, 'native'>, installPath: string | null): RuntimeProbe {
+  return {
+    id,
+    available: installPath !== null,
+    status: installPath ? 'experimental' : 'unavailable',
+    version: null,
+    installPath,
+    supportedModes: ['native'],
+    isolationModes: ['development', 'full-access'],
+    warnings: [],
+  }
+}
 
 export function evaluateRuntimeChoices(options: {
   probes: readonly RuntimeProbe[]
@@ -704,7 +695,7 @@ export function evaluateRuntimeChoices(options: {
     } else if (!matrix.allowed) {
       statusText = 'Unavailable in current sandbox mode'
     } else {
-      statusText = probe.version ? `Detected v${probe.version}` : 'Detected'
+      statusText = probe.version ? `Detected v${probe.version}` : 'Path found (not verified)'
     }
 
     return {
@@ -738,7 +729,7 @@ export async function runSelectRuntimeStep(options: {
   existingEnvValues?: Record<string, string>
   explicitSandboxedFlag?: boolean
   probes?: readonly RuntimeProbe[]
-  probeProvider?: typeof probeRuntimeProvider
+  inspectPath?: typeof inspectRuntimeInstallPath
 }): Promise<SelectRuntimeStepResult> {
   const { prompter, output } = options
   const existingValues = options.existingEnvValues ?? {}
@@ -748,25 +739,18 @@ export async function runSelectRuntimeStep(options: {
       ? existingProviderRaw
       : 'native'
 
-  const probes = options.probes ?? (await detectInstalledRuntimes({
-    piPath: resolveProviderInstallPath('pi', existingValues) || undefined,
-    codexPath: resolveProviderInstallPath('codex', existingValues) || undefined,
-    dshPath: resolveProviderInstallPath('dsh', existingValues) || undefined,
-  }))
-  const probeOne = options.probeProvider ?? probeRuntimeProvider
-
-  let currentFullAccess = options.fullAccess
-  let currentExecBackend = options.execBackend
-  let switchedToFullAccess = false
+  const probes = options.probes ?? (['pi', 'codex', 'dsh'] as const).map((id) =>
+    unverifiedRuntimeProbe(id, discoverRuntimeInstallPath(id, existingValues)),
+  )
+  const inspectPath = options.inspectPath ?? inspectRuntimeInstallPath
+  const evaluated = evaluateRuntimeChoices({
+    probes,
+    deploymentProfile: options.deploymentProfile,
+    execBackend: options.execBackend,
+    fullAccess: options.fullAccess,
+  })
 
   while (true) {
-    const evaluated = evaluateRuntimeChoices({
-      probes,
-      deploymentProfile: options.deploymentProfile,
-      execBackend: currentExecBackend,
-      fullAccess: currentFullAccess,
-    })
-
     const promptChoices: PromptChoice<RuntimeProviderId>[] = evaluated.map((c) => ({
       value: c.id,
       label: c.label.padEnd(8),
@@ -791,11 +775,13 @@ export async function runSelectRuntimeStep(options: {
         mode: 'compatible',
         installPath: null,
         enabledProviders: ['native'],
-        fullAccess: currentFullAccess,
-        switchedToFullAccess,
+        fullAccess: options.fullAccess,
+        switchedToFullAccess: false,
       }
     }
 
+    // Candidate-local consent: a return to the chooser discards it, no matter why.
+    let switchedToFullAccess = false
     // External harness: check isolation first — NEVER silently downgrade to full-access.
     if (!picked.compatibleInCurrentMode && picked.requiresFullAccess) {
       output.warn(`${picked.label} cannot run in bubblewrap sandbox mode.`)
@@ -814,42 +800,26 @@ export async function runSelectRuntimeStep(options: {
         output.line('Keeping sandboxed mode; choose Native or another compatible runtime.')
         continue
       }
-      currentFullAccess = true
-      currentExecBackend = 'local'
       switchedToFullAccess = true
     }
+    const currentFullAccess = options.fullAccess || switchedToFullAccess
+    const currentExecBackend = switchedToFullAccess ? 'local' : options.execBackend
 
-    // Resolve install path if not auto-detected
+    // Resolve install path if not auto-detected.
     let resolvedPath = picked.installPath
     if (!picked.probe.available || !resolvedPath) {
       output.line(`${picked.label} was not automatically detected.`)
       const manualPath = await prompter.ask(`Absolute path to ${picked.label} SDK/binary (leave empty to pick another runtime)`, '')
-      if (!manualPath) {
-        if (switchedToFullAccess && !options.fullAccess) {
-          // Revert uncommitted full-access switch if user goes back
-          currentFullAccess = options.fullAccess
-          currentExecBackend = options.execBackend
-          switchedToFullAccess = false
-        }
-        continue
-      }
+      if (!manualPath) continue
       if (!path.isAbsolute(manualPath)) {
         output.warn(`Path must be absolute, got "${manualPath}".`)
         continue
       }
-      const reProbe = await probeOne(picked.id, {
-        installPath: manualPath,
-        config: {
-          execBackend: currentExecBackend,
-          deploymentProfile: options.deploymentProfile,
-          maxJobTimeoutMs: 120_000,
-        },
-      })
-      if (!reProbe.available) {
-        output.warn(reProbe.reason ?? `${picked.label} is not available at "${manualPath}".`)
+      if (!inspectPath(picked.id, manualPath)) {
+        output.warn(`${picked.label} installation not found at "${manualPath}".`)
         continue
       }
-      resolvedPath = reProbe.installPath ?? manualPath
+      resolvedPath = manualPath
     }
 
     // Final matrix check before accepting
@@ -866,7 +836,8 @@ export async function runSelectRuntimeStep(options: {
       continue
     }
 
-    output.line(`✓ Coding runtime: ${picked.label} (${resolvedPath})`)
+    output.line(`✓ Coding runtime selected: ${picked.label} (${resolvedPath})`)
+    output.line('  Setup checks installation paths only; the service verifies runtime readiness when it starts.')
     return {
       provider: picked.id,
       mode: 'native',
@@ -878,12 +849,27 @@ export async function runSelectRuntimeStep(options: {
   }
 }
 
-export function runtimeEnvOverrides(selection: SelectRuntimeStepResult | null): Record<string, string> {
-  if (!selection || selection.provider === 'native') return {}
-  const overrides: Record<string, string> = {
-    RUNTIME_PROVIDER: selection.provider,
-    RUNTIME_TOOL_MODE: selection.mode,
-    ENABLED_RUNTIME_PROVIDERS: selection.enabledProviders.join(','),
+/** Change the default without dropping providers that existing workspaces may use. */
+export function runtimeEnvOverrides(
+  selection: SelectRuntimeStepResult | null,
+  priorEnv: Record<string, string> = {},
+): Record<string, string> {
+  if (!selection) return {}
+  const previousDefault = (priorEnv.RUNTIME_PROVIDER ?? 'native').trim().toLowerCase()
+  const enabled = resolveEnabledRuntimeProviders(priorEnv)
+  const overrides: Record<string, string> = {}
+  if (selection.provider !== 'native' || previousDefault !== 'native' || priorEnv.RUNTIME_TOOL_MODE !== undefined) {
+    overrides.RUNTIME_PROVIDER = selection.provider
+    overrides.RUNTIME_TOOL_MODE = selection.mode
+  }
+  if (selection.provider !== 'native' || enabled.some((id) => id !== 'native')) {
+    overrides.ENABLED_RUNTIME_PROVIDERS = [...new Set(['native', ...enabled, ...selection.enabledProviders])].join(',')
+  }
+  const oldDefault = enabled.find((id) => id === previousDefault)
+  if (oldDefault && oldDefault !== 'native' && oldDefault !== selection.provider) {
+    const key = PROVIDER_PATH_ENV_KEY[oldDefault]!
+    // Save a legacy path before changing the default it was associated with.
+    if (!priorEnv[key]?.trim() && priorEnv.RUNTIME_INSTALL_PATH?.trim()) overrides[key] = priorEnv.RUNTIME_INSTALL_PATH.trim()
   }
   if (selection.installPath) {
     overrides.RUNTIME_INSTALL_PATH = selection.installPath

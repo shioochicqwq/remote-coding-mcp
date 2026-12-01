@@ -1,16 +1,19 @@
+import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { formatInstallHint } from './deps.js'
 import type { Layout } from './layout.js'
+import { lookupUser } from './probe.js'
 import { normalizeDomain, renderCaddyConfig, renderCloudflaredConfig } from './proxy.js'
-import { isLoopbackHostname, parseHealthBody, validatePublicUrl, type HealthInfo } from './serverenv.js'
+import { isLoopbackHostname, parseHealthBody, trustedRootExecutable, validatePublicUrl, type HealthInfo } from './serverenv.js'
 import {
   CliError,
   describeHttpError,
+  errorMessage,
   firstLine,
   httpRequest,
-  readFileSyncOrNull,
+  isRoot,
   run,
   statOrNull,
   which,
@@ -184,11 +187,12 @@ export async function verifyPublicEndpoint(
       let detail = 'Valid OAuth protected resource metadata'
       try {
         const parsed = JSON.parse(res.body) as Record<string, unknown>
-        if (typeof parsed.resource === 'string' && Array.isArray(parsed.authorization_servers) && parsed.authorization_servers.length > 0) {
+        if (parsed.resource === `${origin}/mcp` && Array.isArray(parsed.authorization_servers) &&
+            parsed.authorization_servers.length === 1 && parsed.authorization_servers[0] === origin) {
           valid = true
-          detail = `OK (resource ${parsed.resource})`
+          detail = `OK (resource ${origin}/mcp)`
         } else {
-          detail = 'Metadata JSON is missing "resource" or "authorization_servers"'
+          detail = 'OAuth resource or authorization server does not match this public origin'
         }
       } catch {
         detail = 'Response body is not valid JSON'
@@ -238,11 +242,12 @@ export async function verifyPublicEndpoint(
       let detail = 'Valid OAuth authorization server metadata'
       try {
         const parsed = JSON.parse(res.body) as Record<string, unknown>
-        if (typeof parsed.authorization_endpoint === 'string' && typeof parsed.token_endpoint === 'string') {
+        if (parsed.issuer === origin && parsed.authorization_endpoint === `${origin}/oauth/authorize` &&
+            parsed.token_endpoint === `${origin}/oauth/token`) {
           valid = true
-          detail = `OK (issuer ${typeof parsed.issuer === 'string' ? parsed.issuer : origin})`
+          detail = `OK (issuer ${origin})`
         } else {
-          detail = 'Metadata JSON is missing "authorization_endpoint" or "token_endpoint"'
+          detail = 'OAuth issuer or endpoints do not match this public origin'
         }
       } catch {
         detail = 'Response body is not valid JSON'
@@ -281,7 +286,8 @@ export async function verifyPublicEndpoint(
       maxBytes: 64 * 1024,
     })
     const wwwAuth = String(res.headers['www-authenticate'] ?? '')
-    if (res.status === 401 && wwwAuth.toLowerCase().includes('bearer')) {
+    const metadata = /^Bearer\s+resource_metadata="([^"]+)"\s*$/i.exec(wwwAuth)?.[1]
+    if (res.status === 401 && metadata === `${origin}/.well-known/oauth-protected-resource`) {
       checks.push({
         id: 'mcp-unauthorized',
         label: 'MCP auth challenge (POST /mcp)',
@@ -297,7 +303,7 @@ export async function verifyPublicEndpoint(
         ok: false,
         status: 'fail',
         httpStatus: res.status,
-        detail: 'POST /mcp returned HTTP 401 but WWW-Authenticate Bearer header is missing',
+        detail: 'HTTP 401 challenge is missing Bearer resource metadata for this public origin',
         hint: 'Ensure your reverse proxy preserves the WWW-Authenticate response header from Remote Coding MCP.',
       })
     } else {
@@ -378,13 +384,27 @@ export function renderEndpointVerification(verification: PublicEndpointVerificat
 
 /**
  * Inspect a main Caddyfile for a safe `import <dir>/*` or `import <dir>/*.caddy` directive.
- * Returns the resolved directory path only if the directive exists and the directory is present.
- * Never returns the main Caddyfile itself.
+ * Returns the resolved directory path only for a readable, trusted main file and an existing import directory.
+ * The separate apply step must still validate the target and destination directory.
  */
 export function detectCaddyImportDir(caddyfilePath = '/etc/caddy/Caddyfile'): string | null {
-  const raw = readFileSyncOrNull(caddyfilePath)
-  if (!raw) return null
-  const baseDir = path.dirname(caddyfilePath)
+  const main = path.resolve(caddyfilePath)
+  const baseDir = path.dirname(main)
+  let raw: string
+  try {
+    assertTrustedDirectory(baseDir)
+    const stat = targetStat(main)
+    if (!stat?.isFile() || !trustedOwner(stat) || (stat.mode & 0o022) !== 0) return null
+    const fd = fs.openSync(main, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
+    try {
+      if (!sameFile(stat, fs.fstatSync(fd))) return null
+      raw = readProxyConfig(fd, stat).toString('utf8')
+    } finally {
+      fs.closeSync(fd)
+    }
+  } catch {
+    return null
+  }
   for (const rawLine of raw.split('\n')) {
     const line = rawLine.trim()
     if (!line || line.startsWith('#')) continue
@@ -394,7 +414,7 @@ export function detectCaddyImportDir(caddyfilePath = '/etc/caddy/Caddyfile'): st
     // Accept patterns like /etc/caddy/sites-enabled/*, /etc/caddy/conf.d/*.caddy, sites-enabled/*
     const dirMatch = /^(.*)\/\*(?:\.caddy)?$/.exec(pattern)
     if (!dirMatch || !dirMatch[1]) continue
-    const candidate = path.isAbsolute(dirMatch[1]) ? dirMatch[1] : path.resolve(baseDir, dirMatch[1])
+    const candidate = path.resolve(baseDir, dirMatch[1])
     const stat = statOrNull(candidate)
     if (stat && stat.isDirectory()) {
       return candidate
@@ -407,14 +427,28 @@ export function detectCaddyImportDir(caddyfilePath = '/etc/caddy/Caddyfile'): st
 // Shared interactive HTTPS configuration step (used by rcm setup [4/5] & rcm config)
 // ---------------------------------------------------------------------------
 
-export interface ConfigureHttpsStepResult {
-  method: HttpsSetupMethod
-  publicUrl: string
-  domain: string | null
-  snippetPath: string | null
-  applied: boolean
-  notes: string[]
+interface HttpsSelection {
+  readonly method: HttpsSetupMethod
+  readonly publicUrl: string
+  readonly domain: string | null
+  readonly notes: readonly string[]
 }
+
+type HttpsAction =
+  | { kind: 'caddy-auto'; target: string; caddyfile: string; caddy: string; systemctl: string | null; runuser: string | null; runFn: typeof run; text: string }
+  | { kind: 'caddy-manual'; caddyfile: string; text: string }
+  | { kind: 'cloudflared'; target: string; text: string; domain: string }
+  | { kind: 'instructions'; lines: readonly string[] }
+
+export interface ConfigureHttpsPlan extends HttpsSelection {
+  readonly action: HttpsAction
+}
+
+export type ConfigureHttpsStepResult = HttpsSelection & (
+  | { status: 'applied'; applied: true; snippetPath: string }
+  | { status: 'manual'; applied: false; snippetPath: string | null }
+  | { status: 'failed'; applied: false; snippetPath: null; error: string }
+)
 
 export interface ConfigureHttpsStepOptions {
   layout: Layout
@@ -439,283 +473,367 @@ function existingHost(publicUrl?: string): string | undefined {
   }
 }
 
-function writeSnippetSafely(targetPath: string, content: string): boolean {
+const CADDY_SNIPPET = 'remote-coding-mcp.caddy'
+const CADDY_HEADER = '# Generated by "rcm proxy init caddy" for '
+const CLOUDFLARED_HEADER = '# Generated by "rcm proxy init cloudflared" for '
+const MAX_PROXY_CONFIG_BYTES = 1024 * 1024
+const CADDY_SYSTEM_PATHS = ['/usr/bin/caddy', '/usr/sbin/caddy', '/usr/local/bin/caddy']
+const SYSTEMCTL_SYSTEM_PATHS = ['/usr/bin/systemctl', '/bin/systemctl']
+const RUNUSER_SYSTEM_PATHS = ['/usr/sbin/runuser', '/sbin/runuser']
+const CADDY_USER = 'caddy'
+
+function readProxyConfig(fd: number, stat: fs.Stats): Buffer {
+  if (stat.size > MAX_PROXY_CONFIG_BYTES) throw new CliError('Proxy configuration exceeds 1 MiB.')
+  const text = Buffer.alloc(stat.size)
+  let offset = 0
+  while (offset < text.length) {
+    const n = fs.readSync(fd, text, offset, text.length - offset, offset)
+    if (!n) break
+    offset += n
+  }
+  if (offset !== text.length || !sameFile(stat, fs.fstatSync(fd))) throw new CliError('Proxy configuration changed while being read.')
+  return text
+}
+
+function targetStat(target: string): fs.Stats | null {
   try {
-    fs.mkdirSync(path.dirname(targetPath), { recursive: true })
-    fs.writeFileSync(targetPath, content, { mode: 0o644 })
-    return true
-  } catch {
-    return false
+    return fs.lstatSync(target)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
+    throw error
   }
 }
 
-export async function runConfigureHttpsStep(options: ConfigureHttpsStepOptions): Promise<ConfigureHttpsStepResult> {
-  const { layout, port, prompter, output } = options
-  const isDarwin = options.isDarwin ?? process.platform === 'darwin'
-  const runFn = options.runFn ?? run
-  const whichFn = options.whichFn ?? ((cmd: string) => which(cmd))
-  const caddyfilePath = options.caddyfilePath ?? '/etc/caddy/Caddyfile'
+function trustedOwner(stat: fs.Stats): boolean {
+  return typeof process.getuid !== 'function' || stat.uid === 0 || stat.uid === process.getuid()
+}
 
-  if (isDarwin) {
-    const suggested = `http://127.0.0.1:${port}`
-    let resolved: string | null = null
-    while (!resolved) {
-      const rawUrl = await prompter.ask('Local loopback origin', suggested)
-      try {
-        resolved = validatePublicUrl(rawUrl)
-      } catch (error) {
-        output.warn(error instanceof CliError ? error.message : String(error))
-        if (error instanceof CliError && error.hint) output.line(`  ${error.hint}`)
-      }
+/** Do not perform privileged path operations below linked or externally writable directories. */
+function assertTrustedDirectory(dir: string): void {
+  let current = dir
+  while (true) {
+    const stat = fs.lstatSync(current)
+    // A root-owned sticky directory such as /tmp protects entries owned by root/current user.
+    const stickyRoot = current !== dir && stat.uid === 0 && (stat.mode & 0o1000) !== 0
+    if (!stat.isDirectory() || !trustedOwner(stat) || ((stat.mode & 0o022) !== 0 && !stickyRoot)) {
+      throw new CliError(`Unsafe proxy configuration directory: ${current}`)
     }
-    output.line(`  ✓ Endpoint origin: ${resolved}`)
-    return {
-      method: 'existing',
-      publicUrl: resolved,
-      domain: null,
-      snippetPath: null,
-      applied: false,
-      notes: ['macOS LaunchAgent uses a loopback origin.'],
-    }
+    const parent = path.dirname(current)
+    if (parent === current) return
+    current = parent
   }
+}
 
-  const caddyBin = whichFn('caddy')
-  const cloudflaredBin = whichFn('cloudflared')
+function sameFile(before: fs.Stats | null, after: fs.Stats | null): boolean {
+  if (!before || !after) return before === after
+  return before.dev === after.dev && before.ino === after.ino && before.mode === after.mode &&
+    before.uid === after.uid && before.gid === after.gid && before.nlink === after.nlink &&
+    before.size === after.size && before.mtimeMs === after.mtimeMs
+}
 
-  const choices: PromptChoice<HttpsSetupMethod>[] = [
-    {
-      value: 'caddy',
-      label: 'Configure HTTPS with Caddy',
-      detail: caddyBin ? `detected at ${caddyBin}` : 'automatic TLS reverse proxy',
-    },
-    {
-      value: 'cloudflared',
-      label: 'Use Cloudflare Tunnel',
-      detail: cloudflaredBin ? `detected at ${cloudflaredBin}` : 'no public ports required',
-    },
-    {
-      value: 'existing',
-      label: 'Use an existing HTTPS endpoint',
-      detail: 'nginx / Traefik / load balancer',
-    },
-    {
-      value: 'manual',
-      label: 'Configure manually',
-      detail: 'save URL and set up proxy later',
-    },
-  ]
-
-  const method = await prompter.choose<HttpsSetupMethod>(
-    'How should clients reach Remote Coding MCP over HTTPS?',
-    choices,
-    'caddy',
-  )
-
-  const defaultDomain = existingHost(options.existingPublicUrl)
-
-  if (method === 'caddy') {
-    let domain: string | null = null
-    while (!domain) {
-      const raw = await prompter.ask('Public domain for Caddy (e.g. mcp.example.com)', defaultDomain)
-      try {
-        domain = normalizeDomain(raw)
-      } catch (error) {
-        output.warn(error instanceof CliError ? error.message : String(error))
-      }
+function readManagedSnippet(target: string, header: string): { stat: fs.Stats; content: Buffer } | null {
+  const stat = targetStat(target)
+  if (!stat) return null
+  if (!stat.isFile() || stat.nlink !== 1 || !trustedOwner(stat) || (stat.mode & 0o022) !== 0) {
+    throw new CliError(`Refusing to replace unsafe proxy config at ${target}; expected a trusted regular file with no links.`)
+  }
+  const fd = fs.openSync(target, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
+  try {
+    if (!sameFile(stat, fs.fstatSync(fd))) throw new CliError(`Proxy config changed while reading ${target}.`)
+    const content = readProxyConfig(fd, stat)
+    if (!content.subarray(0, header.length).equals(Buffer.from(header))) {
+      throw new CliError(`Refusing to replace a file not managed by rcm: ${target}`)
     }
-    const publicUrl = validatePublicUrl(`https://${domain}`)
-    const snippet = renderCaddyConfig(domain, port)
-    const notes: string[] = []
+    return { stat, content }
+  } finally {
+    fs.closeSync(fd)
+  }
+}
 
-    if (!caddyBin) {
-      output.line(`  ! Caddy is not installed on PATH. ${formatInstallHint('caddy')}`)
-    } else {
-      const systemctl = whichFn('systemctl')
-      if (systemctl) {
-        const svc = await runFn(systemctl, ['is-active', 'caddy'], { timeoutMs: 5_000 })
-        output.line(`  ${svc.code === 0 ? '✓' : '!'} Caddy service status: ${svc.stdout.trim() || (svc.code === 0 ? 'active' : 'inactive')}`)
-      }
-    }
-
-    const importDir = detectCaddyImportDir(caddyfilePath)
-    let snippetPath: string | null = null
-    let applied = false
-
-    if (caddyBin && importDir) {
-      const candidatePath = path.join(importDir, 'remote-coding-mcp.caddy')
-      output.line(`  Detected safe Caddy import directory: ${importDir}`)
-      const applyNow = await prompter.askYesNo(
-        `Write ${candidatePath}, validate with "caddy validate", and reload Caddy?`,
-        true,
-      )
-      if (applyNow) {
-        const hadPrior = fs.existsSync(candidatePath)
-        const priorContent = hadPrior ? readFileSyncOrNull(candidatePath) : null
-        const wrote = writeSnippetSafely(candidatePath, snippet)
-        if (!wrote) {
-          output.warn(`Could not write ${candidatePath} (check permissions).`)
-        } else {
-          const validate = await runFn(caddyBin, ['validate', '--config', caddyfilePath], { timeoutMs: 15_000 })
-          if (validate.code !== 0) {
-            // Roll back the snippet so we never leave Caddy in a broken state
-            try {
-              if (hadPrior && priorContent !== null) fs.writeFileSync(candidatePath, priorContent, 'utf8')
-              else fs.rmSync(candidatePath, { force: true })
-            } catch {
-              // ignore rollback errors
-            }
-            output.warn(`caddy validate failed: ${firstLine(validate.stderr) || firstLine(validate.stdout) || `exit ${validate.code}`}`)
-            output.line('  Reverted Caddy snippet; your existing Caddy configuration was left untouched.')
-          } else {
-            snippetPath = candidatePath
-            const systemctl = whichFn('systemctl')
-            const reload = systemctl
-              ? await runFn(systemctl, ['reload', 'caddy'], { timeoutMs: 15_000 })
-              : await runFn(caddyBin, ['reload', '--config', caddyfilePath], { timeoutMs: 15_000 })
-            if (reload.code === 0) {
-              applied = true
-              output.line(`  ✓ Wrote ${candidatePath}, validated, and reloaded Caddy`)
-            } else {
-              output.warn(`Wrote and validated ${candidatePath}, but reloading Caddy failed: ${firstLine(reload.stderr) || `exit ${reload.code}`}`)
-              notes.push('Reload Caddy manually: sudo systemctl reload caddy')
-            }
-          }
+function replaceSnippet(target: string, content: string | Buffer, expected: fs.Stats | null, metadata = expected): fs.Stats {
+  // Caddy's wildcard imports skip dotfiles; the temporary file must not be imported.
+  const staged = path.join(path.dirname(target), `.${path.basename(target)}.rcm-${randomUUID()}.tmp`)
+  const fd = fs.openSync(staged, 'wx', 0o600)
+  let installed = false
+  try {
+    let stat: fs.Stats
+    try {
+      fs.writeFileSync(fd, content)
+      if (process.platform !== 'win32') {
+        if (metadata) {
+          const current = fs.fstatSync(fd)
+          if (current.uid !== metadata.uid || current.gid !== metadata.gid) fs.fchownSync(fd, metadata.uid, metadata.gid)
         }
+        fs.fchmodSync(fd, metadata ? metadata.mode & 0o7777 : 0o644)
       }
+      fs.fsyncSync(fd)
+      stat = fs.fstatSync(fd)
+    } finally {
+      fs.closeSync(fd)
     }
+    if (!sameFile(expected, targetStat(target))) throw new CliError(`Proxy config changed before replacing ${target}.`)
+    fs.renameSync(staged, target)
+    installed = true
+    return stat
+  } finally {
+    if (!installed) fs.unlinkSync(staged)
+  }
+}
 
-    if (!applied && !snippetPath) {
-      const fallbackPath = path.join(layout.etc, 'caddy-remote-coding-mcp.caddy')
-      if (writeSnippetSafely(fallbackPath, snippet)) {
-        snippetPath = fallbackPath
-        output.line(`  ✓ Generated standalone Caddy snippet at ${fallbackPath}`)
-      } else {
-        output.line('  Generated Caddy snippet (not written to disk):')
-        output.line('')
-        output.line(snippet.trimEnd())
-        output.line('')
-      }
-      output.line('  Note: Existing /etc/caddy/Caddyfile was not modified automatically.')
-      output.line('  To enable it safely:')
-      if (snippetPath) {
-        output.line(`    1. Add "import ${snippetPath}" to /etc/caddy/Caddyfile (or copy it into your Caddy import directory)`)
-      } else {
-        output.line('    1. Include the site block above in your Caddy configuration')
-      }
-      output.line('    2. Validate: sudo caddy validate --config /etc/caddy/Caddyfile')
-      output.line('    3. Reload:   sudo systemctl reload caddy')
-      notes.push('Include the generated Caddy snippet, run "caddy validate", then reload Caddy.')
+function printSnippet(output: Output, label: string, text: string): void {
+  output.line(`  ${label} (not written to disk):`)
+  output.line('')
+  output.line(text.trimEnd())
+  output.line('')
+}
+
+function caddyCommandEnvironment(): NodeJS.ProcessEnv {
+  if (isRoot()) return { PATH: '/usr/sbin:/usr/bin:/sbin:/bin', HOME: os.userInfo().homedir }
+  const env: NodeJS.ProcessEnv = {}
+  for (const key of ['PATH', 'HOME', 'USER', 'LOGNAME', 'LANG', 'LC_ALL', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'SystemRoot']) {
+    if (process.env[key] !== undefined) env[key] = process.env[key]
+  }
+  return env
+}
+
+async function applyCaddy(action: Extract<HttpsAction, { kind: 'caddy-auto' }>, selection: HttpsSelection, output: Output): Promise<ConfigureHttpsStepResult> {
+  const { target, caddyfile, caddy, systemctl, runuser, runFn, text } = action
+  const fail = (error: string): ConfigureHttpsStepResult => ({ ...selection, status: 'failed', applied: false, snippetPath: null, error })
+  const runCommand = async (command: string, args: readonly string[], label: string): Promise<void> => {
+    let result
+    try {
+      result = await runFn(command, args, { timeoutMs: 15_000, env: caddyCommandEnvironment() })
+    } catch (error) {
+      throw new CliError(`${label} failed: ${errorMessage(error)}`)
     }
-
-    output.line(`  ✓ Endpoint origin: ${publicUrl}`)
-    return { method, publicUrl, domain, snippetPath, applied, notes }
+    if (result.timedOut || result.code !== 0) {
+      throw new CliError(`${label} failed: ${result.timedOut ? 'timed out' : firstLine(result.stderr) || firstLine(result.stdout) || `exit ${result.code}`}`)
+    }
+  }
+  // Interpreting a Caddyfile can import and run Caddy actions, so never parse it as root.
+  const validate = () => runuser
+    ? runCommand(runuser, ['-u', CADDY_USER, '--', caddy, 'validate', '--config', caddyfile], 'caddy validate')
+    : runCommand(caddy, ['validate', '--config', caddyfile], 'caddy validate')
+  const reload = () => {
+    if (systemctl) return runCommand(systemctl, ['reload', 'caddy'], 'Caddy reload')
+    if (runuser) throw new CliError('Caddy reload needs systemctl when running as root.')
+    return runCommand(caddy, ['reload', '--config', caddyfile], 'Caddy reload')
   }
 
-  if (method === 'cloudflared') {
-    let domain: string | null = null
-    while (!domain) {
-      const raw = await prompter.ask('Public domain for Cloudflare Tunnel (e.g. mcp.example.com)', defaultDomain)
-      try {
-        domain = normalizeDomain(raw)
-      } catch (error) {
-        output.warn(error instanceof CliError ? error.message : String(error))
+  let prior: ReturnType<typeof readManagedSnippet>
+  let installed: fs.Stats
+  try {
+    const importDir = path.dirname(target)
+    if (path.basename(target) !== CADDY_SNIPPET || target === caddyfile || detectCaddyImportDir(caddyfile) !== importDir) {
+      throw new CliError(`Caddy import target is no longer safe or active: ${target}`)
+    }
+    assertTrustedDirectory(importDir)
+    prior = readManagedSnippet(target, CADDY_HEADER)
+    installed = replaceSnippet(target, text, prior?.stat ?? null)
+  } catch (error) {
+    return fail(`Could not write ${target}: ${errorMessage(error)}`)
+  }
+
+  let reloadAttempted = false
+  try {
+    await validate()
+    reloadAttempted = true
+    await reload()
+  } catch (error) {
+    const failure = errorMessage(error)
+    try {
+      assertTrustedDirectory(path.dirname(target))
+      if (prior) replaceSnippet(target, prior.content, installed, prior.stat)
+      else {
+        if (!sameFile(installed, targetStat(target))) throw new CliError(`Proxy config changed before removing ${target}.`)
+        fs.unlinkSync(target)
       }
+    } catch (rollbackError) {
+      return fail(`${failure}. Could not roll back ${target}: ${errorMessage(rollbackError)}. Inspect it manually before reloading Caddy.`)
     }
-    const publicUrl = validatePublicUrl(`https://${domain}`)
-    const configText = renderCloudflaredConfig(domain, port)
-    const notes: string[] = []
-
-    if (cloudflaredBin) {
-      output.line(`  ✓ cloudflared detected at ${cloudflaredBin}`)
-    } else {
-      output.line(`  ! cloudflared is not installed on PATH. ${formatInstallHint('cloudflared')}`)
+    if (!reloadAttempted) return fail(`${failure}. Reverted the Caddy snippet on disk; Caddy was not reloaded.`)
+    try {
+      await reload()
+      return fail(`${failure}. Reverted the Caddy snippet on disk and Caddy reported a successful reload of the previous configuration.`)
+    } catch (rollbackError) {
+      return fail(`${failure}. Reverted the Caddy snippet on disk, but restoring the running configuration could not be confirmed: ${errorMessage(rollbackError)}.`)
     }
+  }
 
-    const existingCfConfig = statOrNull('/etc/cloudflared/config.yml')
-      ? '/etc/cloudflared/config.yml'
-      : statOrNull(path.join(os.homedir(), '.cloudflared', 'config.yml'))
-        ? path.join(os.homedir(), '.cloudflared', 'config.yml')
-        : null
-    if (existingCfConfig) {
-      output.line(`  ✓ Existing cloudflared config detected at ${existingCfConfig} (left untouched)`)
+  output.line(`  ✓ Wrote ${target}, validated, and reloaded Caddy`)
+  return { ...selection, status: 'applied', applied: true, snippetPath: target }
+}
+
+/** Execute the confirmed plan. Collection alone never writes a config or runs proxy commands. */
+export async function applyConfigureHttpsStep(plan: ConfigureHttpsPlan, { output }: { output: Output }): Promise<ConfigureHttpsStepResult> {
+  const { action, ...selection } = plan
+  if (action.kind === 'caddy-auto') return applyCaddy(action, selection, output)
+
+  let snippetPath: string | null = null
+  if (action.kind === 'caddy-manual') {
+    // Writing a standalone file could activate an existing direct or wildcard import.
+    printSnippet(output, 'Manual Caddy snippet', action.text)
+    output.line(`  Include the site block above in your Caddy configuration (${action.caddyfile}).`)
+    output.line(`  Validate with caddy validate --config ${action.caddyfile}, then reload Caddy.`)
+  } else if (action.kind === 'cloudflared') {
+    try {
+      assertTrustedDirectory(path.dirname(action.target))
+      const prior = readManagedSnippet(action.target, CLOUDFLARED_HEADER)
+      if (!prior?.content.equals(Buffer.from(action.text))) replaceSnippet(action.target, action.text, prior?.stat ?? null)
+      snippetPath = action.target
+      output.line(`  ✓ Generated Cloudflare Tunnel config template at ${snippetPath}`)
+    } catch (error) {
+      output.line(`  ! Could not write the Cloudflare Tunnel template (${errorMessage(error)}).`)
+      printSnippet(output, 'Cloudflare Tunnel config template', action.text)
     }
-
-    const fallbackPath = path.join(layout.etc, 'cloudflared-remote-coding-mcp.yml')
-    let snippetPath: string | null = null
-    if (writeSnippetSafely(fallbackPath, configText)) {
-      snippetPath = fallbackPath
-      output.line(`  ✓ Generated Cloudflare Tunnel config template at ${fallbackPath}`)
-    } else {
-      output.line('  Generated Cloudflare Tunnel config template:')
-      output.line('')
-      output.line(configText.trimEnd())
-      output.line('')
-    }
-
     output.line('  Complete these Cloudflare steps in your account to finish tunnel routing:')
     output.line('    1. cloudflared tunnel login')
     output.line('    2. cloudflared tunnel create remote-coding-mcp')
-    output.line(`    3. cloudflared tunnel route dns remote-coding-mcp ${domain}`)
-    output.line(`    4. Replace <tunnel-id> in ${snippetPath ?? 'config.yml'}, install to /etc/cloudflared/config.yml, and start cloudflared`)
+    output.line(`    3. cloudflared tunnel route dns remote-coding-mcp ${action.domain}`)
+    output.line(`    4. Replace <tunnel-id> in ${snippetPath ?? 'the template above'}, install to /etc/cloudflared/config.yml, and start cloudflared`)
     output.line('  IMPORTANT: Do NOT enable Cloudflare Access, JS Challenge, or Managed Challenge on /mcp* or /oauth/*.')
-    output.line(`  ✓ Endpoint origin: ${publicUrl}`)
-
-    notes.push('Complete Cloudflare Tunnel login, tunnel creation, and DNS routing, then run "rcm doctor".')
-    notes.push('Do NOT enable Cloudflare Access or JS/Managed Challenge on /mcp* or /oauth/*.')
-    return { method, publicUrl, domain, snippetPath, applied: false, notes }
+  } else {
+    for (const line of action.lines) output.line(line)
   }
+  return { ...selection, status: 'manual', applied: false, snippetPath }
+}
 
-  if (method === 'existing') {
-    const suggested = options.existingPublicUrl || undefined
-    let publicUrl: string | null = null
-    while (!publicUrl) {
-      const rawUrl = await prompter.ask('Public HTTPS origin (e.g. https://mcp.example.com)', suggested)
+/** Collect an HTTPS plan; defer all writes and proxy commands until the caller confirms. */
+export async function runConfigureHttpsStep(options: ConfigureHttpsStepOptions): Promise<ConfigureHttpsPlan> {
+  const { layout, port, prompter, output } = options
+  const isDarwin = options.isDarwin ?? process.platform === 'darwin'
+  const whichFn = options.whichFn ?? which
+  // Injected commands are only used with an injected runner, never for real privileged execution.
+  const privileged = isRoot() && (options.runFn === undefined || options.runFn === run)
+  const findCaddy = () => privileged ? trustedRootExecutable(CADDY_SYSTEM_PATHS) : whichFn('caddy')
+  const findSystemctl = () => privileged ? trustedRootExecutable(SYSTEMCTL_SYSTEM_PATHS) : whichFn('systemctl')
+  // Root must not parse a Caddyfile with Caddy itself: imports can run actions. Validate as the
+  // package-managed unprivileged service account instead, and reload only through systemd.
+  const findRunuser = () => privileged ? trustedRootExecutable(RUNUSER_SYSTEM_PATHS) : null
+  const caddyServiceAccount = () => {
+    const found = lookupUser(CADDY_USER)
+    return found && found.uid !== 0 ? found : null
+  }
+  const caddyfile = path.resolve(options.caddyfilePath ?? '/etc/caddy/Caddyfile')
+  const askOrigin = async (question: string, suggestion?: string, loopbackOnly = false): Promise<string> => {
+    while (true) {
+      const rawUrl = await prompter.ask(question, suggestion)
       try {
-        publicUrl = validatePublicUrl(rawUrl)
+        const origin = validatePublicUrl(rawUrl)
+        if (loopbackOnly && !isLoopbackHostname(new URL(origin).hostname)) throw new CliError('macOS LaunchAgent requires a loopback origin.')
+        return origin
       } catch (error) {
-        output.warn(error instanceof CliError ? error.message : String(error))
+        output.warn(errorMessage(error))
         if (error instanceof CliError && error.hint) output.line(`  ${error.hint}`)
       }
     }
-    const domain = existingHost(publicUrl) ?? null
-    output.line(`  ✓ Endpoint origin: ${publicUrl}`)
-    output.line(`  Configure your reverse proxy to forward ${publicUrl} -> http://127.0.0.1:${port}:`)
-    output.line('    - Forward /healthz, /.well-known/*, /oauth/*, and /mcp* directly to 127.0.0.1:' + String(port))
-    output.line('    - Disable response buffering for streaming MCP responses (e.g. flush_interval -1 / proxy_buffering off)')
-    output.line('    - Do NOT place a browser login or JS/bot challenge in front of /mcp* or /oauth/*')
+  }
+
+  if (isDarwin) {
+    const publicUrl = await askOrigin('Local loopback origin', `http://127.0.0.1:${port}`, true)
+    output.line(`  ✓ Selected endpoint origin: ${publicUrl}`)
     return {
-      method,
-      publicUrl,
-      domain,
-      snippetPath: null,
-      applied: false,
-      notes: [`Forward ${publicUrl} to http://127.0.0.1:${port} with streaming enabled and no JS challenge.`],
+      method: 'existing', publicUrl, domain: null, notes: ['macOS LaunchAgent uses a loopback origin.'],
+      action: { kind: 'instructions', lines: [] },
     }
   }
 
-  // manual
-  const suggested = options.existingPublicUrl || undefined
-  let publicUrl: string | null = null
-  while (!publicUrl) {
-    const rawUrl = await prompter.ask('Public HTTPS origin to save (e.g. https://mcp.example.com)', suggested)
-    try {
-      publicUrl = validatePublicUrl(rawUrl)
-    } catch (error) {
-      output.warn(error instanceof CliError ? error.message : String(error))
-      if (error instanceof CliError && error.hint) output.line(`  ${error.hint}`)
+  const caddy = findCaddy()
+  const cloudflared = whichFn('cloudflared')
+  const choices: PromptChoice<HttpsSetupMethod>[] = [
+    { value: 'caddy', label: 'Configure HTTPS with Caddy', detail: caddy ? `detected at ${caddy}` : 'automatic TLS reverse proxy' },
+    { value: 'cloudflared', label: 'Use Cloudflare Tunnel', detail: cloudflared ? `detected at ${cloudflared}` : 'no public ports required' },
+    { value: 'existing', label: 'Use an existing HTTPS endpoint', detail: 'nginx / Traefik / load balancer' },
+    { value: 'manual', label: 'Configure manually', detail: 'save URL and set up proxy later' },
+  ]
+  const method = await prompter.choose<HttpsSetupMethod>('How should clients reach Remote Coding MCP over HTTPS?', choices, 'caddy')
+
+  if (method === 'caddy' || method === 'cloudflared') {
+    const provider = method === 'caddy' ? 'Caddy' : 'Cloudflare Tunnel'
+    const defaultDomain = existingHost(options.existingPublicUrl)
+    let domain: string
+    let publicUrl: string
+    while (true) {
+      const raw = await prompter.ask(`Public domain for ${provider} (e.g. mcp.example.com)`, defaultDomain)
+      try {
+        domain = normalizeDomain(raw)
+        if (domain.length > 253 || !domain.split('.').every((label) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))) {
+          throw new CliError('Use a bare DNS hostname such as mcp.example.com.')
+        }
+        publicUrl = validatePublicUrl(`https://${domain}`)
+        break
+      } catch (error) {
+        output.warn(errorMessage(error))
+      }
     }
+
+    let action: HttpsAction
+    let notes: string[]
+    if (method === 'caddy') {
+      const text = renderCaddyConfig(domain, port)
+      if (!caddy) output.line(`  ! No ${privileged ? 'trusted system' : 'PATH'} Caddy executable found. ${formatInstallHint('caddy')}`)
+      const importDir = caddy ? detectCaddyImportDir(caddyfile) : null
+      const target = importDir ? path.join(importDir, CADDY_SNIPPET) : null
+      const runuser = findRunuser()
+      const systemctl = findSystemctl()
+      // A privileged automatic apply needs the package-managed service identity; otherwise the
+      // only safe option is to hand the operator a snippet to install and validate themselves.
+      const autoApplyUnavailable = privileged && (!runuser || !systemctl || !caddyServiceAccount())
+      if (autoApplyUnavailable) {
+        output.line(
+          '  ! Automatic Caddy apply needs the "caddy" service account, runuser and systemctl; ' +
+            'nothing was written. Follow the manual steps below with your own Caddy installation.',
+        )
+      }
+      if (caddy && target && !autoApplyUnavailable && await prompter.askYesNo(`Write ${target}, validate, and reload Caddy when the settings are applied?`, false)) {
+        action = { kind: 'caddy-auto', target, caddyfile, caddy, systemctl, runuser, runFn: options.runFn ?? run, text }
+        notes = []
+      } else {
+        action = { kind: 'caddy-manual', caddyfile, text }
+        notes = ['Include the generated Caddy snippet, run "caddy validate", then reload Caddy.']
+      }
+    } else {
+      output.line(cloudflared ? `  ✓ cloudflared detected at ${cloudflared}` : `  ! cloudflared is not installed on PATH. ${formatInstallHint('cloudflared')}`)
+      const existing = ['/etc/cloudflared/config.yml', path.join(os.homedir(), '.cloudflared', 'config.yml')].find((file) => statOrNull(file))
+      if (existing) output.line(`  ✓ Existing cloudflared config detected at ${existing} (left untouched)`)
+      action = {
+        kind: 'cloudflared', domain, text: renderCloudflaredConfig(domain, port),
+        target: path.join(layout.etc, 'cloudflared-remote-coding-mcp.yml'),
+      }
+      notes = [
+        'Complete Cloudflare Tunnel login, tunnel creation, and DNS routing, then run "rcm doctor".',
+        'Do NOT enable Cloudflare Access or JS/Managed Challenge on /mcp* or /oauth/*.',
+      ]
+    }
+    output.line(`  ✓ Selected endpoint origin: ${publicUrl}`)
+    return { method, publicUrl, domain, notes, action }
   }
-  const domain = existingHost(publicUrl) ?? null
-  output.line(`  ✓ Saved endpoint origin: ${publicUrl}`)
-  output.line('  Next steps when you are ready to set up HTTPS:')
-  output.line('    - Generate a reverse proxy config: rcm proxy init caddy | cloudflared | tailscale')
-  output.line('    - Update or verify anytime:        rcm config / rcm doctor')
+
+  const publicUrl = await askOrigin(
+    method === 'existing' ? 'Public HTTPS origin (e.g. https://mcp.example.com)' : 'Public HTTPS origin to save (e.g. https://mcp.example.com)',
+    options.existingPublicUrl || undefined,
+  )
+  const upstream = `http://127.0.0.1:${port}`
+  output.line(`  ✓ Selected endpoint origin: ${publicUrl}`)
   return {
     method,
     publicUrl,
-    domain,
-    snippetPath: null,
-    applied: false,
-    notes: ['Configure HTTPS reverse proxy to http://127.0.0.1:' + String(port) + ', then run "rcm doctor".'],
+    domain: existingHost(publicUrl) ?? null,
+    notes: [method === 'existing'
+      ? `Forward ${publicUrl} to ${upstream} with streaming enabled and no JS challenge.`
+      : `Configure HTTPS reverse proxy to ${upstream}, then run "rcm doctor".`],
+    action: {
+      kind: 'instructions',
+      lines: method === 'existing' ? [
+        `  Configure your reverse proxy to forward ${publicUrl} -> ${upstream}:`,
+        '    - Forward /healthz, /.well-known/*, /oauth/*, and /mcp* directly',
+        '    - Disable response buffering for streaming MCP responses (e.g. flush_interval -1 / proxy_buffering off)',
+        '    - Do NOT place a browser login or JS/bot challenge in front of /mcp* or /oauth/*',
+      ] : [
+        '  Next steps when you are ready to set up HTTPS:',
+        '    - Generate a reverse proxy config: rcm proxy init caddy | cloudflared | tailscale',
+        '    - Update or verify anytime:        rcm config / rcm doctor',
+      ],
+    },
   }
 }
