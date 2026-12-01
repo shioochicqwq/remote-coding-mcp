@@ -52,6 +52,7 @@ export const ENV_FALLBACK_KEYS = [
   'DSH_CLI_PATH',
   'DSH_PARETO_PATH',
   'DSH_NODE_PATH',
+  'MODEL_BROKER_SOCKET',
 ] as const
 
 export function dshBridgeEnv(values: Record<string, string>) {

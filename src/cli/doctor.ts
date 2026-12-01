@@ -30,6 +30,9 @@ import {
 } from './probe.js'
 import { evaluateRuntimeMatrix, type RuntimeProviderId, type RuntimeToolMode } from '../runtime/provider.js'
 import { probeRuntimeProvider } from '../runtime/registry.js'
+import { assertModelBrokerSocketPath } from '../net/model-broker.js'
+import { resolveEnabledRuntimeProviders, resolveProviderInstallPath } from './runtime.js'
+import { inspectKeyFile, inspectSystemdUnit, MODEL_BROKER_UNIT, modelKeyPaths } from './model.js'
 import {
   dshBridgeEnv,
   fetchHealth,
@@ -71,6 +74,7 @@ export async function runDoctor(layout: Layout, options: DoctorOptions = {}): Pr
 
   checks.push(checkRuntime(layout, tools, checks))
   checks.push(await checkRuntimeProvider(env, fullAccess))
+  checks.push(await checkModelBroker(layout, env))
   checks.push(await checkSandbox(serviceUser, passwd !== null && isRoot(), fullAccess))
   checks.push(checkConfiguration(layout, env))
   checks.push(checkPermissions(layout, env, serviceUser, passwd))
@@ -154,37 +158,144 @@ function checkRuntime(layout: Layout, tools: Awaited<ReturnType<typeof detectToo
   return makeCheck('runtime', 'runtime versions', state.status, details.join('; '), hint)
 }
 
-async function checkRuntimeProvider(env: ReturnType<typeof loadServerEnv>, fullAccess: boolean): Promise<Check> {
-  const provider = (env.values.RUNTIME_PROVIDER || 'native') as RuntimeProviderId
-  const mode = (env.values.RUNTIME_TOOL_MODE || (provider === 'native' ? 'compatible' : 'native')) as RuntimeToolMode
-  const installPath = (provider === 'dsh' && env.values.DSH_INSTALL_PATH) || env.values.RUNTIME_INSTALL_PATH || ''
+export async function checkRuntimeProvider(env: ReturnType<typeof loadServerEnv>, fullAccess: boolean): Promise<Check> {
+  const defaultProvider = (env.values.RUNTIME_PROVIDER || 'native') as RuntimeProviderId
+  const defaultMode = (env.values.RUNTIME_TOOL_MODE || (defaultProvider === 'native' ? 'compatible' : 'native')) as RuntimeToolMode
   const execBackend = (env.execBackend || 'sandbox') as 'local' | 'podman' | 'sandbox'
   const deploymentProfile = (env.profile || 'isolated') as 'development' | 'preview' | 'isolated'
-  const matrix = evaluateRuntimeMatrix({
-    runtimeProvider: provider,
-    runtimeToolMode: mode,
-    runtimeInstallPath: installPath,
-    deploymentProfile,
-    execBackend,
-    allowUnsandboxedExec: fullAccess,
-  })
-  const probe = await probeRuntimeProvider(provider, {
-    installPath: installPath || undefined,
-    config: { execBackend, deploymentProfile, maxJobTimeoutMs: 120_000 },
-    runtimePreset: env.values.RUNTIME_PRESET,
-    dshBridgeEnv: dshBridgeEnv(env.values),
-  })
-  const summary = `provider=${provider} mode=${mode} isolation=${matrix.effectiveIsolation}${probe.version ? ` version=${probe.version}` : ''}${installPath ? ` path=${installPath}` : ''}`
-  if (!matrix.allowed) {
-    return makeCheck('runtime-provider', 'coding runtime provider', 'FAIL', `${summary}; ${matrix.reason}`, 'Run "rcm runtime use native" or fix RUNTIME_* configuration.')
+  const enabledProviders = resolveEnabledRuntimeProviders(env.values)
+
+  const summaries: string[] = []
+  const failures: string[] = []
+  const warnings: string[] = []
+
+  for (const provider of enabledProviders) {
+    const mode: RuntimeToolMode = provider === defaultProvider ? defaultMode : (provider === 'native' ? 'compatible' : 'native')
+    const installPath = resolveProviderInstallPath(provider, env.values)
+    const matrix = evaluateRuntimeMatrix({
+      runtimeProvider: provider,
+      runtimeToolMode: mode,
+      runtimeInstallPath: installPath,
+      deploymentProfile,
+      execBackend,
+      allowUnsandboxedExec: fullAccess,
+    })
+    const probe = await probeRuntimeProvider(provider, {
+      installPath: installPath || undefined,
+      config: { execBackend, deploymentProfile, maxJobTimeoutMs: 120_000 },
+      runtimePreset: env.values.RUNTIME_PRESET,
+      dshBridgeEnv: dshBridgeEnv(env.values),
+    })
+    const tag = provider === defaultProvider ? `${provider}[default]` : provider
+    const item = `${tag}(mode=${mode}, isolation=${matrix.effectiveIsolation}${probe.version ? `, v${probe.version}` : ''}${installPath ? `, path=${installPath}` : ''})`
+    summaries.push(item)
+    if (!matrix.allowed) {
+      failures.push(`${provider}: ${matrix.reason ?? 'disallowed by isolation matrix'}`)
+    } else if (!probe.available) {
+      failures.push(`${provider}: ${probe.reason ?? 'unavailable'}`)
+    } else if (probe.warnings.length > 0) {
+      warnings.push(`${provider}: ${probe.warnings.join('; ')}`)
+    }
   }
-  if (!probe.available) {
-    return makeCheck('runtime-provider', 'coding runtime provider', 'FAIL', `${summary}; ${probe.reason ?? 'unavailable'}`, 'Verify the harness installation or switch back with "rcm runtime use native".')
+
+  const detail = `enabled=[${enabledProviders.join(', ')}]; ${summaries.join('; ')}`
+  if (failures.length > 0) {
+    return makeCheck(
+      'runtime-provider',
+      'coding runtime providers',
+      'FAIL',
+      `${detail}; issues: ${failures.join('; ')}`,
+      'Run "rcm runtime status" to inspect enabled providers, fix paths/isolation, or disable broken harnesses with "rcm runtime disable <provider>".',
+    )
   }
-  if (probe.warnings.length > 0) {
-    return makeCheck('runtime-provider', 'coding runtime provider', 'WARN', `${summary}; ${probe.warnings.join('; ')}`)
+  if (warnings.length > 0) {
+    return makeCheck('runtime-provider', 'coding runtime providers', 'WARN', `${detail}; warnings: ${warnings.join('; ')}`)
   }
-  return makeCheck('runtime-provider', 'coding runtime provider', 'PASS', summary)
+  return makeCheck('runtime-provider', 'coding runtime providers', 'PASS', detail)
+}
+
+export async function checkModelBroker(layout: Layout, env: ReturnType<typeof loadServerEnv>): Promise<Check> {
+  const socketPath = env.values.MODEL_BROKER_SOCKET?.trim()
+  if (!socketPath) {
+    return makeCheck('model-broker', 'model broker', 'PASS', 'not configured (optional; call_model disabled)')
+  }
+  const problems: string[] = []
+  const warnings: string[] = []
+  const details: string[] = [`socket=${socketPath}`]
+
+  try {
+    assertModelBrokerSocketPath(socketPath)
+  } catch (error) {
+    return makeCheck(
+      'model-broker',
+      'model broker',
+      'FAIL',
+      error instanceof Error ? error.message : String(error),
+      'Set MODEL_BROKER_SOCKET to a valid absolute Unix socket path (<= 107 bytes) or run "sudo rcm model setup".',
+    )
+  }
+
+  const sockStat = statOrNull(socketPath)
+  if (!sockStat) {
+    problems.push(`socket file is missing (${socketPath})`)
+  } else if (!sockStat.isSocket()) {
+    problems.push(`${socketPath} exists but is not a Unix socket`)
+  } else {
+    details.push(`mode=${octal(sockStat.mode)}`)
+    try {
+      fs.accessSync(socketPath, fs.constants.R_OK | fs.constants.W_OK)
+      details.push('accessible')
+    } catch {
+      warnings.push(`current user cannot access ${socketPath} (check SocketGroup/permissions)`)
+    }
+  }
+
+  const keys = modelKeyPaths(layout)
+  for (const [label, target] of [
+    ['deepseek key', keys.deepseek],
+    ['cpa key', keys.cpa],
+  ] as const) {
+    const info = inspectKeyFile(target)
+    if (!info.exists) {
+      warnings.push(`${label} missing (${target})`)
+    } else if (!info.modeOk) {
+      problems.push(`${label} has mode ${info.mode} (expected 0600)`)
+    }
+  }
+
+  if (which('systemctl')) {
+    const [sockUnit, svcUnit] = await Promise.all([
+      inspectSystemdUnit(`${MODEL_BROKER_UNIT}.socket`),
+      inspectSystemdUnit(`${MODEL_BROKER_UNIT}.service`),
+    ])
+    if (!sockUnit.available || sockUnit.loadState === 'not-found') {
+      warnings.push(`${MODEL_BROKER_UNIT}.socket is not installed`)
+    } else if (sockUnit.activeState !== 'active') {
+      problems.push(`${MODEL_BROKER_UNIT}.socket is ${sockUnit.activeState}/${sockUnit.subState}`)
+    } else {
+      details.push(`systemd socket=${sockUnit.activeState}/${sockUnit.subState}, service=${svcUnit.activeState}/${svcUnit.subState}`)
+    }
+  }
+
+  if (problems.length > 0) {
+    return makeCheck(
+      'model-broker',
+      'model broker',
+      'FAIL',
+      `${details.join(', ')}; ${problems.join('; ')}`,
+      'Run "sudo rcm model setup" or check "rcm model status" and "systemctl status remote-coding-mcp-models.socket".',
+    )
+  }
+  if (warnings.length > 0) {
+    return makeCheck(
+      'model-broker',
+      'model broker',
+      'WARN',
+      `${details.join(', ')}; ${warnings.join('; ')}`,
+      'Run "rcm model status" or "rcm model test" to verify broker health.',
+    )
+  }
+  return makeCheck('model-broker', 'model broker', 'PASS', details.join(', '))
 }
 
 async function checkSandbox(serviceUser: string, runAsServiceUser: boolean, fullAccess: boolean): Promise<Check> {
