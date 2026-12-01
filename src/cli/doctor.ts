@@ -684,6 +684,25 @@ async function checkOauthEndpoints(env: ReturnType<typeof loadServerEnv>): Promi
   const problems: string[] = []
   const details: string[] = []
   try {
+    const protectedRes = await httpRequest(`${base}/.well-known/oauth-protected-resource`, { timeoutMs: 4000, maxBytes: 256 * 1024 })
+    if (protectedRes.status !== 200) {
+      problems.push(`oauth-protected-resource returned HTTP ${protectedRes.status}`)
+    } else {
+      try {
+        const parsed = JSON.parse(protectedRes.body) as Record<string, unknown>
+        if (typeof parsed.resource !== 'string' || !Array.isArray(parsed.authorization_servers)) {
+          problems.push('oauth-protected-resource is missing resource or authorization_servers')
+        } else {
+          details.push('OAuth protected-resource metadata is served')
+        }
+      } catch {
+        problems.push('oauth-protected-resource body is not JSON')
+      }
+    }
+  } catch (error) {
+    problems.push(`oauth-protected-resource request failed (${describeHttpError(error)})`)
+  }
+  try {
     const discovery = await httpRequest(`${base}/.well-known/oauth-authorization-server`, { timeoutMs: 4000, maxBytes: 256 * 1024 })
     if (discovery.status !== 200) {
       problems.push(`discovery returned HTTP ${discovery.status}`)
@@ -806,6 +825,15 @@ async function checkPublicUrl(env: ReturnType<typeof loadServerEnv>, layout: Lay
     }
   }
   try {
+    const protectedRes = await httpRequest(`${base}/.well-known/oauth-protected-resource`, { timeoutMs: 8000, maxBytes: 256 * 1024 })
+    if (protectedRes.status !== 200) problems.push(`public OAuth protected-resource returned HTTP ${protectedRes.status}`)
+    else details.push('public OAuth protected-resource is served')
+  } catch (error) {
+    const described = describeHttpError(error)
+    if (/CERT|TLS|SSL|SELF_SIGNED|ALTNAME|DEPTH_ZERO|UNABLE_TO_VERIFY/i.test(described)) problems.push(`public protected-resource TLS failure (${described})`)
+    else warnings.push(`public OAuth protected-resource unreachable (${described})`)
+  }
+  try {
     const discovery = await httpRequest(`${base}/.well-known/oauth-authorization-server`, { timeoutMs: 8000, maxBytes: 256 * 1024 })
     if (discovery.status !== 200) problems.push(`public OAuth discovery returned HTTP ${discovery.status}`)
     else details.push('public OAuth discovery is served')
@@ -848,8 +876,39 @@ async function checkPublicUrl(env: ReturnType<typeof loadServerEnv>, layout: Lay
   )
 }
 
+const CHECK_IMPACT: Record<string, string> = {
+  runtime: 'Missing or outdated runtime dependencies prevent the server or sandbox from starting.',
+  'runtime-provider': 'Disabled or misconfigured coding runtimes cannot serve workspace tools.',
+  'model-broker': 'The call_model tool cannot reach upstream models until the broker socket and keys are healthy.',
+  sandbox: 'Without a working bubblewrap sandbox, isolated mode refuses to run workspace commands.',
+  configuration: 'Invalid isolated.env settings prevent the server from starting or enforcing security policies.',
+  permissions: 'Unsafe permissions or ownership can block the service from reading credentials or expose secrets.',
+  systemd: 'The background service is not running, so MCP clients cannot connect.',
+  launchd: 'The macOS LaunchAgent is not running, so local MCP clients cannot connect.',
+  port: 'Loopback traffic cannot reach Remote Coding MCP on the configured port.',
+  storage: 'Workspaces or control-plane state cannot be stored safely until directory ownership and space are fixed.',
+  github: 'Workspace cloning, pushing, and GitHub operations will fail without a valid GitHub credential.',
+  'oauth-registry': 'OAuth clients cannot authenticate until the client registry exists with safe permissions.',
+  'oauth-endpoints': 'OAuth discovery or anonymous 401 protection is broken on the local server.',
+  'public-url': 'Remote MCP clients such as Gemini App cannot complete HTTPS/OAuth handshake until the public endpoint passes.',
+}
+
 export function renderDoctorReport(report: DoctorReport, output: Output): void {
-  renderChecks(report.checks, output)
+  for (const check of report.checks) {
+    if (check.status === 'PASS') {
+      output.line(`[PASS] ${check.title}: ${check.detail}`)
+      continue
+    }
+    output.line(`[${check.status}] ${check.title}`)
+    output.line(`       Reason:    ${check.detail}`)
+    const impact = CHECK_IMPACT[check.id]
+    if (impact) {
+      output.line(`       Impact:    ${impact}`)
+    }
+    if (check.hint) {
+      output.line(`       Next step: ${check.hint}`)
+    }
+  }
   const failures = report.checks.filter((check) => check.status === 'FAIL').length
   const warnings = report.checks.filter((check) => check.status === 'WARN').length
   output.line(

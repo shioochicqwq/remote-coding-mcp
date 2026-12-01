@@ -1,6 +1,12 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { CLIENT_ID, validManualRedirect } from '../auth/client-registry.js'
+import {
+  CLIENT_ID,
+  createManualClient,
+  listManualClients,
+  revokeManualClient,
+  validManualRedirect,
+} from '../auth/client-registry.js'
 import { loadServerEnv } from './serverenv.js'
 import { booleanFlag, parseFlags, stringFlag, unknownPositionals } from './args.js'
 import { LAYOUT_FLAGS, layoutFromFlags } from './flags.js'
@@ -11,10 +17,8 @@ import {
   confirmAction,
   createOutput,
   currentUid,
-  firstLine,
   isRoot,
   octal,
-  run,
   slugify,
   statOrNull,
 } from './util.js'
@@ -97,6 +101,93 @@ export interface CreateClientResult {
   secret: string
 }
 
+export interface RegisteredClientInfo {
+  clientId: string
+  clientName: string
+  redirectUri: string
+  createdAt: number
+}
+
+export function clientRegistryDir(layout: Layout): string {
+  return registryDir(layout)
+}
+
+export async function listRegisteredClients(layout: Layout): Promise<RegisteredClientInfo[]> {
+  const dir = registryDir(layout)
+  const registry = statOrNull(dir)
+  if (!registry || !registry.isDirectory()) {
+    throw new CliError(`OAuth client registry ${dir} does not exist.`, 'Run "sudo rcm setup" to create it, or create a client first.')
+  }
+  try {
+    const clients = await listManualClients(dir)
+    return clients.map((client) => ({
+      clientId: client.clientId,
+      clientName: client.clientName,
+      redirectUri: client.redirectUris[0] ?? '',
+      createdAt: client.createdAt,
+    }))
+  } catch (error) {
+    throw new CliError(
+      `Listing OAuth clients failed: ${error instanceof Error ? error.message : String(error)}`,
+      'Check the registry mode (2750 root:remote-coding-mcp) and ownership.',
+    )
+  }
+}
+
+export async function revokeRegisteredClient(layout: Layout, clientId: string): Promise<void> {
+  if (!CLIENT_ID.test(clientId)) throw new CliError(`Invalid OAuth client ID "${clientId}".`)
+  const dir = registryDir(layout)
+  if (!isRoot() && (isSystemPath(layout.etc) || isSystemPath(dir))) {
+    throw new CliError(`Revoking clients in ${dir} requires root.`, 'Re-run with sudo.')
+  }
+  try {
+    await revokeManualClient(dir, clientId)
+  } catch (error) {
+    throw new CliError(`Revoking ${clientId} failed: ${error instanceof Error ? error.message : String(error)}`)
+  }
+}
+
+export function findClientSecret(
+  layout: Layout,
+  clientId: string,
+  preferredFiles: readonly string[] = [],
+): { secretFile: string; clientSecret: string } | null {
+  const candidates: string[] = []
+  const seen = new Set<string>()
+  const addCandidate = (target: string) => {
+    const resolved = path.resolve(target)
+    if (!seen.has(resolved)) {
+      seen.add(resolved)
+      candidates.push(resolved)
+    }
+  }
+  for (const file of preferredFiles) addCandidate(file)
+  try {
+    for (const entry of fs.readdirSync(layout.clientSecretsDir)) {
+      if (entry.endsWith('.json')) addCandidate(path.join(layout.clientSecretsDir, entry))
+    }
+  } catch {
+    // clientSecretsDir may not exist or be unreadable
+  }
+  for (const candidate of candidates) {
+    try {
+      const raw = fs.readFileSync(candidate, 'utf8')
+      const parsed = JSON.parse(raw) as { client_id?: unknown; client_secret?: unknown }
+      if (
+        typeof parsed.client_id === 'string' &&
+        parsed.client_id === clientId &&
+        typeof parsed.client_secret === 'string' &&
+        parsed.client_secret.trim().length > 0
+      ) {
+        return { secretFile: candidate, clientSecret: parsed.client_secret }
+      }
+    } catch {
+      // skip unreadable or malformed files
+    }
+  }
+  return null
+}
+
 export function validateClientName(name: string): string {
   const trimmed = name.trim()
   if (trimmed.length === 0 || trimmed.length > 128) {
@@ -164,22 +255,11 @@ export async function createClient(options: {
     throw new CliError(`Refusing to overwrite the existing credential file ${outputFile}.`, 'Choose another --out path; secrets are never overwritten.')
   }
   privateOutputDirectory(layout, outputFile, output)
-  const entry = path.join(layout.root, 'dist', 'src', 'index.js')
-  if (!fs.existsSync(entry)) {
-    throw new CliError(`Build output not found at ${entry}.`, 'Run "npm run build" in a source checkout or reinstall the release.')
-  }
-  const childEnv: NodeJS.ProcessEnv = { ...process.env }
-  for (const key of ['GITHUB_TOKEN', 'GH_TOKEN', 'OAUTH_ADMIN_PASSWORD', 'MCP_BEARER_TOKEN', 'CREDENTIALS_DIRECTORY']) {
-    delete childEnv[key]
-  }
-  const result = await run(
-    process.execPath,
-    [entry, 'oauth-client', 'create', registryDir(layout), name, options.redirectUri, outputFile],
-    { timeoutMs: 30_000, env: childEnv },
-  )
-  if (result.code !== 0) {
+  try {
+    await createManualClient(registryDir(layout), name, options.redirectUri, outputFile)
+  } catch (error) {
     throw new CliError(
-      `Creating the OAuth client failed: ${firstLine(result.stderr) || firstLine(result.stdout) || `exit ${result.code}`}`,
+      `Creating the OAuth client failed: ${error instanceof Error ? error.message : String(error)}`,
       'Check the registry ownership/mode (2750 root:remote-coding-mcp) and that the output directory is private and owned by you.',
     )
   }
@@ -508,11 +588,11 @@ async function runClientExport(argv: readonly string[]): Promise<number> {
   const harness = harnessRaw as HarnessEndpointId | undefined
 
   const layout = layoutFromFlags(parsed.flags)
-  const clients = await delegatedList(layout)
+  const clients = await listRegisteredClients(layout)
   const normalized = clients.map((c) => ({
-    clientId: typeof c.client_id === 'string' ? c.client_id : '',
-    clientName: typeof c.name === 'string' ? c.name : '',
-    redirectUri: typeof c.redirect_uri === 'string' ? c.redirect_uri : '',
+    clientId: c.clientId,
+    clientName: c.clientName,
+    redirectUri: c.redirectUri,
   }))
 
   let matched = normalized.find((c) => c.clientId === target)
@@ -556,39 +636,6 @@ async function runClientExport(argv: readonly string[]): Promise<number> {
   return 0
 }
 
-interface ListedClient {
-  client_id?: unknown
-  name?: unknown
-  redirect_uri?: unknown
-}
-
-async function delegatedList(layout: Layout): Promise<ListedClient[]> {
-  const registry = statOrNull(registryDir(layout))
-  if (!registry || !registry.isDirectory()) {
-    throw new CliError(`OAuth client registry ${registryDir(layout)} does not exist.`, 'Run "sudo rcm setup" to create it, or create a client first.')
-  }
-  const entry = path.join(layout.root, 'dist', 'src', 'index.js')
-  if (!fs.existsSync(entry)) throw new CliError(`Build output not found at ${entry}.`, 'Run "npm run build" or reinstall the release.')
-  const childEnv: NodeJS.ProcessEnv = { ...process.env }
-  for (const key of ['GITHUB_TOKEN', 'GH_TOKEN', 'OAUTH_ADMIN_PASSWORD', 'MCP_BEARER_TOKEN', 'CREDENTIALS_DIRECTORY']) {
-    delete childEnv[key]
-  }
-  const result = await run(process.execPath, [entry, 'oauth-client', 'list', registryDir(layout)], { timeoutMs: 20_000, env: childEnv })
-  if (result.code !== 0) {
-    throw new CliError(
-      `Listing OAuth clients failed: ${firstLine(result.stderr) || `exit ${result.code}`}`,
-      'Check the registry mode (2750 root:remote-coding-mcp) and ownership.',
-    )
-  }
-  try {
-    const parsed = JSON.parse(result.stdout) as unknown
-    if (!Array.isArray(parsed)) throw new Error('not an array')
-    return parsed as ListedClient[]
-  } catch {
-    throw new CliError('The registry listing was not valid JSON; the registry may be corrupt.')
-  }
-}
-
 async function runClientList(argv: readonly string[]): Promise<number> {
   const parsed = parseFlags(argv, { ...LAYOUT_FLAGS, json: 'boolean', help: 'boolean' })
   if (booleanFlag(parsed.flags, 'help')) {
@@ -598,11 +645,11 @@ async function runClientList(argv: readonly string[]): Promise<number> {
   if (parsed.positional.length > 0) unknownPositionals('client list', parsed.positional)
   const output = createOutput(booleanFlag(parsed.flags, 'json'))
   const layout = layoutFromFlags(parsed.flags)
-  const clients = await delegatedList(layout)
+  const clients = await listRegisteredClients(layout)
   const rows = clients.map((client) => ({
-    client_id: typeof client.client_id === 'string' ? client.client_id : '',
-    name: typeof client.name === 'string' ? client.name : '',
-    redirect_uri: typeof client.redirect_uri === 'string' ? client.redirect_uri : '',
+    client_id: client.clientId,
+    name: client.clientName,
+    redirect_uri: client.redirectUri,
   }))
   if (parsed.flags.json) {
     output.jsonOut(rows)
@@ -643,16 +690,7 @@ async function runClientRevoke(argv: readonly string[]): Promise<number> {
     output.line('Aborted.')
     return 0
   }
-  const entry = path.join(layout.root, 'dist', 'src', 'index.js')
-  if (!fs.existsSync(entry)) throw new CliError(`Build output not found at ${entry}.`, 'Run "npm run build" or reinstall the release.')
-  const childEnv: NodeJS.ProcessEnv = { ...process.env }
-  for (const key of ['GITHUB_TOKEN', 'GH_TOKEN', 'OAUTH_ADMIN_PASSWORD', 'MCP_BEARER_TOKEN', 'CREDENTIALS_DIRECTORY']) {
-    delete childEnv[key]
-  }
-  const result = await run(process.execPath, [entry, 'oauth-client', 'revoke', registryDir(layout), clientId], { timeoutMs: 20_000, env: childEnv })
-  if (result.code !== 0) {
-    throw new CliError(`Revoking ${clientId} failed: ${firstLine(result.stderr) || `exit ${result.code}`}`)
-  }
+  await revokeRegisteredClient(layout, clientId)
   if (parsed.flags.json) {
     output.jsonOut({ revoked: clientId })
     return 0

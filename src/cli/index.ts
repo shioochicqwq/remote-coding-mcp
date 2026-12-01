@@ -2,6 +2,8 @@ import { booleanFlag, parseFlags, unknownPositionals } from './args.js'
 import { LAYOUT_FLAGS, layoutFromFlags } from './flags.js'
 import { installedVersion } from './layout.js'
 import { renderDoctorReport, runDoctor } from './doctor.js'
+import { runConfig } from './config-cmd.js'
+import { runConnect } from './connect.js'
 import { runDev } from './dev.js'
 import { runSetup } from './setup.js'
 import { isServiceAction, runLogs, runServiceAction, runStatus } from './service.js'
@@ -19,25 +21,27 @@ export const MAIN_USAGE = [
   '',
   'Usage: rcm <command> [options]',
   '',
-  'Commands:',
-  '  setup                 interactive installer (or --non-interactive with flags)',
-  '  dev [--init]          start local dev server with .env loading and safe defaults',
-  '  start|stop|restart    control the systemd unit',
-  '  status                version, unit state, listen address, profile, storage',
-  '  logs [--lines N]      last N journal entries',
-  '  doctor [--json]       read-only health checks; exit non-zero on FAIL',
-  '  update [--version V]  verified release update with automatic rollback',
-  '  client create <name> [redirect] [--preset P] [--out FILE]',
-  '  client export <id|name> [--format F] [--harness H] [--secret-file FILE]',
-  '  client list           registered clients (never prints secrets)',
-  '  client revoke <id>    revoke a client (no restart needed)',
-  '  workspace list        workspaces from the control-plane state',
-  '  workspace clean       preview and delete workspace checkouts',
+  'Getting started:',
+  '  setup                 interactive 5-step setup wizard (or --non-interactive with flags)',
+  '  connect               register or reuse the Gemini OAuth client and show connection details',
+  '  status                concise overview of service, endpoint, GitHub, runtime, Gemini & workspaces',
+  '  doctor [--json]       read-only diagnostics with reasons, impact and next steps',
+  '  config [section]      lightweight interactive editor for individual settings',
+  '',
+  'Operations:',
   '  runtime detect|status|use|enable|disable  manage coding runtime providers',
-  '  model setup|status|test  configure, inspect and probe the model broker',
-  '  proxy init <caddy|cloudflared|tailscale>  generate HTTPS reverse-proxy config',
+  '  logs [--lines N]      last N service log entries',
+  '  update [--version V]  verified release update with automatic rollback',
   '  uninstall [--purge]   remove unit and releases (keeps data unless --purge)',
-  '  version               print CLI, Node and release information',
+  '',
+  'Advanced & low-level commands:',
+  '  client create|export|list|revoke          manage OAuth clients directly',
+  '  workspace list|clean                      inspect and clean workspace checkouts',
+  '  model setup|status|test                   configure, inspect and probe the model broker',
+  '  proxy init <caddy|cloudflared|tailscale>  generate HTTPS reverse-proxy config snippets',
+  '  dev [--init]                              start local dev server with .env loading',
+  '  start|stop|restart                        control the systemd / launchd service directly',
+  '  version                                   print CLI, Node and release information',
   '',
   'Common options:',
   '  --prefix DIR          install prefix (env RCM_PREFIX, default /opt/remote-coding-mcp)',
@@ -122,6 +126,8 @@ export async function main(argv: readonly string[]): Promise<number> {
     }
     if (command === 'version' || command === '--version' || command === '-v') return await runVersion(rest)
     if (command === 'setup') return await runSetup(rest)
+    if (command === 'connect') return await runConnect(rest)
+    if (command === 'config') return await runConfig(rest)
     if (command === 'dev') return await runDev(rest)
     if (isServiceAction(command)) return await runServiceAction(command, rest)
     if (command === 'status') return await runStatus(rest)

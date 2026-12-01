@@ -14,8 +14,16 @@ import {
   type Layout,
 } from './layout.js'
 import { CLIENT_PRESETS, createClient, validateClientName, type CreateClientResult } from './client.js'
+import { connectGemini, type ConnectGeminiResult } from './connect.js'
 import { formatInstallHint, type DependencyKey } from './deps.js'
 import { renderDoctorReport, runDoctor } from './doctor.js'
+import {
+  renderEndpointVerification,
+  runConfigureHttpsStep,
+  verifyPublicEndpoint,
+  type ConfigureHttpsStepResult,
+  type PublicEndpointVerification,
+} from './https-setup.js'
 import {
   LAUNCHD_LABEL,
   getLaunchdStatus,
@@ -103,6 +111,8 @@ interface SetupValues {
   /** True when the user explicitly confirmed full-access during the interactive runtime step. */
   fullAccessConfirmed?: boolean
   runtimeSelection?: SelectRuntimeStepResult | null
+  httpsStep?: ConfigureHttpsStepResult | null
+  connectGeminiNow?: boolean
 }
 
 interface SetupResult {
@@ -294,30 +304,21 @@ async function collectInteractive(
     }
     output.line('')
 
-    // [4/5] Configure HTTPS endpoint (Phase 1 safe placeholder; Phase 2 adds Caddy/Cloudflare/existing/manual)
+    // [4/5] Configure HTTPS endpoint
     printSetupStep(4, SETUP_STEP_TITLES.length, SETUP_STEP_TITLES[3], output)
-    const suggestedUrl = isDarwin ? `http://127.0.0.1:${values.port}` : (values.publicUrl || undefined)
-    let resolvedPublicUrl: string | null = null
-    while (!resolvedPublicUrl) {
-      const rawUrl = await prompter.ask(
-        isDarwin ? 'Local loopback origin' : 'Public HTTPS origin (e.g. https://mcp.example.com)',
-        suggestedUrl,
-      )
-      try {
-        resolvedPublicUrl = validatePublicUrl(rawUrl)
-      } catch (error) {
-        output.warn(error instanceof CliError ? error.message : String(error))
-        if (error instanceof CliError && error.hint) output.line(`  ${error.hint}`)
-      }
-    }
-    values.publicUrl = resolvedPublicUrl
-    output.line(`  ✓ Endpoint origin: ${resolvedPublicUrl}`)
-    if (!isDarwin) {
-      output.line(`  Tip: run "rcm proxy init caddy" or "rcm proxy init cloudflared" to configure HTTPS -> 127.0.0.1:${values.port}.`)
-    }
+    const httpsStep = await runConfigureHttpsStep({
+      layout,
+      port: values.port ?? 3101,
+      prompter,
+      output,
+      existingPublicUrl: values.publicUrl,
+      isDarwin,
+    })
+    values.httpsStep = httpsStep
+    values.publicUrl = httpsStep.publicUrl
     output.line('')
 
-    // [5/5] Connect Gemini (Phase 1 safe placeholder; Phase 2 integrates full rcm connect flow)
+    // [5/5] Connect Gemini
     printSetupStep(5, SETUP_STEP_TITLES.length, SETUP_STEP_TITLES[4], output)
     if (values.clientName) {
       if (!values.clientRedirect) {
@@ -325,18 +326,17 @@ async function collectInteractive(
       }
     } else {
       const alreadyHasClients = hasExistingOAuthClients(layout.clientsDir)
-      const defaultSecretFile = path.join(layout.clientSecretsDir, 'gemini.json')
-      if (alreadyHasClients && fs.existsSync(defaultSecretFile)) {
-        output.line(`  ✓ Existing Gemini client configuration found (${defaultSecretFile})`)
+      const connectNow = await prompter.askYesNo(
+        alreadyHasClients
+          ? 'Reuse or register the Gemini OAuth client now?'
+          : 'Register a Gemini OAuth client now?',
+        true,
+      )
+      values.connectGeminiNow = connectNow
+      if (connectNow) {
+        output.line(`  ✓ Will configure Gemini OAuth client (${CLIENT_PRESETS.gemini.redirectUri})`)
       } else {
-        const registerGemini = await prompter.askYesNo('Register a Gemini OAuth client now?', !alreadyHasClients)
-        if (registerGemini) {
-          values.clientName = CLIENT_PRESETS.gemini.label
-          values.clientRedirect = CLIENT_PRESETS.gemini.redirectUri
-          output.line(`  ✓ Will register OAuth client "${values.clientName}" (${values.clientRedirect})`)
-        } else {
-          output.line('  Skipped for now; you can create a client later with "rcm client create --preset gemini".')
-        }
+        output.line('  Skipped for now; you can connect Gemini anytime with "rcm connect".')
       }
     }
     output.line('')
@@ -894,7 +894,7 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
     output.line(`  isolation:     ${fullAccess ? 'NONE (full access)' : 'bubblewrap sandbox'}`)
     output.line(`  GitHub token:  ${credential.token ? 'available (not printed)' : 'MISSING'}`)
     output.line(`  ${isDarwin ? 'LaunchAgent:  ' : 'systemd unit: '} ${installService ? 'install and start' : 'skip (--no-service)'}`)
-    output.line(`  OAuth client:  ${values.clientName ? values.clientName : 'not created'}`)
+    output.line(`  OAuth client:  ${values.clientName ? values.clientName : values.connectGeminiNow ? 'Gemini (reuse or register)' : 'not created'}`)
     if (!(await confirmAction('Proceed with these settings?', false))) {
       output.line('Aborted.')
       throw new CliError('Setup cancelled.', 'Re-run when ready; no changes were made.')
@@ -1047,6 +1047,7 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
     }
   }
   let client: CreateClientResult | null = null
+  let geminiConnect: ConnectGeminiResult | null = null
   if (values.clientName && values.clientRedirect) {
     client = await createClient({
       layout,
@@ -1055,12 +1056,24 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
       outFile: values.clientOut,
       output,
     })
+  } else if (values.connectGeminiNow) {
+    geminiConnect = await connectGemini({
+      layout,
+      output,
+      outFile: values.clientOut,
+    })
   }
+
+  let endpointVerification: PublicEndpointVerification | null = null
+  if (serviceStarted && !isLoopbackHostname(new URL(publicUrl).hostname)) {
+    endpointVerification = await verifyPublicEndpoint(publicUrl)
+  }
+
   const doctor = await runDoctor(layout, { serviceUser: SERVICE_USER })
   if (!output.json) renderDoctorReport(doctor, output)
   const result: SetupResult = {
     ok: installService ? doctor.ok : true,
-    changed: changed.length > 0 || client !== null,
+    changed: changed.length > 0 || client !== null || (geminiConnect !== null && geminiConnect.status !== 'reused'),
     serviceInstalled: installService,
     serviceStarted,
     fullAccess,
@@ -1089,15 +1102,61 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
     },
   }
   if (!output.json) {
+    const mcpUrl = `${publicUrl.replace(/\/+$/, '')}/mcp`
+    const firstRepo = repos[0] === '*' ? 'owner/repo' : repos[0]
     output.line('')
-    output.line(installService ? 'Setup complete.' : 'Setup complete (files only; --no-service).')
-    for (const line of connectionLines(layout, env.port, publicUrl, client, fullAccess)) output.line(line)
+    output.line(installService ? 'Setup summary:' : 'Setup summary (files only; --no-service):')
+    if (serviceStarted) {
+      output.line(`  ✓ Service running locally (http://127.0.0.1:${env.port}/healthz)`)
+    } else {
+      output.line(`  ! Service not started (${installService ? 'check rcm logs' : '--no-service'})`)
+    }
+    if (endpointVerification) {
+      if (endpointVerification.ok) {
+        output.line(`  ✓ Public HTTPS endpoint verified (${publicUrl})`)
+      } else {
+        output.line(`  ! Public HTTPS endpoint not verified yet (${endpointVerification.summary})`)
+        renderEndpointVerification(endpointVerification, output, '    ')
+      }
+    } else if (isLoopbackHostname(new URL(publicUrl).hostname)) {
+      output.line(`  ! Endpoint is loopback (${publicUrl}); public HTTPS not configured`)
+    } else {
+      output.line(`  ! Public HTTPS endpoint configured (${publicUrl}), not yet verified`)
+    }
+    if (geminiConnect) {
+      if (geminiConnect.status === 'existing-secret-missing') {
+        output.line(`  ! Gemini client registered (${geminiConnect.clientId}), but secret file is missing — run "rcm connect --rotate"`)
+      } else {
+        output.line(`  ✓ Gemini client registered (waiting for Gemini connection)`)
+      }
+    } else if (client) {
+      output.line(`  ✓ OAuth client "${client.clientName}" registered (waiting for client connection)`)
+    } else {
+      output.line('  ! No Gemini client registered yet — run "rcm connect"')
+    }
+
+    output.line('')
+    output.line(`MCP URL:         ${mcpUrl}`)
+    if (geminiConnect && (geminiConnect.configFile || geminiConnect.secretFile)) {
+      output.line(`Private config:  ${geminiConnect.configFile ?? geminiConnect.secretFile} (mode 0600)`)
+      output.line(`Client ID:       ${geminiConnect.clientId}`)
+    } else if (client) {
+      output.line(`Client ID:       ${client.clientId}`)
+      output.line(`Client secret:   ${client.secret}`)
+      output.line(`Secret file:     ${client.secretFile} (mode 0600, shown once)`)
+    } else {
+      for (const line of connectionLines(layout, env.port, publicUrl, client, fullAccess)) output.line(line)
+    }
+
+    output.line('')
+    output.line('Try this first prompt in Gemini after connecting:')
+    output.line(`  "List my allowed repositories and open a workspace for ${firstRepo}."`)
     output.line('')
     if (installService) {
-      output.line('Next steps:')
-      output.line('  1. rcm doctor            (read-only health check)')
-      output.line('  2. rcm client create ... (one client per MCP client)')
-      output.line('  3. rcm status / rcm logs --lines 100')
+      output.line('Useful commands:')
+      output.line('  rcm status               (check service, endpoint and Gemini registration)')
+      output.line('  rcm connect              (view or rotate Gemini App connection details)')
+      output.line('  rcm doctor               (read-only full diagnostic check)')
     } else {
       if (isDarwin) {
         output.line('The LaunchAgent was not installed. Re-run without --no-service and with --full-access to install it.')
