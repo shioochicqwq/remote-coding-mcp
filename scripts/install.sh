@@ -261,7 +261,7 @@ esac
 # acceptable only as an ancestor of another protected directory.
 check_offline_prefix() {
   case "$PREFIX" in /*) ;; *) die "--prefix must be absolute for --tarball" ;; esac
-  [ "$(realpath -m -- "$PREFIX")" = "$PREFIX" ] || die "--prefix must be a canonical path without symlinks"
+  [ "$(realpath -m -- "$PREFIX/releases")" = "$PREFIX/releases" ] || die "release directories must have canonical paths without symlinks"
   directory="$PREFIX/releases"
   while [ "$directory" != / ]; do
     if [ -e "$directory" ]; then
@@ -492,7 +492,7 @@ if [ "$NON_INTERACTIVE" -eq 0 ] && [ ! -t 0 ]; then
   fi
 fi
 
-SETUP_CMD="exec $(quote "$NODE_BIN") $(quote "${PREFIX}/isolated-current/bin/rcm.mjs") setup --prefix $(quote "$PREFIX")"
+SETUP_CMD="exec $(quote "$NODE_BIN") $(quote "$TARGET/bin/rcm.mjs") setup --prefix $(quote "$PREFIX")"
 if [ "$NON_INTERACTIVE" -eq 1 ]; then
   SETUP_CMD="$SETUP_CMD --non-interactive"
 fi

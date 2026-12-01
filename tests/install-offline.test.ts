@@ -102,12 +102,26 @@ test('offline installer honors explicit checksum paths, publishes verified root-
   assert.equal(fs.readlinkSync(f.link), `releases/${version}`)
   const stat = fs.statSync(cli)
   assert.equal(stat.uid, 0)
-  assert.equal(stat.gid, 0)
+  assert.equal(stat.gid, fs.statSync(target).gid)
   assert.equal(stat.mode & 0o777, 0o644)
   const again = f.install(['--sha256sums', separate])
   assert.notEqual(again.status, 0)
   assert.match(again.stderr, /refusing to substitute an existing release/)
   assert.equal(fs.readlinkSync(f.link), `releases/${version}`)
+})
+
+test('offline installer refuses a symlinked release directory', { skip }, t => {
+  const f = fixture(t)
+  f.checksums()
+  const releases = path.join(f.prefix, 'releases')
+  const moved = path.join(f.prefix, 'elsewhere')
+  assert.equal(fs.realpathSync(releases), releases)
+  assert.equal(root('/usr/bin/mv', ['-T', '--', releases, moved]).status, 0)
+  assert.equal(root('/usr/bin/ln', ['-s', moved, releases]).status, 0)
+  const result = f.install()
+  assert.notEqual(result.status, 0)
+  assert.match(result.stderr, /canonical paths without symlinks/)
+  f.unchanged()
 })
 
 for (const [option, reason] of [

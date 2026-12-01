@@ -60,7 +60,7 @@ npm start
 生产环境建议使用 `rcm` 管理安装、OAuth 客户端登记与 systemd 单元（详细步骤见 [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md)）。`scripts/install.sh` 支持自动检测当前发行版并在缺少 `git`/`rg`/`bwrap`/`node` 等依赖时直接输出对应发行版的一键安装命令：
 
 - **安装已发布版本**：`sudo bash scripts/install.sh --version <release-version>`（仅适用于 [GitHub Releases](https://github.com/shioochicqwq/remote-coding-mcp/releases) 中已有对应平台发布包与 `SHA256SUMS` 的版本）。
-- **离线 / 源码预构建包安装（`--tarball`）**：仅使用自己从可信源码构建的包，或从可信渠道取得的包和校验文件。`--sha256sums` 可指定校验文件，省略时读取包旁的 `SHA256SUMS`；必须有唯一匹配的 SHA256 条目，校验失败不会解包，也不会替换 `isolated-current`。现有同版本目录不会被复用或覆盖；已有生产部署时，先保留回滚点再安装。
+- **离线 / 源码预构建包安装（`--tarball`）**：仅使用自己从可信源码构建的包，或从可信渠道取得的包和校验文件。`--sha256sums` 可指定校验文件，省略时读取包旁的 `SHA256SUMS`；必须有唯一匹配的 SHA256 条目，校验失败不会解包，也不会替换 `isolated-current`。安装目录必须位于 root 管理、无符号链接的路径下。现有同版本目录不会被复用或覆盖；已有生产部署时，先保留回滚点再安装。
 
 ```bash
 umask 022
