@@ -1,6 +1,5 @@
 import crypto from 'node:crypto'
 import fs from 'node:fs'
-import os from 'node:os'
 import path from 'node:path'
 import { validManualRedirect } from '../auth/client-registry.js'
 import { booleanFlag, numberFlag, parseFlags, stringFlag, unknownPositionals, type ParsedFlags } from './args.js'
@@ -14,7 +13,7 @@ import {
   parseEnvText,
   type Layout,
 } from './layout.js'
-import { createClient, validateClientName, type CreateClientResult } from './client.js'
+import { CLIENT_PRESETS, createClient, validateClientName, type CreateClientResult } from './client.js'
 import { formatInstallHint, type DependencyKey } from './deps.js'
 import { renderDoctorReport, runDoctor } from './doctor.js'
 import {
@@ -36,6 +35,18 @@ import {
   REQUIRED_GIT,
   REQUIRED_NODE,
 } from './probe.js'
+import {
+  SETUP_STEP_TITLES,
+  formatEnvironmentLines,
+  inspectEnvironment,
+  printSetupBanner,
+  printSetupStep,
+  runConnectGithubStep,
+  runSelectRuntimeStep,
+  runtimeEnvOverrides,
+  type EnvironmentInspection,
+  type SelectRuntimeStepResult,
+} from './setup-steps.js'
 import {
   CliError,
   type Check,
@@ -80,12 +91,18 @@ interface SetupValues {
   publicUrl?: string
   repos?: string
   githubTokenFile?: string
+  /** In-memory token collected interactively (written 0600, never logged). */
+  githubTokenInline?: string
+  githubTokenSource?: 'github-token-file-flag' | 'env-file' | 'environment' | 'gh' | 'prompt'
   clientName?: string
   clientRedirect?: string
   clientOut?: string
   installService: boolean
   /** true: full access, false: sandboxed, undefined: keep the existing mode / default. */
   fullAccess?: boolean
+  /** True when the user explicitly confirmed full-access during the interactive runtime step. */
+  fullAccessConfirmed?: boolean
+  runtimeSelection?: SelectRuntimeStepResult | null
 }
 
 interface SetupResult {
@@ -181,13 +198,23 @@ function validateSetupValues(values: SetupValues, nonInteractive: boolean): {
   return { port, publicUrl, repos }
 }
 
+function hasExistingOAuthClients(clientsDir: string): boolean {
+  try {
+    return fs.readdirSync(clientsDir).some((entry) => entry.endsWith('.json'))
+  } catch {
+    return false
+  }
+}
+
 async function collectInteractive(
   values: SetupValues,
-  defaults: Pick<Layout, 'prefix' | 'etc' | 'varRoot'>,
-  askIsolation: boolean,
+  layout: Layout,
+  priorEnv: Record<string, string>,
   existingFullAccess: boolean,
+  explicitSandboxedFlag: boolean,
   isDarwin: boolean,
-): Promise<void> {
+  output: Output,
+): Promise<EnvironmentInspection> {
   if (!process.stdin.isTTY) {
     throw new CliError(
       'stdin is not a TTY.',
@@ -196,33 +223,125 @@ async function collectInteractive(
   }
   const prompter = new Prompter()
   try {
-    values.prefix = await prompter.ask('Install prefix', defaults.prefix)
-    values.etc = await prompter.ask('Configuration directory', defaults.etc)
-    values.varRoot = await prompter.ask('State and workspace root', defaults.varRoot)
-    const portText = await prompter.ask('Loopback port (>= 1024)', String(values.port ?? 3101))
-    values.port = Number(portText)
-    const suggestedUrl = isDarwin ? `http://127.0.0.1:${values.port}` : `https://${os.hostname() || 'mcp.example.com'}`
-    values.publicUrl = await prompter.ask(isDarwin ? 'Local loopback origin' : 'Public HTTPS origin', values.publicUrl ?? suggestedUrl)
-    values.repos = await prompter.ask('Allowed repositories (exact owner/repo, comma separated, or *)', values.repos ?? '*')
-    values.githubTokenFile = await prompter.ask(
-      'GitHub token file (empty: reuse existing token or "gh auth token")',
-      values.githubTokenFile ?? '',
-    )
-    values.clientName = await prompter.ask('Create an OAuth client now (name, empty to skip)', values.clientName ?? '')
-    if (values.clientName) {
-      values.clientRedirect = await prompter.ask('Exact client redirect URI', values.clientRedirect ?? '')
-      values.clientOut = await prompter.ask('Secret output file (absolute, empty for default)', values.clientOut ?? '')
+    printSetupBanner(output)
+
+    // [1/5] Check environment
+    printSetupStep(1, SETUP_STEP_TITLES.length, SETUP_STEP_TITLES[0], output)
+    const initialFullAccess = values.fullAccess ?? existingFullAccess
+    const preferredPort = values.port ?? 3101
+    const inspection = await inspectEnvironment(layout, {
+      preferredPort,
+      installService: values.installService,
+      fullAccess: initialFullAccess,
+      isDarwin,
+    })
+    for (const line of formatEnvironmentLines(inspection)) {
+      output.line(`  ${line}`)
     }
-    if (askIsolation) {
-      const isolation = await prompter.ask(
-        'Execution isolation: 1 = bubblewrap sandbox (recommended), 2 = full access (no sandbox)',
-        values.fullAccess === true || existingFullAccess ? '2' : '1',
+    output.line('')
+
+    // Resolve loopback port (suggest next free port on conflict without stopping other services)
+    if (inspection.portResolution.conflict) {
+      const suggested = inspection.portResolution.suggestedPort ?? preferredPort + 1
+      let chosenPort: number | null = null
+      while (chosenPort === null) {
+        const portText = await prompter.ask(
+          `Loopback port ${preferredPort} is in use. Enter port to use (>= 1024)`,
+          String(suggested),
+        )
+        try {
+          chosenPort = validatePort(Number(portText))
+        } catch (error) {
+          output.warn(error instanceof CliError ? error.message : String(error))
+        }
+      }
+      values.port = chosenPort
+      output.line(`  ✓ Using loopback port ${chosenPort}`)
+      output.line('')
+    } else {
+      values.port = inspection.portResolution.port
+    }
+
+    // [2/5] Connect GitHub
+    printSetupStep(2, SETUP_STEP_TITLES.length, SETUP_STEP_TITLES[1], output)
+    const githubResult = await runConnectGithubStep({
+      layout,
+      prompter,
+      output,
+      existingRepos: values.repos,
+      explicitTokenFile: values.githubTokenFile,
+    })
+    values.githubTokenInline = githubResult.token
+    values.githubTokenSource = githubResult.source
+    values.repos = githubResult.repos.join(',')
+    output.line('')
+
+    // [3/5] Select coding runtime
+    printSetupStep(3, SETUP_STEP_TITLES.length, SETUP_STEP_TITLES[2], output)
+    const runtimeSelection = await runSelectRuntimeStep({
+      prompter,
+      output,
+      deploymentProfile: 'isolated',
+      execBackend: initialFullAccess ? 'local' : 'sandbox',
+      fullAccess: initialFullAccess,
+      existingEnvValues: priorEnv,
+      explicitSandboxedFlag,
+    })
+    values.runtimeSelection = runtimeSelection
+    if (runtimeSelection.switchedToFullAccess) {
+      values.fullAccess = true
+      values.fullAccessConfirmed = true
+    }
+    output.line('')
+
+    // [4/5] Configure HTTPS endpoint (Phase 1 safe placeholder; Phase 2 adds Caddy/Cloudflare/existing/manual)
+    printSetupStep(4, SETUP_STEP_TITLES.length, SETUP_STEP_TITLES[3], output)
+    const suggestedUrl = isDarwin ? `http://127.0.0.1:${values.port}` : (values.publicUrl || undefined)
+    let resolvedPublicUrl: string | null = null
+    while (!resolvedPublicUrl) {
+      const rawUrl = await prompter.ask(
+        isDarwin ? 'Local loopback origin' : 'Public HTTPS origin (e.g. https://mcp.example.com)',
+        suggestedUrl,
       )
-      values.fullAccess = isolation.trim() === '2'
+      try {
+        resolvedPublicUrl = validatePublicUrl(rawUrl)
+      } catch (error) {
+        output.warn(error instanceof CliError ? error.message : String(error))
+        if (error instanceof CliError && error.hint) output.line(`  ${error.hint}`)
+      }
     }
-    if (values.installService) {
-      values.installService = await prompter.askYesNo(`Install and start the ${isDarwin ? 'user LaunchAgent' : 'systemd service'}?`, true)
+    values.publicUrl = resolvedPublicUrl
+    output.line(`  ✓ Endpoint origin: ${resolvedPublicUrl}`)
+    if (!isDarwin) {
+      output.line(`  Tip: run "rcm proxy init caddy" or "rcm proxy init cloudflared" to configure HTTPS -> 127.0.0.1:${values.port}.`)
     }
+    output.line('')
+
+    // [5/5] Connect Gemini (Phase 1 safe placeholder; Phase 2 integrates full rcm connect flow)
+    printSetupStep(5, SETUP_STEP_TITLES.length, SETUP_STEP_TITLES[4], output)
+    if (values.clientName) {
+      if (!values.clientRedirect) {
+        values.clientRedirect = await prompter.ask('Exact client redirect URI', CLIENT_PRESETS.gemini.redirectUri)
+      }
+    } else {
+      const alreadyHasClients = hasExistingOAuthClients(layout.clientsDir)
+      const defaultSecretFile = path.join(layout.clientSecretsDir, 'gemini.json')
+      if (alreadyHasClients && fs.existsSync(defaultSecretFile)) {
+        output.line(`  ✓ Existing Gemini client configuration found (${defaultSecretFile})`)
+      } else {
+        const registerGemini = await prompter.askYesNo('Register a Gemini OAuth client now?', !alreadyHasClients)
+        if (registerGemini) {
+          values.clientName = CLIENT_PRESETS.gemini.label
+          values.clientRedirect = CLIENT_PRESETS.gemini.redirectUri
+          output.line(`  ✓ Will register OAuth client "${values.clientName}" (${values.clientRedirect})`)
+        } else {
+          output.line('  Skipped for now; you can create a client later with "rcm client create --preset gemini".')
+        }
+      }
+    }
+    output.line('')
+
+    return inspection
   } finally {
     prompter.close()
   }
@@ -428,8 +547,10 @@ function desiredEnv(
   layout: Layout,
   values: { port: number; publicUrl: string; repos: string[] },
   fullAccess: boolean,
+  runtimeSelection?: SelectRuntimeStepResult | null,
+  priorEnv?: Record<string, string>,
 ): Record<string, string> {
-  return {
+  const base: Record<string, string> = {
     DEPLOYMENT_PROFILE: 'isolated',
     EXEC_BACKEND: fullAccess ? 'local' : 'sandbox',
     ...(fullAccess ? { ALLOW_UNSANDBOXED_EXEC: '1' } : {}),
@@ -442,6 +563,15 @@ function desiredEnv(
     DATA_DIR: layout.dataDir,
     WORKSPACE_DIR: layout.workspaceDir,
   }
+  if (runtimeSelection) {
+    if (runtimeSelection.provider !== 'native') {
+      Object.assign(base, runtimeEnvOverrides(runtimeSelection))
+    } else if (priorEnv?.RUNTIME_PROVIDER && priorEnv.RUNTIME_PROVIDER !== 'native') {
+      base.RUNTIME_PROVIDER = 'native'
+      base.RUNTIME_TOOL_MODE = 'compatible'
+    }
+  }
+  return base
 }
 
 function connectionLines(
@@ -555,6 +685,7 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
     validateLaunchAgentSetup(values.fullAccess)
     if (isRoot()) throw new CliError('Run macOS LaunchAgent setup as the logged-in user, not with sudo.')
   }
+  let interactiveInspection: EnvironmentInspection | null = null
   if (!nonInteractive) {
     // Seed the wizard with the current installation so re-running setup does not
     // silently change the port, public URL, repository policy or isolation mode.
@@ -579,12 +710,14 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
     if (!values.publicUrl && prior.PUBLIC_BASE_URL) values.publicUrl = prior.PUBLIC_BASE_URL
     if (!values.repos && prior.ALLOWED_REPOS) values.repos = prior.ALLOWED_REPOS
     const priorFullAccess = prior.EXEC_BACKEND === 'local' && prior.ALLOW_UNSANDBOXED_EXEC === '1'
-    await collectInteractive(
+    interactiveInspection = await collectInteractive(
       values,
       preliminary,
-      !isDarwin && !booleanFlag(flags, 'full-access') && !booleanFlag(flags, 'sandboxed'),
+      prior,
       priorFullAccess,
+      booleanFlag(flags, 'sandboxed'),
       isDarwin,
+      output,
     )
   }
   const { port, publicUrl, repos } = validateSetupValues(values, nonInteractive)
@@ -629,7 +762,7 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
       `Re-run with sudo, for example: sudo ${path.join(layout.root, 'bin', 'rcm.mjs')} setup ${nonInteractive ? '--non-interactive ' : ''}--prefix ${layout.prefix} --etc ${layout.etc} --var ${layout.varRoot}`,
     )
   }
-  const tools = await detectToolchain()
+  const tools = interactiveInspection ? interactiveInspection.toolchain : await detectToolchain()
   const checks = toolchainChecks(tools, installService, fullAccess)
   const existingUser = isDarwin ? null : lookupUser(SERVICE_USER)
   if (isDarwin || fullAccess) {
@@ -645,7 +778,7 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
       ),
     )
   } else {
-    const probe = await probeSandbox({ runAsUser: existingUser && isRoot() ? SERVICE_USER : undefined })
+    const probe = interactiveInspection?.sandboxProbe ?? (await probeSandbox({ runAsUser: existingUser && isRoot() ? SERVICE_USER : undefined }))
     checks.push(
       makeCheck(
         'sandbox',
@@ -656,7 +789,13 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
       ),
     )
   }
-  const credential: GithubToken = await resolveGithubToken(layout, values.githubTokenFile)
+  const credential: GithubToken = values.githubTokenInline
+    ? {
+        token: values.githubTokenInline,
+        source: values.githubTokenSource === 'prompt' ? 'environment' : (values.githubTokenSource ?? 'environment'),
+        file: values.githubTokenSource === 'env-file' ? layout.githubTokenFile : null,
+      }
+    : await resolveGithubToken(layout, values.githubTokenFile)
   if (!credential.token) {
     checks.push(
       makeCheck(
@@ -668,12 +807,22 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
       ),
     )
   } else {
+    const sourceLabel =
+      values.githubTokenSource === 'prompt'
+        ? 'interactive input'
+        : credential.source === 'env-file'
+          ? layout.githubTokenFile
+          : credential.source === 'github-token-file-flag'
+            ? 'the supplied token file'
+            : credential.source === 'gh'
+              ? 'gh auth token'
+              : 'GITHUB_TOKEN'
     checks.push(
       makeCheck(
         'github',
         'GitHub credential',
         'PASS',
-        `credential loaded from ${credential.source === 'env-file' ? layout.githubTokenFile : credential.source === 'github-token-file-flag' ? 'the supplied token file' : credential.source === 'gh' ? 'gh auth token' : 'GITHUB_TOKEN'} (not printed)`,
+        `credential loaded from ${sourceLabel} (not printed)`,
       ),
     )
   }
@@ -719,7 +868,7 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
           'OAuth, workspace ownership and the Git broker stay enforced, but kernel-level isolation is gone.',
       )
     }
-    if (values.fullAccess === true && !booleanFlag(flags, 'yes')) {
+    if (values.fullAccess === true && !values.fullAccessConfirmed && !booleanFlag(flags, 'yes')) {
       if (!process.stdin.isTTY) {
         throw new CliError(
           'Enabling --full-access requires explicit confirmation.',
@@ -782,7 +931,7 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
   if (credential.token) {
     record('github-token', await writeManagedFile(layout.githubTokenFile, `${credential.token}\n`, { mode: 0o600, ...rootOwner }))
   }
-  const desired = desiredEnv(layout, { port, publicUrl, repos }, fullAccess)
+  const desired = desiredEnv(layout, { port, publicUrl, repos }, fullAccess, values.runtimeSelection, existingEnvValues)
   const merged = mergeEnvText(existingEnvText, desired, fullAccess ? [] : ['ALLOW_UNSANDBOXED_EXEC'])
   record('env', await writeManagedFile(layout.envFile, merged.text, { mode: 0o600, ...rootOwner }))
   if (merged.changedKeys.length > 0) {

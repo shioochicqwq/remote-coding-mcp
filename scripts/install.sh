@@ -3,7 +3,7 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/shioochicqwq/remote-coding-mcp/main/scripts/install.sh | sudo bash
 #   curl -fsSL .../scripts/install.sh | sudo bash -s -- --version 0.2.0 --non-interactive --port 3101 --public-url https://mcp.example.com --repos '*'
-#   sudo bash scripts/install.sh --tarball ./remote-coding-mcp-0.3.0-preview.2-linux-x64.tar.gz
+#   sudo bash scripts/install.sh --tarball ./remote-coding-mcp-0.3.0-preview.3-linux-x64.tar.gz
 #
 # The script downloads a published release archive and SHA256SUMS over HTTPS
 # (or installs from a local --tarball and trusted SHA256SUMS), verifies the
@@ -16,7 +16,9 @@ VERSION="${RCM_VERSION:-}"
 TARBALL=""
 SHA256SUMS_FILE=""
 NON_INTERACTIVE=0
+NO_SETUP=0
 ASSUME_YES=0
+FULL_ACCESS=0
 PASSTHROUGH=""
 
 usage() {
@@ -30,6 +32,7 @@ Usage: install.sh [options] [-- setup-options]
   --prefix DIR        install prefix (default: /opt/remote-coding-mcp, env RCM_PREFIX)
   --non-interactive   pass --non-interactive to "rcm setup" (requires --port,
                       --public-url and --repos)
+  --no-setup          install the release and rcm binary only; skip running "rcm setup"
   --yes               accept confirmations (passed to rcm setup)
   --full-access       opt-in DANGEROUS mode: disable the bubblewrap sandbox
                       (forwarded to "rcm setup --full-access"; requires --yes)
@@ -77,35 +80,111 @@ detect_distro() {
   printf '%s' "unknown"
 }
 
+detect_distro_label() {
+  if [ -r /etc/os-release ]; then
+    LABEL="$(sed -n 's/^PRETTY_NAME=//p' /etc/os-release | head -n 1 | tr -d '"' | tr -d "'")"
+    if [ -n "$LABEL" ]; then
+      printf '%s' "$LABEL"
+      return
+    fi
+  fi
+  printf '%s' "$(detect_distro)"
+}
+
+has_tty() {
+  if [ -t 0 ]; then
+    return 0
+  fi
+  if [ -r /dev/tty ] && ( : < /dev/tty ) 2>/dev/null; then
+    return 0
+  fi
+  return 1
+}
+
+prompt_confirm() {
+  PROMPT_MSG="$1"
+  DEFAULT_ANSWER="${2:-y}"
+  if [ "$NON_INTERACTIVE" -eq 1 ]; then
+    return 1
+  fi
+  if [ "$ASSUME_YES" -eq 1 ]; then
+    return 0
+  fi
+  if ! has_tty; then
+    return 1
+  fi
+  if [ "$DEFAULT_ANSWER" = "y" ]; then
+    SUFFIX="[Y/n]"
+  else
+    SUFFIX="[y/N]"
+  fi
+  printf '[install] %s %s ' "$PROMPT_MSG" "$SUFFIX" >&2
+  ANSWER=""
+  if [ -t 0 ]; then
+    IFS= read -r ANSWER || ANSWER=""
+  else
+    IFS= read -r ANSWER < /dev/tty || ANSWER=""
+  fi
+  case "$ANSWER" in
+    '')
+      [ "$DEFAULT_ANSWER" = "y" ]
+      return
+      ;;
+    [Yy]|[Yy][Ee][Ss])
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+pkg_name_for() {
+  DEP="$1"
+  DISTRO="$2"
+  case "$DEP" in
+    curl) printf '%s' "curl" ;;
+    tar) printf '%s' "tar" ;;
+    sha256sum) printf '%s' "coreutils" ;;
+    git) printf '%s' "git" ;;
+    rg) printf '%s' "ripgrep" ;;
+    bwrap) printf '%s' "bubblewrap" ;;
+    node)
+      case "$DISTRO" in
+        arch|alpine) printf '%s' "nodejs" ;;
+        *) printf '%s' "" ;;
+      esac
+      ;;
+    *) printf '%s' "" ;;
+  esac
+}
+
+install_cmd_for_pkgs() {
+  DISTRO="$1"
+  shift
+  PKGS="$*"
+  [ -n "$PKGS" ] || return 1
+  case "$DISTRO" in
+    debian) printf 'apt-get update && apt-get install -y %s' "$PKGS" ;;
+    fedora) printf 'dnf install -y %s' "$PKGS" ;;
+    arch) printf 'pacman -S --needed --noconfirm %s' "$PKGS" ;;
+    alpine) printf 'apk add %s' "$PKGS" ;;
+    *) return 1 ;;
+  esac
+}
+
 install_hint_for() {
   DEP="$1"
   DISTRO="$(detect_distro)"
   case "$DEP" in
-    curl)
+    curl|tar|sha256sum|git|rg|bwrap)
+      PKG="$(pkg_name_for "$DEP" "$DISTRO")"
       case "$DISTRO" in
-        debian) printf '%s' "sudo apt-get update && sudo apt-get install -y curl" ;;
-        fedora) printf '%s' "sudo dnf install -y curl" ;;
-        arch) printf '%s' "sudo pacman -S --needed curl" ;;
-        alpine) printf '%s' "sudo apk add curl" ;;
-        *) printf '%s' "install curl with your OS package manager" ;;
-      esac
-      ;;
-    tar)
-      case "$DISTRO" in
-        debian) printf '%s' "sudo apt-get update && sudo apt-get install -y tar" ;;
-        fedora) printf '%s' "sudo dnf install -y tar" ;;
-        arch) printf '%s' "sudo pacman -S --needed tar" ;;
-        alpine) printf '%s' "sudo apk add tar" ;;
-        *) printf '%s' "install tar with your OS package manager" ;;
-      esac
-      ;;
-    sha256sum)
-      case "$DISTRO" in
-        debian) printf '%s' "sudo apt-get update && sudo apt-get install -y coreutils" ;;
-        fedora) printf '%s' "sudo dnf install -y coreutils" ;;
-        arch) printf '%s' "sudo pacman -S --needed coreutils" ;;
-        alpine) printf '%s' "sudo apk add coreutils" ;;
-        *) printf '%s' "install coreutils (sha256sum) with your OS package manager" ;;
+        debian) printf 'sudo apt-get update && sudo apt-get install -y %s' "$PKG" ;;
+        fedora) printf 'sudo dnf install -y %s' "$PKG" ;;
+        arch) printf 'sudo pacman -S --needed %s' "$PKG" ;;
+        alpine) printf 'sudo apk add %s' "$PKG" ;;
+        *) printf 'install %s with your OS package manager' "$DEP" ;;
       esac
       ;;
     node)
@@ -123,11 +202,90 @@ install_hint_for() {
   esac
 }
 
-require_cmd() {
-  CMD="$1"
-  if ! command -v "$CMD" >/dev/null 2>&1; then
-    die "${CMD} is required. Install with: $(install_hint_for "$CMD")"
+offer_install_deps() {
+  FATAL_ON_MISSING="$1"
+  shift
+  MISSING=""
+  for DEP in "$@"; do
+    if ! command -v "$DEP" >/dev/null 2>&1; then
+      MISSING="${MISSING:+$MISSING }$DEP"
+    fi
+  done
+  [ -n "$MISSING" ] || return 0
+
+  DISTRO="$(detect_distro)"
+  PKGS=""
+  for DEP in $MISSING; do
+    PKG="$(pkg_name_for "$DEP" "$DISTRO")"
+    if [ -n "$PKG" ]; then
+      case " $PKGS " in
+        *" $PKG "*) ;;
+        *) PKGS="${PKGS:+$PKGS }$PKG" ;;
+      esac
+    fi
+  done
+
+  CMD=""
+  if [ -n "$PKGS" ]; then
+    CMD="$(install_cmd_for_pkgs "$DISTRO" $PKGS 2>/dev/null || true)"
   fi
+
+  if [ -n "$CMD" ] && [ "$NON_INTERACTIVE" -eq 0 ] && has_tty; then
+    log "missing required dependencies: ${MISSING}"
+    log "command to install them (${DISTRO}):"
+    log "  ${CMD}"
+    if prompt_confirm "Install missing dependencies now?" "y"; then
+      log "installing dependencies..."
+      if sh -c "$CMD"; then
+        STILL_MISSING=""
+        for DEP in $MISSING; do
+          if ! command -v "$DEP" >/dev/null 2>&1; then
+            STILL_MISSING="${STILL_MISSING:+$STILL_MISSING }$DEP"
+          fi
+        done
+        if [ -z "$STILL_MISSING" ]; then
+          log "dependencies installed: ${MISSING}"
+          return 0
+        fi
+        MISSING="$STILL_MISSING"
+      else
+        log "package installation failed"
+      fi
+    else
+      log "skipped automatic dependency installation"
+    fi
+  fi
+
+  if [ -n "$CMD" ]; then
+    HINT="sudo ${CMD}"
+  else
+    HINT=""
+    for DEP in $MISSING; do
+      ONE_HINT="$(install_hint_for "$DEP")"
+      HINT="${HINT:+$HINT ; }${ONE_HINT}"
+    done
+  fi
+
+  if [ "$FATAL_ON_MISSING" -eq 1 ]; then
+    die "missing required dependencies (${MISSING}). Install with: ${HINT}"
+  else
+    log "warning: missing runtime dependencies (${MISSING}). Install with:"
+    log "  ${HINT}"
+  fi
+}
+
+ensure_cli_symlink() {
+  if [ -z "${RCM_BIN_DIR:-}" ] && [ "$PREFIX" != "/opt/remote-coding-mcp" ]; then
+    return 0
+  fi
+  BIN_DIR="${RCM_BIN_DIR:-/usr/local/bin}"
+  LINK_PATH="${BIN_DIR}/rcm"
+  LINK_TARGET="${PREFIX}/isolated-current/bin/rcm.mjs"
+  if [ -e "$LINK_PATH" ] && [ ! -L "$LINK_PATH" ]; then
+    return 0
+  fi
+  mkdir -p "$BIN_DIR" 2>/dev/null || return 0
+  ln -sfn "$LINK_TARGET" "$LINK_PATH" 2>/dev/null || true
 }
 
 read_pkg_version() {
@@ -207,6 +365,10 @@ while [ "$#" -gt 0 ]; do
       NON_INTERACTIVE=1
       shift
       ;;
+    --no-setup)
+      NO_SETUP=1
+      shift
+      ;;
     --yes|-y)
       ASSUME_YES=1
       shift
@@ -225,7 +387,12 @@ while [ "$#" -gt 0 ]; do
       append_passthrough "$1"
       shift
       ;;
-    --no-service|--full-access|--sandboxed)
+    --full-access)
+      FULL_ACCESS=1
+      append_passthrough "$1"
+      shift
+      ;;
+    --no-service|--sandboxed)
       append_passthrough "$1"
       shift
       ;;
@@ -237,20 +404,38 @@ done
 
 [ "$(id -u)" -eq 0 ] || die "installing a system service requires root; re-run with sudo"
 
-require_cmd tar
-require_cmd sha256sum
-if [ -z "$TARBALL" ]; then
-  [ -z "$SHA256SUMS_FILE" ] || die "--sha256sums requires --tarball"
-  require_cmd curl
-else
-  [ -f "$TARBALL" ] && [ -r "$TARBALL" ] || die "tarball not found or not readable: $TARBALL"
-fi
+OS_NAME="$(uname -s)"
+case "$OS_NAME" in
+  Linux) ;;
+  Darwin)
+    die "install.sh is for Linux systemd hosts. On macOS, install from source or npm and run 'rcm dev' (or 'rcm setup --full-access' as your normal user)."
+    ;;
+  *)
+    die "unsupported OS: ${OS_NAME} (install.sh targets Linux; see README for Windows/WSL2 and Docker)"
+    ;;
+esac
 
 case "$(uname -m)" in
   x86_64|amd64) ARCH="x64" ;;
   aarch64|arm64) ARCH="arm64" ;;
   *) die "unsupported architecture: $(uname -m) (supported: x86_64, aarch64)" ;;
 esac
+
+log "detected $(detect_distro_label) (linux/${ARCH})"
+
+if [ -z "$TARBALL" ]; then
+  [ -z "$SHA256SUMS_FILE" ] || die "--sha256sums requires --tarball"
+  offer_install_deps 1 curl tar sha256sum
+else
+  [ -f "$TARBALL" ] && [ -r "$TARBALL" ] || die "tarball not found or not readable: $TARBALL"
+  offer_install_deps 1 tar sha256sum
+fi
+
+if [ "$FULL_ACCESS" -eq 1 ]; then
+  offer_install_deps 0 git rg
+else
+  offer_install_deps 0 git rg bwrap
+fi
 [ -n "$PREFIX" ] || die "empty prefix"
 case "$PREFIX" in
   /|/opt|/etc|/var|/usr) die "refusing to use $PREFIX as the install prefix" ;;
@@ -442,6 +627,13 @@ if [ -e "$BUNDLED_NODE" ] || [ -L "$BUNDLED_NODE" ]; then
   log "using bundled Node runtime: ${NODE_BIN} ($("$BUNDLED_NODE" --version 2>/dev/null || echo unknown))"
 else
   HOST_NODE="$(command -v node 2>/dev/null || true)"
+  if ! node_version_ok "$HOST_NODE"; then
+    DISTRO_FOR_NODE="$(detect_distro)"
+    if [ "$NON_INTERACTIVE" -eq 0 ] && has_tty && { [ "$DISTRO_FOR_NODE" = "arch" ] || [ "$DISTRO_FOR_NODE" = "alpine" ]; }; then
+      offer_install_deps 0 node
+      HOST_NODE="$(command -v node 2>/dev/null || true)"
+    fi
+  fi
   if node_version_ok "$HOST_NODE"; then
     NODE_BIN="$HOST_NODE"
   elif [ -n "$HOST_NODE" ]; then
@@ -478,17 +670,34 @@ fi
 rmdir -- "$LINK_STAGE"
 LINK_STAGE=""
 log "isolated-current -> releases/${VERSION}"
+ensure_cli_symlink
 
-if [ "$NON_INTERACTIVE" -eq 0 ] && [ ! -t 0 ]; then
-  # curl | bash leaves stdin as a pipe, but an interactive terminal may still be
-  # available. Reattach it so the setup wizard works; otherwise finish with a hint.
-  if ( : < /dev/tty ) 2>/dev/null; then
-    exec < /dev/tty
+if [ "$NO_SETUP" -eq 1 ]; then
+  log "release ${VERSION} is installed at ${PREFIX}/isolated-current (--no-setup)"
+  if [ "$PREFIX" = "/opt/remote-coding-mcp" ]; then
+    log "next: run 'sudo rcm setup'"
   else
-    log "no terminal is available for the interactive setup wizard"
-    log "release ${VERSION} is installed at ${PREFIX}/isolated-current"
-    log "run: sudo ${NODE_BIN} ${PREFIX}/isolated-current/bin/rcm.mjs setup --prefix ${PREFIX}"
-    exit 0
+    log "next: run 'sudo ${NODE_BIN} ${PREFIX}/isolated-current/bin/rcm.mjs setup --prefix ${PREFIX}'"
+  fi
+  exit 0
+fi
+
+if [ "$NON_INTERACTIVE" -eq 0 ]; then
+  if [ ! -t 0 ]; then
+    # curl | bash leaves stdin as a pipe, but an interactive terminal may still be
+    # available. Reattach it so the setup wizard works; otherwise finish with a hint.
+    if has_tty; then
+      exec < /dev/tty
+    else
+      log "no interactive terminal is available for the setup wizard"
+      log "release ${VERSION} is installed at ${PREFIX}/isolated-current"
+      if [ "$PREFIX" = "/opt/remote-coding-mcp" ]; then
+        log "next: run 'sudo rcm setup'"
+      else
+        log "next: run 'sudo ${NODE_BIN} ${PREFIX}/isolated-current/bin/rcm.mjs setup --prefix ${PREFIX}'"
+      fi
+      exit 0
+    fi
   fi
 fi
 
