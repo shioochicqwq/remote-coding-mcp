@@ -31,11 +31,11 @@ npm ci
 npm run build
 ```
 
-推荐使用 `rcm dev` 生成 `.env` 并以安全默认值启动本地开发服务（自动加载 `.env`、`DEPLOYMENT_PROFILE=development`、`EXEC_BACKEND=local`、`HOST=127.0.0.1`）：
+`rcm dev` 可生成并自动加载当前目录的 `.env`，默认监听 `127.0.0.1:3101`，以 `DEPLOYMENT_PROFILE=development`、`AUTH_MODE=none`、`EXEC_BACKEND=local` 和 `ALLOWED_REPOS=*` 启动。若未设置 `GITHUB_TOKEN`，它会用 `gh auth token` 复用当前 GitHub 登录身份及其仓库权限。**仅在可信本机和可信目录使用**：本机其他进程可在默认无认证模式下调用写入和命令工具。运行前请检查 `.env`，包括 `GITHUB_API_BASE_URL`；不要让真实令牌发往第三方地址，也不要把开发服务接到公网反代。需要本机认证时，可按下面的 bearer 示例配置。
 
 ```bash
 node bin/rcm.mjs dev --init   # 生成 .env 模板（按需填入 GITHUB_TOKEN 与 ALLOWED_REPOS）
-node bin/rcm.mjs dev          # 启动本地开发服务（默认 127.0.0.1:3100）
+node bin/rcm.mjs dev          # 启动本地开发服务（默认 127.0.0.1:3101）
 ```
 
 也可以手动导出环境变量并通过 `npm start` 启动：
@@ -60,7 +60,7 @@ npm start
 生产环境建议使用 `rcm` 管理安装、OAuth 客户端登记与 systemd 单元（详细步骤见 [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md)）。`scripts/install.sh` 支持自动检测当前发行版并在缺少 `git`/`rg`/`bwrap`/`node` 等依赖时直接输出对应发行版的一键安装命令：
 
 - **安装已发布版本**：`sudo bash scripts/install.sh --version <release-version>`（仅适用于 [GitHub Releases](https://github.com/shioochicqwq/remote-coding-mcp/releases) 中已有对应平台发布包与 `SHA256SUMS` 的版本）。
-- **离线 / 源码预构建包安装（`--tarball`）**：构建本地校验包后，可直接通过 `--tarball` 一键安装并进入 `rcm setup`（可选 `--sha256sums` 校验）：
+- **离线 / 源码预构建包安装（`--tarball`）**：仅使用自己从可信源码构建的包，或从可信渠道取得的包和校验文件。`--sha256sums` 可指定校验文件，省略时读取包旁的 `SHA256SUMS`；必须有唯一匹配的 SHA256 条目，校验失败不会解包，也不会替换 `isolated-current`。现有同版本目录不会被复用或覆盖；已有生产部署时，先保留回滚点再安装。
 
 ```bash
 umask 022

@@ -6,15 +6,15 @@
 #   sudo bash scripts/install.sh --tarball ./remote-coding-mcp-0.3.0-preview.2-linux-x64.tar.gz
 #
 # The script downloads a published release archive and SHA256SUMS over HTTPS
-# (or installs from a local --tarball), verifies the checksum when available,
-# extracts into <prefix>/releases/<version>, points isolated-current at it,
-# and execs bin/rcm.mjs setup. It never pipes an unverified archive into a shell.
+# (or installs from a local --tarball and trusted SHA256SUMS), verifies the
+# archive before extraction, and runs bin/rcm.mjs setup from the release.
 set -eu
 
 REPOSITORY="shioochicqwq/remote-coding-mcp"
 PREFIX="${RCM_PREFIX:-/opt/remote-coding-mcp}"
 VERSION="${RCM_VERSION:-}"
 TARBALL=""
+SHA256SUMS_FILE=""
 NON_INTERACTIVE=0
 ASSUME_YES=0
 PASSTHROUGH=""
@@ -24,7 +24,9 @@ usage() {
 Usage: install.sh [options] [-- setup-options]
 
   --version VERSION   release version to install (default: latest GitHub release)
-  --tarball PATH      install from a local release .tar.gz archive (skips GitHub download)
+  --tarball PATH       install from a trusted local release archive (skips GitHub download)
+  --sha256sums PATH    checksum file for --tarball (default: SHA256SUMS beside the archive)
+                       a unique, matching SHA-256 entry is required
   --prefix DIR        install prefix (default: /opt/remote-coding-mcp, env RCM_PREFIX)
   --non-interactive   pass --non-interactive to "rcm setup" (requires --port,
                       --public-url and --repos)
@@ -173,12 +175,23 @@ while [ "$#" -gt 0 ]; do
       shift
       ;;
     --tarball)
-      [ "$#" -ge 2 ] || die "--tarball requires a value"
+      [ "$#" -ge 2 ] && [ -n "$2" ] || die "--tarball requires a value"
       TARBALL="$2"
       shift 2
       ;;
     --tarball=*)
       TARBALL="${1#*=}"
+      [ -n "$TARBALL" ] || die "--tarball requires a value"
+      shift
+      ;;
+    --sha256sums)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || die "--sha256sums requires a value"
+      SHA256SUMS_FILE="$2"
+      shift 2
+      ;;
+    --sha256sums=*)
+      SHA256SUMS_FILE="${1#*=}"
+      [ -n "$SHA256SUMS_FILE" ] || die "--sha256sums requires a value"
       shift
       ;;
     --prefix)
@@ -225,9 +238,10 @@ done
 [ "$(id -u)" -eq 0 ] || die "installing a system service requires root; re-run with sudo"
 
 require_cmd tar
+require_cmd sha256sum
 if [ -z "$TARBALL" ]; then
+  [ -z "$SHA256SUMS_FILE" ] || die "--sha256sums requires --tarball"
   require_cmd curl
-  require_cmd sha256sum
 else
   [ -f "$TARBALL" ] && [ -r "$TARBALL" ] || die "tarball not found or not readable: $TARBALL"
 fi
@@ -242,71 +256,110 @@ case "$PREFIX" in
   /|/opt|/etc|/var|/usr) die "refusing to use $PREFIX as the install prefix" ;;
 esac
 
+# An offline install publishes root-executed files. Refuse symlinks and directories
+# that a non-root user can replace. A root-owned sticky parent (e.g. /tmp) is
+# acceptable only as an ancestor of another protected directory.
+check_offline_prefix() {
+  case "$PREFIX" in /*) ;; *) die "--prefix must be absolute for --tarball" ;; esac
+  [ "$(realpath -m -- "$PREFIX")" = "$PREFIX" ] || die "--prefix must be a canonical path without symlinks"
+  directory="$PREFIX/releases"
+  while [ "$directory" != / ]; do
+    if [ -e "$directory" ]; then
+      [ -d "$directory" ] || die "not a directory: $directory"
+      [ "$(stat -c %u -- "$directory")" = 0 ] || die "offline installation requires root-owned directory: $directory"
+      mode="$(stat -c %a -- "$directory")"
+      if [ "$((0$mode & 0022))" -ne 0 ]; then
+        case "$directory" in "$PREFIX"|"$PREFIX/releases") die "unsafe writable release directory: $directory" ;; esac
+        [ "$((0$mode & 01000))" -ne 0 ] || die "unsafe writable parent directory: $directory"
+      fi
+    fi
+    directory="$(dirname -- "$directory")"
+  done
+}
+
 RELEASES_DIR="${PREFIX}/releases"
+if [ -n "$TARBALL" ]; then
+  check_offline_prefix
+fi
 
 umask 077
-TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/rcm-install.XXXXXX")"
+# Use a private snapshot under the system sticky directory, not a caller-writable TMPDIR.
+TMP_DIR="$(mktemp -d /tmp/rcm-install.XXXXXX)"
+STAGING=""
+LINK_STAGE=""
 cleanup() {
-  rm -rf "$TMP_DIR"
+  if [ -n "$LINK_STAGE" ] && [ "$(realpath -e -- "$LINK_STAGE")" = "$LINK_STAGE" ]; then
+    rm -rf -- "$LINK_STAGE"
+  fi
+  if [ -n "$STAGING" ] && [ "$(realpath -e -- "$STAGING")" = "$STAGING" ]; then
+    rm -rf -- "$STAGING"
+  fi
+  if [ "$(realpath -e -- "$TMP_DIR")" = "$TMP_DIR" ]; then
+    rm -rf -- "$TMP_DIR"
+  fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
 
-mkdir -p "$RELEASES_DIR"
+mkdir -p -- "$RELEASES_DIR"
+if [ -n "$TARBALL" ]; then
+  check_offline_prefix
+fi
 chmod 0755 "$PREFIX" "$RELEASES_DIR" 2>/dev/null || true
 
 if [ -n "$TARBALL" ]; then
-  ARCHIVE_PATH="$TARBALL"
-  ARCHIVE_NAME="$(basename "$TARBALL")"
-  SIBLING_SUMS="$(dirname "$TARBALL")/SHA256SUMS"
-  if [ -f "$SIBLING_SUMS" ] && command -v sha256sum >/dev/null 2>&1; then
-    EXPECTED="$(awk -v file="$ARCHIVE_NAME" '$2 == file || $2 == "*" file { print $1; exit }' "$SIBLING_SUMS")"
-    if [ -n "$EXPECTED" ]; then
-      ACTUAL="$(sha256sum "$ARCHIVE_PATH" | awk '{ print $1 }')"
-      if [ "$EXPECTED" != "$ACTUAL" ]; then
-        die "SHA256 verification failed for ${ARCHIVE_NAME} (expected ${EXPECTED}, got ${ACTUAL})"
-      fi
-      log "SHA256 checksum verified from sibling SHA256SUMS"
-    fi
-  else
-    log "installing from local tarball: ${ARCHIVE_PATH}"
-  fi
+  ARCHIVE_NAME="$(basename -- "$TARBALL")"
+  SUMS_PATH="${SHA256SUMS_FILE:-$(dirname -- "$TARBALL")/SHA256SUMS}"
+  [ -f "$SUMS_PATH" ] && [ -r "$SUMS_PATH" ] || die "checksum file not found or not readable: $SUMS_PATH"
+  # The lookup treats the name literally, including spaces. Reject missing,
+  # duplicate and malformed entries; a checksum from an untrusted source is not authentication.
+  EXPECTED="$(ARCHIVE_NAME="$ARCHIVE_NAME" LC_ALL=C awk '
+    {
+      name = substr($0, 67)
+      if (("x" name) == ("x" ENVIRON["ARCHIVE_NAME"]) && substr($0, 65, 1) == " " && substr($0, 66, 1) ~ /^[ *]$/) {
+        count++
+        digest = substr($0, 1, 64)
+      }
+    }
+    END { if (count != 1 || digest !~ /^[[:xdigit:]]+$/ || length(digest) != 64) exit 1; print tolower(digest) }
+  ' < "$SUMS_PATH")" || die "checksum file must contain one valid SHA256 entry for $ARCHIVE_NAME"
+  ARCHIVE_PATH="$TMP_DIR/archive.tar.gz"
+  cp -- "$TARBALL" "$ARCHIVE_PATH"
+  ACTUAL="$(sha256sum < "$ARCHIVE_PATH")" || die "could not compute SHA256 for $ARCHIVE_NAME"
+  [ "${ACTUAL%% *}" = "$EXPECTED" ] || die "SHA256 verification failed for $ARCHIVE_NAME"
+  log "SHA256 checksum verified"
 
-  STAGING="${RELEASES_DIR}/.tarball.tmp.$$"
-  rm -rf "$STAGING"
-  mkdir -p "$STAGING"
-  if tar -tzf "$ARCHIVE_PATH" | grep -Eq '(^/|(^|/)\.\.(/|$))'; then
-    rm -rf "$STAGING"
-    die "release archive contains an absolute or parent-directory path; refusing to extract"
+  # Release packages contain only regular files and directories. Never extract
+  # links, devices or stored ownership as root. Check tar's exit status separately.
+  unset TAR_OPTIONS
+  LC_ALL=C tar -tzf "$ARCHIVE_PATH" --quoting-style=escape > "$TMP_DIR/entries" || die "could not list release archive"
+  if grep -Eq '(^/|(^|/)\.\.(/|$)|\\)' "$TMP_DIR/entries"; then
+    die "release archive contains an unsafe path; refusing to extract"
   fi
-  tar -xzf "$ARCHIVE_PATH" -C "$STAGING" || { rm -rf "$STAGING"; die "could not extract the release archive"; }
+  LC_ALL=C tar -tvzf "$ARCHIVE_PATH" --quoting-style=escape > "$TMP_DIR/types" || die "could not inspect release archive"
+  if grep -Eq '^[^d-]' "$TMP_DIR/types"; then
+    die "release archive must contain only regular files and directories"
+  fi
+  STAGING="$(mktemp -d "$RELEASES_DIR/.tarball.XXXXXX")"
+  tar -xzf "$ARCHIVE_PATH" --no-same-owner --no-same-permissions -C "$STAGING" || die "could not extract the release archive"
   for required in bin/rcm.mjs dist/src/index.js package.json; do
-    [ -f "${STAGING}/${required}" ] || { rm -rf "$STAGING"; die "release archive is missing ${required}"; }
+    [ -f "${STAGING}/${required}" ] || die "release archive is missing ${required}"
   done
   STAGED_VERSION="$(read_pkg_version "${STAGING}/package.json")"
-  [ -n "$STAGED_VERSION" ] || { rm -rf "$STAGING"; die "could not read version from archive package.json"; }
   if [ -n "$VERSION" ]; then
     VERSION="${VERSION#v}"
-    [ "$STAGED_VERSION" = "$VERSION" ] || { rm -rf "$STAGING"; die "release archive reports version ${STAGED_VERSION}, expected ${VERSION}"; }
+    [ "$STAGED_VERSION" = "$VERSION" ] || die "release archive reports version ${STAGED_VERSION}, expected ${VERSION}"
   else
     VERSION="$STAGED_VERSION"
   fi
   case "$VERSION" in
-    *[!0-9A-Za-z.+-]*) rm -rf "$STAGING"; die "invalid version: $VERSION" ;;
+    ''|[!0-9]*|*[!0-9A-Za-z.+-]*) die "invalid release version: $VERSION" ;;
   esac
   TARGET="${RELEASES_DIR}/${VERSION}"
-  if [ -d "$TARGET" ]; then
-    rm -rf "$STAGING"
-    INSTALLED_VERSION="$(read_pkg_version "$TARGET/package.json" 2>/dev/null || echo '')"
-    if [ "$INSTALLED_VERSION" = "$VERSION" ]; then
-      log "release ${VERSION} is already extracted at $TARGET"
-    else
-      die "$TARGET exists but is not version ${VERSION}; remove it manually before reinstalling"
-    fi
-  else
-    mv "$STAGING" "$TARGET"
-    chmod -R u=rwX,go=rX "$TARGET"
-    log "extracted ${VERSION} to $TARGET"
-  fi
+  [ ! -e "$TARGET" ] && [ ! -L "$TARGET" ] || die "$TARGET already exists; refusing to substitute an existing release for the verified archive"
+  # Keep staging private until all content has safe metadata, then make it readable.
+  find "$STAGING" -exec chmod u=rwX,go=rX,a-s,a-t -- {} + || die "could not secure release file permissions"
+  RELEASE_FOR_NODE="$STAGING"
 else
   if [ -z "$VERSION" ]; then
     log "resolving the latest release"
@@ -376,25 +429,17 @@ else
     chmod -R u=rwX,go=rX "$TARGET"
     log "extracted ${VERSION} to $TARGET"
   fi
+  RELEASE_FOR_NODE="$TARGET"
 fi
 
-LINK_TMP="${PREFIX}/.isolated-current.$$"
-rm -f "$LINK_TMP"
-ln -sfn "releases/${VERSION}" "$LINK_TMP"
-if mv -Tf "$LINK_TMP" "$PREFIX/isolated-current" 2>/dev/null; then
-  :
-else
-  rm -f "$PREFIX/isolated-current"
-  mv "$LINK_TMP" "$PREFIX/isolated-current"
-fi
-log "isolated-current -> releases/${VERSION}"
-
-# Prefer the Node.js binary bundled inside the extracted release; fall back to host PATH.
+# Check the intended runtime before changing the live pointer. An invalid bundle
+# cannot fall back to the host: systemd will still use the bundle if it exists.
 NODE_BIN=""
-BUNDLED_NODE="${PREFIX}/isolated-current/bin/node"
-if node_version_ok "$BUNDLED_NODE"; then
-  NODE_BIN="$BUNDLED_NODE"
-  log "using bundled Node runtime: ${NODE_BIN} ($("$NODE_BIN" --version 2>/dev/null || echo unknown))"
+BUNDLED_NODE="$RELEASE_FOR_NODE/bin/node"
+if [ -e "$BUNDLED_NODE" ] || [ -L "$BUNDLED_NODE" ]; then
+  node_version_ok "$BUNDLED_NODE" || die "invalid bundled Node.js runtime (requires >= 20.19): $BUNDLED_NODE"
+  NODE_BIN="$TARGET/bin/node"
+  log "using bundled Node runtime: ${NODE_BIN} ($("$BUNDLED_NODE" --version 2>/dev/null || echo unknown))"
 else
   HOST_NODE="$(command -v node 2>/dev/null || true)"
   if node_version_ok "$HOST_NODE"; then
@@ -405,6 +450,34 @@ else
     die "Node.js >= 20.19 is required (no bundled bin/node in release and node is not on PATH). Install with: $(install_hint_for node)"
   fi
 fi
+
+if [ -n "$TARBALL" ]; then
+  if [ "$NODE_BIN" = "$TARGET/bin/node" ]; then
+    CHECK_NODE="$BUNDLED_NODE"
+  else
+    CHECK_NODE="$NODE_BIN"
+  fi
+  # Confirm the version came from valid JSON (the initial version lookup works
+  # even on a host that has no Node until its verified archive is unpacked).
+  parsed_version="$("$CHECK_NODE" -e 'const p = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")); if (typeof p.version !== "string") process.exit(1); process.stdout.write(p.version)' "$STAGING/package.json" 2>/dev/null)" || die "invalid release package.json"
+  [ "$parsed_version" = "$VERSION" ] || die "package.json version did not match the release version"
+  # Stay on the same filesystem and refuse to clobber a concurrent installation.
+  if ! mv -T --no-clobber -- "$STAGING" "$TARGET" || [ -e "$STAGING" ]; then
+    die "could not publish verified release; $TARGET may already exist"
+  fi
+  STAGING=""
+  log "extracted ${VERSION} to $TARGET"
+fi
+
+# Publish through an atomic rename; do not remove the old pointer on failure.
+LINK_STAGE="$(mktemp -d "$PREFIX/.rcm-link.XXXXXX")"
+ln -s "releases/${VERSION}" "$LINK_STAGE/current"
+if ! mv -Tf -- "$LINK_STAGE/current" "$PREFIX/isolated-current"; then
+  die "could not switch isolated-current to ${VERSION}"
+fi
+rmdir -- "$LINK_STAGE"
+LINK_STAGE=""
+log "isolated-current -> releases/${VERSION}"
 
 if [ "$NON_INTERACTIVE" -eq 0 ] && [ ! -t 0 ]; then
   # curl | bash leaves stdin as a pipe, but an interactive terminal may still be
@@ -430,4 +503,6 @@ if [ -n "$PASSTHROUGH" ]; then
   SETUP_CMD="$SETUP_CMD $PASSTHROUGH"
 fi
 log "running rcm setup"
+cleanup
+trap - EXIT
 eval "$SETUP_CMD"
