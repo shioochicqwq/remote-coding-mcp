@@ -142,6 +142,12 @@ trap cleanup EXIT INT TERM
 
 SRC="$WORK/src"
 PKG="$WORK/pkg"
+
+# Package with dependency lifecycle scripts disabled and independent of the operator's
+# npm configuration. npm refuses --ignore-scripts in a project-scoped install when a
+# user npmrc sets allow-scripts, and "npm run" also exports that setting to this script.
+printf 'ignore-scripts=true\n' > "$WORK/npmrc"
+NPM_CONFIG=("npm_config_userconfig=$WORK/npmrc" "npm_config_allow_scripts=")
 mkdir -p "$SRC" "$PKG"
 
 COMMIT=""
@@ -176,7 +182,7 @@ build_tree() {
   else
     stage_sources
     log "clean dependency install (npm ci, install scripts disabled)"
-    ( cd "$SRC" && npm_config_ignore_scripts=true npm ci --no-audit --no-fund )
+    ( cd "$SRC" && env "${NPM_CONFIG[@]}" npm ci --no-audit --no-fund )
     log "compiling (npm run build)"
     ( cd "$SRC" && npm run build )
     cp -a "$SRC/dist" "$PKG/dist"
@@ -211,7 +217,7 @@ log "pruning development dependencies"
   cd "$PKG"
   cp "$ROOT/package.json" package.json
   cp "$ROOT/package-lock.json" package-lock.json
-  npm_config_ignore_scripts=true npm prune --omit=dev --no-audit --no-fund >/dev/null
+  env "${NPM_CONFIG[@]}" npm prune --omit=dev --no-audit --no-fund >/dev/null
 )
 rm -rf "$PKG/node_modules/.cache" "$PKG/node_modules/.bin"
 cp "$ROOT/package.json" "$PKG/package.json"
