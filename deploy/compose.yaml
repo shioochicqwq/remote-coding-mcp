@@ -5,7 +5,7 @@ services:
     build:
       context: ..
       dockerfile: deploy/Containerfile
-    image: remote-coding-mcp:0.3.0-preview.2
+    image: remote-coding-mcp:0.3.0-preview.3
     restart: unless-stopped
     ports:
       - "127.0.0.1:3101:3101"
