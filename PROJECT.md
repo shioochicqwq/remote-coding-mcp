@@ -96,3 +96,8 @@
 
 - PR #5 新增开发、客户端与运维 CLI。`rcm dev` 复用当前 `gh` 登录身份的行为保留；README 说明默认权限、`.env` 和本机信任边界。
 - 离线安装要求可信校验文件中的唯一匹配 SHA256，先校验私有归档副本再解包；拒绝链接、特殊文件与同版本替换，验证包内 Node 后才原子切换 `isolated-current`。
+
+## 2026-12-01 — 原生跨平台预览与容器开发模式
+
+- PR #6 扩展 Shell 探测、macOS 用户级 LaunchAgent、Windows 本机开发和 Docker Compose；原生 macOS/Windows 标记为实验性，Windows OAuth 和模型代理仍需 WSL2。Compose 固定开发档案，并强制带足够长度的 bearer token 才接受非回环绑定；已存在的 Linux `prlimit` Git 资源限制不变。
+- 处理模型代理经当前发布软链启动的回归，独立 socket 限于私有目录，保留 systemd 独立凭证模式。未修改线上服务或配置。

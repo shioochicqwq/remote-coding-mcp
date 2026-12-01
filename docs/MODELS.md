@@ -26,6 +26,10 @@ The packaged `.socket` and `.service` units under `deploy/` assume the default M
 
 Install the units in `/etc/systemd/system`, reload systemd and `systemctl enable --now remote-coding-mcp-models.socket`; enable the `MODEL_BROKER_SOCKET` setting and redeploy the MCP service. The broker has no public HTTP listener. A healthy MCP server with model names in `/healthz` advertises configuration, **not** upstream availability; verify each alias with a real `call_model`. To disable, remove `MODEL_BROKER_SOCKET`, restart MCP, then disable/stop the model socket and service. Stop/restart the broker on MCP release changes so the activated worker uses the intended release.
 
+### Standalone local testing (Linux and macOS)
+
+The standalone broker accepts an absolute Unix socket path via `--socket` or `MODEL_BROKER_SOCKET`, in an existing, canonical `0700` directory owned by the broker user. It creates a `0600` socket and does not unlink existing paths; check that the old broker is stopped before removing a stale socket. Do not grant additional directory access with filesystem ACLs. Pass the provider credentials through private key files using `--deepseek-key-file` and `--openai-key-file` (the latter is the CPA key). Standalone mode is for trusted local testing; the broker and workspace must not share a user if you need key isolation. Windows named pipes are not supported without a verified private ACL. With socket activation, only the systemd-provided credential files are accepted.
+
 ### Full-access caveat
 
 The socket is group-accessible to the RCM service user. In **full access**, workspace shells run as that same user: they can also call `POST /generate` over the socket with the same `model`, `prompt`, and `max_output_tokens` fields. The broker applies the same model allowlist and shared limits, but **cannot enforce OAuth workspace ownership on this direct local path**. Full access remains for trusted operators only. With sandboxed execution, do not mount this socket into the sandbox; use the authenticated MCP tool instead. The RCM worker's UID is not entitled to read the separate broker's keys in either mode.

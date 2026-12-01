@@ -152,33 +152,65 @@ export function run(command: string, args: readonly string[], options: RunOption
 
 const whichCache = new Map<string, string | null>()
 
-export function isExecutableFile(candidate: string): boolean {
+export interface WhichOptions {
+  platform?: NodeJS.Platform
+  env?: NodeJS.ProcessEnv
+}
+
+export function isExecutableFile(candidate: string, platform: NodeJS.Platform = process.platform): boolean {
   try {
     const stat = fs.statSync(candidate)
     if (!stat.isFile()) return false
-    fs.accessSync(candidate, fs.constants.X_OK)
+    fs.accessSync(candidate, platform === 'win32' ? fs.constants.F_OK : fs.constants.X_OK)
     return true
   } catch {
     return false
   }
 }
 
-export function which(command: string): string | null {
-  if (whichCache.has(command)) return whichCache.get(command) ?? null
+function win32Candidates(basePath: string, pathext: readonly string[]): string[] {
+  const candidates: string[] = [basePath]
+  const lower = basePath.toLowerCase()
+  const hasKnownExt = pathext.some((ext) => lower.endsWith(ext.toLowerCase()))
+  if (!hasKnownExt) {
+    for (const ext of pathext) {
+      candidates.push(`${basePath}${ext}`)
+      const lowerExt = ext.toLowerCase()
+      if (lowerExt !== ext) candidates.push(`${basePath}${lowerExt}`)
+    }
+  }
+  return candidates
+}
+
+export function which(command: string, options?: WhichOptions): string | null {
+  const useCache = options === undefined
+  if (useCache && whichCache.has(command)) return whichCache.get(command) ?? null
+  const platform = options?.platform ?? process.platform
+  const env = options?.env ?? process.env
+  const pathext = platform === 'win32'
+    ? (env.PATHEXT ?? '.EXE;.CMD;.BAT;.COM').split(';').map((e) => e.trim()).filter(Boolean)
+    : []
+
   let found: string | null = null
-  if (command.includes('/')) {
-    found = isExecutableFile(command) ? command : null
+  const hasSep = command.includes('/') || (platform === 'win32' && command.includes('\\'))
+  if (hasSep) {
+    const candidates = platform === 'win32' ? win32Candidates(command, pathext) : [command]
+    found = candidates.find((c) => isExecutableFile(c, platform)) ?? null
   } else {
-    const entries = (process.env.PATH ?? '').split(path.delimiter).filter(Boolean)
+    const pathVal = env.PATH ?? (platform === 'win32' ? env.Path : undefined) ?? ''
+    const delimiter = platform === 'win32' ? ';' : ':'
+    const entries = pathVal.split(delimiter).filter(Boolean)
     for (const dir of entries) {
-      const candidate = path.join(dir, command)
-      if (isExecutableFile(candidate)) {
-        found = candidate
+      const base = path.join(dir, command)
+      const candidates = platform === 'win32' ? win32Candidates(base, pathext) : [base]
+      const hit = candidates.find((c) => isExecutableFile(c, platform))
+      if (hit) {
+        found = hit
         break
       }
     }
   }
-  whichCache.set(command, found)
+  if (useCache) whichCache.set(command, found)
   return found
 }
 
@@ -309,14 +341,16 @@ export async function ensureDir(target: string, options: EnsureDirOptions): Prom
     throw new CliError(`${target} exists but is not a directory`)
   }
   const stat = await fsp.stat(target)
-  if ((stat.mode & 0o7777) !== options.mode) {
-    await fsp.chmod(target, options.mode)
-    state = 'updated'
-  }
-  if (options.uid !== undefined && options.gid !== undefined && (stat.uid !== options.uid || stat.gid !== options.gid)) {
-    if (!isRoot()) throw new CliError(`Changing ownership of ${target} requires root`)
-    await fsp.chown(target, options.uid, options.gid)
-    state = 'updated'
+  if (process.platform !== 'win32') {
+    if ((stat.mode & 0o7777) !== options.mode) {
+      await fsp.chmod(target, options.mode)
+      state = 'updated'
+    }
+    if (options.uid !== undefined && options.gid !== undefined && (stat.uid !== options.uid || stat.gid !== options.gid)) {
+      if (!isRoot()) throw new CliError(`Changing ownership of ${target} requires root`)
+      await fsp.chown(target, options.uid, options.gid)
+      state = 'updated'
+    }
   }
   return state
 }
@@ -333,17 +367,22 @@ export async function writeManagedFile(target: string, content: string, options:
   if (before) {
     if (!before.isFile()) throw new CliError(`${target} exists but is not a regular file`)
     const existing = await readFileOrNull(target)
-    const modeMatches = (before.mode & 0o7777) === options.mode
+    const modeMatches = process.platform === 'win32' || (before.mode & 0o7777) === options.mode
     const ownerMatches =
-      options.uid === undefined || options.gid === undefined || (before.uid === options.uid && before.gid === options.gid)
+      process.platform === 'win32' ||
+      options.uid === undefined ||
+      options.gid === undefined ||
+      (before.uid === options.uid && before.gid === options.gid)
     if (existing === content && modeMatches && ownerMatches) return 'unchanged'
   }
   const temp = path.join(path.dirname(target), `.${path.basename(target)}.rcm-${process.pid}-${crypto.randomBytes(4).toString('hex')}`)
   await fsp.writeFile(temp, content, { mode: options.mode })
-  await fsp.chmod(temp, options.mode)
-  if (options.uid !== undefined && options.gid !== undefined) {
-    if (!isRoot()) throw new CliError(`Changing ownership of ${target} requires root`)
-    await fsp.chown(temp, options.uid, options.gid)
+  if (process.platform !== 'win32') {
+    await fsp.chmod(temp, options.mode)
+    if (options.uid !== undefined && options.gid !== undefined) {
+      if (!isRoot()) throw new CliError(`Changing ownership of ${target} requires root`)
+      await fsp.chown(temp, options.uid, options.gid)
+    }
   }
   await fsp.rename(temp, target)
   return before ? 'updated' : 'created'

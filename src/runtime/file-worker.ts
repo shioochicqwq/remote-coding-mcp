@@ -27,7 +27,9 @@ async function run(operation: WorkspaceFileOperation): Promise<ReadFileResult> {
 }
 
 async function main(): Promise<void> {
-  process.umask(0o077)
+  if (process.platform !== 'win32' && typeof process.umask === 'function') {
+    process.umask(0o077)
+  }
   const chunks: Buffer[] = []
   let size = 0
   for await (const chunk of process.stdin) {

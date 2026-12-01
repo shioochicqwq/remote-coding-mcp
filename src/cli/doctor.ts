@@ -2,12 +2,15 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { isMountPoint, type Layout, installedVersion } from './layout.js'
 import { formatInstallHint, type DependencyKey } from './deps.js'
+import { getLaunchdStatus } from './launchd.js'
 import {
   CliError,
   type Check,
   isRoot,
   type Output,
   type CheckStatus,
+  currentGid,
+  currentUid,
   describeHttpError,
   formatBytes,
   httpRequest,
@@ -37,6 +40,7 @@ import {
   dshBridgeEnv,
   fetchHealth,
   isFullAccess,
+  isLoopbackHostname,
   loadServerEnv,
   parsePort,
   resolveGithubToken,
@@ -68,21 +72,24 @@ export async function runDoctor(layout: Layout, options: DoctorOptions = {}): Pr
   const env = loadServerEnv(layout)
   const checks: Check[] = []
   const tools = await detectToolchain()
-  const serviceUser = options.serviceUser ?? 'remote-coding-mcp'
-  const passwd = lookupUser(serviceUser)
+  const isDarwin = process.platform === 'darwin'
+  const serviceUser = isDarwin ? 'the current user' : (options.serviceUser ?? 'remote-coding-mcp')
+  const passwd = isDarwin ? { name: serviceUser, uid: currentUid(), gid: currentGid() } : lookupUser(serviceUser)
   const fullAccess = isFullAccess(env)
 
-  checks.push(checkRuntime(layout, tools, checks))
+  checks.push(checkRuntime(layout, tools, isDarwin))
   checks.push(await checkRuntimeProvider(env, fullAccess))
   checks.push(await checkModelBroker(layout, env))
-  checks.push(await checkSandbox(serviceUser, passwd !== null && isRoot(), fullAccess))
-  checks.push(checkConfiguration(layout, env))
-  checks.push(checkPermissions(layout, env, serviceUser, passwd))
-  checks.push(await checkSystemd(layout))
+  checks.push(isDarwin
+    ? makeCheck('sandbox', 'execution isolation', 'WARN', 'No macOS sandbox: jobs and the server share the logged-in account, including its credentials and network.')
+    : await checkSandbox(serviceUser, passwd !== null && isRoot(), fullAccess))
+  checks.push(checkConfiguration(layout, env, isDarwin))
+  checks.push(checkPermissions(layout, env, serviceUser, passwd, isDarwin))
+  checks.push(isDarwin ? await checkLaunchd() : await checkSystemd(layout))
   checks.push(await checkPort(env))
-  checks.push(checkStorage(layout, env, serviceUser, passwd))
-  checks.push(await checkGithub(layout))
-  checks.push(checkOauthRegistry(env, serviceUser))
+  checks.push(checkStorage(layout, env, serviceUser, passwd, isDarwin))
+  checks.push(await checkGithub(layout, isDarwin))
+  checks.push(checkOauthRegistry(env, serviceUser, isDarwin))
   checks.push(await checkOauthEndpoints(env))
   checks.push(await checkPublicUrl(env, layout))
 
@@ -93,7 +100,7 @@ export async function runDoctor(layout: Layout, options: DoctorOptions = {}): Pr
   }
 }
 
-function checkRuntime(layout: Layout, tools: Awaited<ReturnType<typeof detectToolchain>>, _checks: Check[]): Check {
+function checkRuntime(layout: Layout, tools: Awaited<ReturnType<typeof detectToolchain>>, isDarwin: boolean): Check {
   const details: string[] = []
   const missingOrOutdated: DependencyKey[] = []
   const state: { status: CheckStatus } = { status: 'PASS' }
@@ -124,19 +131,19 @@ function checkRuntime(layout: Layout, tools: Awaited<ReturnType<typeof detectToo
     missingOrOutdated.push('rg')
     details.push('ripgrep is not installed')
   }
-  if (tools.bwrap.path) {
+  if (!isDarwin && tools.bwrap.path) {
     details.push(`bubblewrap ${tools.bwrap.versionNumbers?.join('.') ?? 'unknown'}`)
     if (!tools.bwrap.versionNumbers || !versionAtLeast(tools.bwrap.versionNumbers, REQUIRED_BWRAP)) {
       bump('FAIL')
       missingOrOutdated.push('bwrap')
     }
-  } else {
+  } else if (!isDarwin) {
     bump('FAIL')
     missingOrOutdated.push('bwrap')
     details.push('bubblewrap is not installed')
   }
   const releaseNode = path.join(layout.currentLink, 'bin', 'node')
-  const releaseStat = statOrNull(layout.currentLink)
+  const releaseStat = isDarwin ? null : statOrNull(layout.currentLink)
   if (releaseStat) {
     if (fs.existsSync(releaseNode)) {
       details.push(`release runtime ${releaseNode}`)
@@ -144,16 +151,16 @@ function checkRuntime(layout: Layout, tools: Awaited<ReturnType<typeof detectToo
       bump('WARN')
       details.push('the installed release has no bin/node runtime')
     }
-  } else {
+  } else if (!isDarwin) {
     bump('WARN')
     details.push('no installed release at isolated-current')
   }
   const depHint = missingOrOutdated.length > 0 ? ` ${formatInstallHint(missingOrOutdated)}` : ''
   const hint =
     state.status === 'FAIL'
-      ? `Install Node >= 20.19, Git >= 2.40, ripgrep and bubblewrap >= 0.12, then re-run rcm setup.${depHint}`
+      ? `Install Node >= 20.19, Git >= 2.40 and ripgrep${isDarwin ? '' : ', plus bubblewrap >= 0.12'}, then re-run rcm setup.${depHint}`
       : state.status === 'WARN'
-        ? `Upgrade Git/bubblewrap, or run "sudo rcm setup" to install the release runtime.${depHint}`
+        ? (isDarwin ? `Upgrade the recommended tooling.${depHint}` : `Upgrade Git/bubblewrap, or run "sudo rcm setup" to install the release runtime.${depHint}`)
         : undefined
   return makeCheck('runtime', 'runtime versions', state.status, details.join('; '), hint)
 }
@@ -328,7 +335,7 @@ async function checkSandbox(serviceUser: string, runAsServiceUser: boolean, full
   )
 }
 
-function checkConfiguration(layout: Layout, env: ReturnType<typeof loadServerEnv>): Check {
+function checkConfiguration(layout: Layout, env: ReturnType<typeof loadServerEnv>, isDarwin: boolean): Check {
   const problems: string[] = []
   const warnings: string[] = []
   const details: string[] = []
@@ -336,10 +343,12 @@ function checkConfiguration(layout: Layout, env: ReturnType<typeof loadServerEnv
   else if (!env.envFileReadable) problems.push(`${layout.envFile} is not readable (run as root)`)
   if (env.profile !== 'isolated') problems.push(`DEPLOYMENT_PROFILE=${env.profile || '(unset)'} (expected isolated)`)
   const fullAccess = isFullAccess(env)
-  if (env.execBackend === 'sandbox') {
+  if (isDarwin && !fullAccess) {
+    problems.push('The LaunchAgent requires EXEC_BACKEND=local and explicit ALLOW_UNSANDBOXED_EXEC=1')
+  } else if (env.execBackend === 'sandbox') {
     details.push('execution isolation: bubblewrap sandbox')
   } else if (fullAccess) {
-    warnings.push('isolation: none (full access) - the bubblewrap sandbox is disabled; commands run as the service user on the host network')
+    warnings.push(isDarwin ? 'isolation: none; jobs run as the logged-in user' : 'isolation: none (full access) - the bubblewrap sandbox is disabled; commands run as the service user on the host network')
   } else if (env.execBackend === 'local') {
     problems.push('EXEC_BACKEND=local without ALLOW_UNSANDBOXED_EXEC=1; the server refuses this ambiguous mode')
   } else {
@@ -350,7 +359,8 @@ function checkConfiguration(layout: Layout, env: ReturnType<typeof loadServerEnv
   if (!env.publicBaseUrl) problems.push('PUBLIC_BASE_URL is not configured')
   else {
     try {
-      validatePublicUrl(env.publicBaseUrl)
+      const base = validatePublicUrl(env.publicBaseUrl)
+      if (isDarwin && !isLoopbackHostname(new URL(base).hostname)) problems.push('The macOS LaunchAgent requires a loopback PUBLIC_BASE_URL')
     } catch (error) {
       problems.push(error instanceof CliError ? error.message : String(error))
     }
@@ -379,8 +389,8 @@ function checkConfiguration(layout: Layout, env: ReturnType<typeof loadServerEnv
       'configuration',
       'service configuration',
       'WARN',
-      `${warnings.join('; ')} (OAuth, workspace ownership and the Git broker remain enforced)`,
-      'This opt-in mode is not isolated; re-run "sudo rcm setup --sandboxed" to restore the bubblewrap sandbox.',
+      isDarwin ? warnings.join('; ') : `${warnings.join('; ')} (OAuth, workspace ownership and the Git broker remain enforced)`,
+      isDarwin ? 'Only use this LaunchAgent locally with trusted clients.' : 'This opt-in mode is not isolated; re-run "sudo rcm setup --sandboxed" to restore the bubblewrap sandbox.',
     )
   }
   return makeCheck('configuration', 'service configuration', 'PASS', details.join('; '))
@@ -391,9 +401,12 @@ function checkPermissions(
   env: ReturnType<typeof loadServerEnv>,
   serviceUser: string,
   passwd: ReturnType<typeof lookupUser>,
+  isDarwin: boolean,
 ): Check {
   const problems: string[] = []
   const warnings: string[] = []
+  const ownerUid = isDarwin ? currentUid() : 0
+  const ownerLabel = isDarwin ? 'the current user' : 'root'
   const expect = (target: string, mode: number, label: string, required = true) => {
     const stat = statOrNull(target)
     if (!stat) {
@@ -401,8 +414,8 @@ function checkPermissions(
       return
     }
     if ((stat.mode & 0o7777) !== mode) problems.push(`${label} has mode ${octal(stat.mode)} (expected ${octal(mode)})`)
-    if (stat.uid !== 0) problems.push(`${label} is owned by uid ${stat.uid} (expected root)`)
-    if (stat.gid !== 0 && label !== 'client registry') problems.push(`${label} is owned by gid ${stat.gid} (expected root)`)
+    if (stat.uid !== ownerUid) problems.push(`${label} is owned by uid ${stat.uid} (expected ${ownerLabel})`)
+    if (!isDarwin && stat.gid !== 0) problems.push(`${label} is owned by gid ${stat.gid} (expected root)`)
   }
   expect(layout.etc, 0o700, 'etc directory')
   expect(layout.envFile, 0o600, 'isolated.env')
@@ -410,29 +423,39 @@ function checkPermissions(
   const tokenStat = statOrNull(layout.githubTokenFile)
   if (!tokenStat) warnings.push('github-token file is missing')
   else if ((tokenStat.mode & 0o7777) !== 0o600) problems.push(`github-token has mode ${octal(tokenStat.mode)} (expected 0600)`)
-  else if (tokenStat.uid !== 0) problems.push(`github-token is owned by uid ${tokenStat.uid} (expected root)`)
+  else if (tokenStat.uid !== ownerUid) problems.push(`github-token is owned by uid ${tokenStat.uid} (expected ${ownerLabel})`)
   const registry = statOrNull(env.clientsDir)
   if (!registry) {
     problems.push(`OAuth client registry is missing (${env.clientsDir})`)
   } else {
     if (!registry.isDirectory()) problems.push('OAuth client registry is not a directory')
-    if ((registry.mode & 0o027) !== 0) problems.push(`OAuth client registry has mode ${octal(registry.mode)}; the service must not be able to write it`)
-    if (registry.uid !== 0) problems.push('OAuth client registry is not owned by root')
-    if (passwd && registry.gid !== passwd.gid) {
+    if ((registry.mode & (isDarwin ? 0o077 : 0o027)) !== 0) problems.push(`OAuth client registry has unsafe mode ${octal(registry.mode)}`)
+    if (registry.uid !== ownerUid) problems.push(`OAuth client registry is not owned by ${ownerLabel}`)
+    if (!isDarwin && passwd && registry.gid !== passwd.gid) {
       problems.push(`OAuth client registry group ${registry.gid} does not match the service group ${passwd.gid}`)
     }
   }
   if (!passwd) warnings.push(`service user ${serviceUser} does not exist yet`)
   if (problems.length > 0) {
-    return makeCheck('permissions', 'credential and registry permissions', 'FAIL', problems.join('; '), 'Re-run "sudo rcm setup" to tighten modes and ownership.')
+    return makeCheck('permissions', 'credential and registry permissions', 'FAIL', problems.join('; '), isDarwin ? 'Re-run "rcm setup --full-access" as your local user.' : 'Re-run "sudo rcm setup" to tighten modes and ownership.')
   }
   return makeCheck(
     'permissions',
     'credential and registry permissions',
     warnings.length > 0 ? 'WARN' : 'PASS',
-    warnings.length > 0 ? warnings.join('; ') : 'etc 0700 root, env/password 0600 root, client registry write-protected for the service',
+    warnings.length > 0 ? warnings.join('; ') : isDarwin
+      ? 'Configuration and registry are private to the logged-in account, shared by the service and jobs.'
+      : 'etc 0700 root, env/password 0600 root, client registry write-protected for the service',
     warnings.length > 0 ? 'rcm setup creates the missing credential file; the service will not start without it.' : undefined,
   )
+}
+
+async function checkLaunchd(): Promise<Check> {
+  const status = await getLaunchdStatus()
+  if (!status.installed || !status.running) {
+    return makeCheck('launchd', 'LaunchAgent state', 'FAIL', `${status.label} is ${status.state}`, 'Use rcm setup --full-access and rcm start from the logged-in macOS account.')
+  }
+  return makeCheck('launchd', 'LaunchAgent state', 'PASS', `${status.label} is running as the logged-in user (pid ${status.pid ?? 'unknown'})`)
 }
 
 async function checkSystemd(layout: Layout): Promise<Check> {
@@ -512,6 +535,7 @@ function checkStorage(
   env: ReturnType<typeof loadServerEnv>,
   serviceUser: string,
   passwd: ReturnType<typeof lookupUser>,
+  isDarwin: boolean,
 ): Check {
   const problems: string[] = []
   const warnings: string[] = []
@@ -545,11 +569,13 @@ function checkStorage(
   inspect(env.dataDir, 'data directory')
   inspect(env.workspaceDir, 'workspace directory')
   if (env.dataDir === env.workspaceDir) problems.push('data and workspace directories must differ')
-  const separateFs = isMountPoint(env.workspaceDir) || isMountPoint(layout.varRoot)
-  if (!separateFs) warnings.push('workspace storage is not a separate filesystem; a bounded volume is recommended')
-  else details.push('workspace storage is a separate mount point')
+  if (!isDarwin) {
+    const separateFs = isMountPoint(env.workspaceDir) || isMountPoint(layout.varRoot)
+    if (!separateFs) warnings.push('workspace storage is not a separate filesystem; a bounded volume is recommended')
+    else details.push('workspace storage is a separate mount point')
+  }
   if (problems.length > 0) {
-    return makeCheck('storage', 'storage mount, capacity and ownership', 'FAIL', problems.join('; '), 'Re-run "sudo rcm setup" and mount a bounded volume at the workspace path.')
+    return makeCheck('storage', 'storage mount, capacity and ownership', 'FAIL', problems.join('; '), isDarwin ? 'Use directories owned by the logged-in user, then re-run rcm setup --full-access.' : 'Re-run "sudo rcm setup" and mount a bounded volume at the workspace path.')
   }
   return makeCheck(
     'storage',
@@ -560,10 +586,10 @@ function checkStorage(
   )
 }
 
-async function checkGithub(layout: Layout): Promise<Check> {
+async function checkGithub(layout: Layout, isDarwin: boolean): Promise<Check> {
   const credential = await resolveGithubToken(layout)
   if (!credential.token) {
-    return makeCheck('github', 'GitHub credential', 'FAIL', 'no GitHub credential found', `Provide one with "sudo rcm setup --github-token-file <file>" or "gh auth login".`)
+    return makeCheck('github', 'GitHub credential', 'FAIL', 'no GitHub credential found', `Provide one with "${isDarwin ? 'rcm setup --full-access' : 'sudo rcm setup'} --github-token-file <file>" or "gh auth login".`)
   }
   const source =
     credential.source === 'env-file'
@@ -615,6 +641,7 @@ async function checkGithub(layout: Layout): Promise<Check> {
 function checkOauthRegistry(
   env: ReturnType<typeof loadServerEnv>,
   serviceUser: string,
+  isDarwin: boolean,
 ): Check {
   const registry = statOrNull(env.clientsDir)
   if (!registry) {
@@ -623,13 +650,13 @@ function checkOauthRegistry(
       'OAuth client registry',
       'FAIL',
       `registry ${env.clientsDir} does not exist`,
-      'Run "sudo rcm setup" to create it with mode 2750 root:remote-coding-mcp.',
+      isDarwin ? 'Run "rcm setup --full-access" as your local user.' : 'Run "sudo rcm setup" to create it with mode 2750 root:remote-coding-mcp.',
     )
   }
   const problems: string[] = []
   if (!registry.isDirectory()) problems.push('not a directory')
-  if ((registry.mode & 0o027) !== 0) problems.push(`mode ${octal(registry.mode)} is writable by the service; expected 2750`)
-  if (registry.uid !== 0) problems.push(`owned by uid ${registry.uid}; expected root`)
+  if ((registry.mode & (isDarwin ? 0o077 : 0o027)) !== 0) problems.push(`unsafe mode ${octal(registry.mode)}; expected ${isDarwin ? '0700' : '2750'}`)
+  if (registry.uid !== (isDarwin ? currentUid() : 0)) problems.push(`owned by uid ${registry.uid}; expected ${isDarwin ? 'the current user' : 'root'}`)
   let count = 0
   try {
     count = fs.readdirSync(env.clientsDir).filter((name) => CLIENTS_FILE.test(name)).length
@@ -637,15 +664,16 @@ function checkOauthRegistry(
     problems.push('contents are unreadable')
   }
   if (problems.length > 0) {
-    return makeCheck('oauth-registry', 'OAuth client registry', 'FAIL', `${env.clientsDir}: ${problems.join('; ')}`, 'Re-run "sudo rcm setup"; the service must read but never write this registry.')
+    return makeCheck('oauth-registry', 'OAuth client registry', 'FAIL', `${env.clientsDir}: ${problems.join('; ')}`, isDarwin ? 'Re-run "rcm setup --full-access" as your local user.' : 'Re-run "sudo rcm setup"; the service must read but never write this registry.')
   }
-  const group = lookupUser(serviceUser)
+  const group = isDarwin ? null : lookupUser(serviceUser)
   const groupDetail = group && registry.gid === group.gid ? `, group ${serviceUser}` : ''
   return makeCheck(
     'oauth-registry',
     'OAuth client registry',
-    'PASS',
+    isDarwin ? 'WARN' : 'PASS',
     `${count} registered client${count === 1 ? '' : 's'} in ${env.clientsDir} (mode ${octal(registry.mode)}${groupDetail})`,
+    isDarwin ? 'Workspace jobs run as the registry owner and can write it.' : undefined,
   )
 }
 

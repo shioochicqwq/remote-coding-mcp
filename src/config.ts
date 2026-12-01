@@ -83,12 +83,24 @@ export function isLoopbackHost(host: string): boolean {
 }
 
 export function assertSafeStartup(config: ServerConfig): void {
+  if (process.platform === 'win32' && (config.deploymentProfile !== 'development' || config.authMode === 'oauth21')) {
+    throw new Error('Native Windows is an experimental development target with bearer or no authentication. Use WSL2 for OAuth and service profiles.')
+  }
   if (config.modelBrokerSocket) assertModelBrokerSocketPath(config.modelBrokerSocket)
-  if (!isLoopbackHost(config.host)) throw new Error('The service must listen on loopback.')
+  const containerBindAllowed = process.platform === 'linux' && parseBoolEnv('ALLOW_CONTAINER_BIND', false) &&
+    (config.host === '0.0.0.0' || config.host === '::')
+  if (!isLoopbackHost(config.host) && !containerBindAllowed) throw new Error('The service must listen on loopback.')
+  if (containerBindAllowed && (config.deploymentProfile !== 'development' || config.authMode !== 'bearer' ||
+      !/^[\x21-\x7e]{32,256}$/.test(config.bearerToken))) {
+    throw new Error('Non-loopback container binding requires development mode and bearer auth with a 32–256 character MCP_BEARER_TOKEN.')
+  }
   const publicUrl = new URL(config.publicBaseUrl)
   if (publicUrl.origin !== config.publicBaseUrl ||
       !(publicUrl.protocol === 'https:' || (publicUrl.protocol === 'http:' && isLoopbackHost(publicUrl.hostname)))) {
     throw new Error('PUBLIC_BASE_URL must be a canonical HTTPS origin (or HTTP loopback for local use).')
+  }
+  if (process.platform === 'darwin' && !isLoopbackHost(publicUrl.hostname)) {
+    throw new Error('Native macOS is local only; PUBLIC_BASE_URL must use loopback.')
   }
   if (config.deploymentProfile === 'development') {
     if (!isLoopbackHost(publicUrl.hostname)) throw new Error('Development mode is local only.')

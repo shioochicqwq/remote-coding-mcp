@@ -16,11 +16,18 @@ export interface ModelBrokerRequest {
   max_output_tokens: number
 }
 
-export function assertModelBrokerSocketPath(socketPath: string): void {
-  // Linux sockaddr_un has 108 bytes for a filesystem path, including the terminating NUL.
-  // Reject longer paths rather than relying on the platform to avoid truncating them.
-  if (!posix.isAbsolute(socketPath) || socketPath.includes('\0') || Buffer.byteLength(socketPath) > 107) {
-    throw new Error('MODEL_BROKER_SOCKET must be an absolute Unix socket path of at most 107 bytes.')
+export function isWindowsNamedPipe(socketPath: string): boolean {
+  return /^\\\\\.\\pipe\\[^\\\0]+$/i.test(socketPath)
+}
+
+export function assertModelBrokerSocketPath(socketPath: string, platform: NodeJS.Platform = process.platform): void {
+  if (platform === 'win32' || isWindowsNamedPipe(socketPath)) {
+    throw new Error('Model broker named pipes are unsupported: a private Windows pipe ACL is required.')
+  }
+  // Leave room for the terminating NUL: sockaddr_un is shorter on Darwin than on Linux.
+  const maxBytes = platform === 'darwin' || platform === 'freebsd' || platform === 'openbsd' ? 103 : 107
+  if (!posix.isAbsolute(socketPath) || socketPath.includes('\0') || Buffer.byteLength(socketPath) > maxBytes) {
+    throw new Error(`MODEL_BROKER_SOCKET must be an absolute Unix socket path of at most ${maxBytes} bytes.`)
   }
 }
 

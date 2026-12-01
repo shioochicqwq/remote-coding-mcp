@@ -37,8 +37,11 @@ function validName(name: string): boolean {
 const fileFor = (dir: string, id: string) => path.join(dir, `${id}.json`)
 
 export async function listManualClients(dir: string): Promise<ManualClient[]> {
+  if (process.platform === 'win32') throw new Error('OAuth client registry requires verified filesystem permissions; use WSL2 on Windows.')
   const directory = await fs.lstat(dir)
-  if (!directory.isDirectory() || (directory.mode & 0o027) !== 0) throw new Error('Unsafe OAuth client registry permissions')
+  if (!directory.isDirectory() || (directory.mode & 0o027) !== 0) {
+    throw new Error('Unsafe OAuth client registry permissions')
+  }
   const entries = (await fs.readdir(dir)).filter(name => CLIENT_ID.test(name.slice(0, -5)) && name.endsWith('.json'))
   if (entries.length > CLIENT_LIMIT) throw new Error('OAuth client registry is full')
   const results: ManualClient[] = []
@@ -71,7 +74,9 @@ export async function createManualClient(dir: string, name: string, uri: string,
   const registry = await fs.realpath(dir)
   if (location === registry || location.startsWith(`${registry}${path.sep}`)) throw new Error('Never store the secret inside the client registry')
   const outputDir = await fs.stat(location)
-  if (outputDir.uid !== process.getuid?.() || (outputDir.mode & 0o077) !== 0) throw new Error('Use a private credential output directory owned by the operator')
+  if (outputDir.uid !== process.getuid?.() || (outputDir.mode & 0o077) !== 0) {
+    throw new Error('Use a private credential output directory owned by the operator')
+  }
   if ((await listManualClients(registry)).length >= CLIENT_LIMIT) throw new Error('OAuth client registry is full')
   const clientId = `rcm_${crypto.randomBytes(12).toString('hex')}`
   const secret = crypto.randomBytes(24).toString('base64url')
