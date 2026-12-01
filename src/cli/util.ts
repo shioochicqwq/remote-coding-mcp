@@ -412,6 +412,14 @@ export function slugify(name: string): string {
   return slug || 'client'
 }
 
+export interface PromptChoice<T extends string = string> {
+  value: T
+  label: string
+  detail?: string
+  disabled?: boolean
+  disabledReason?: string
+}
+
 export class Prompter {
   private iface: readline.Interface | null = null
 
@@ -434,6 +442,97 @@ export class Prompter {
     const answer = (await this.ensure().question(`${question}${suffix}: `)).trim().toLowerCase()
     if (!answer) return defaultValue
     return answer === 'y' || answer === 'yes'
+  }
+
+  /** Read a secret from the TTY without echoing characters. */
+  async askSecret(question: string): Promise<string> {
+    if (!process.stdin.isTTY) {
+      throw new CliError('Interactive secret input requires a TTY.', 'Use --github-token-file or GITHUB_TOKEN in non-interactive mode.')
+    }
+    // Close any active readline interface so raw mode does not fight readline listeners.
+    this.close()
+    return new Promise<string>((resolve, reject) => {
+      const stdin = process.stdin
+      const stdout = process.stdout
+      const wasRaw = Boolean(stdin.isRaw)
+      let buffer = ''
+      stdout.write(`${question}: `)
+      stdin.resume()
+      stdin.setRawMode?.(true)
+
+      const cleanup = () => {
+        stdin.removeListener('data', onData)
+        stdin.setRawMode?.(wasRaw)
+        stdin.pause()
+      }
+
+      const onData = (chunk: Buffer | string) => {
+        const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8')
+        for (const ch of text) {
+          if (ch === '\r' || ch === '\n') {
+            cleanup()
+            stdout.write('\n')
+            resolve(buffer.trim())
+            return
+          }
+          if (ch === '\u0003') {
+            // Ctrl+C
+            cleanup()
+            stdout.write('\n')
+            reject(new CliError('Setup cancelled.'))
+            return
+          }
+          if (ch === '\u007f' || ch === '\b') {
+            if (buffer.length > 0) buffer = buffer.slice(0, -1)
+            continue
+          }
+          if (ch >= ' ') {
+            buffer += ch
+          }
+        }
+      }
+
+      stdin.on('data', onData)
+    })
+  }
+
+  /** Present a numbered selection menu on the TTY and return the chosen value. */
+  async choose<T extends string>(
+    question: string,
+    choices: readonly PromptChoice<T>[],
+    defaultValue?: T,
+  ): Promise<T> {
+    if (choices.length === 0) {
+      throw new CliError(`No choices available for "${question}".`)
+    }
+    const defaultIndex = defaultValue !== undefined
+      ? Math.max(0, choices.findIndex((c) => c.value === defaultValue && !c.disabled))
+      : Math.max(0, choices.findIndex((c) => !c.disabled))
+
+    process.stdout.write(`${question}\n`)
+    for (let i = 0; i < choices.length; i += 1) {
+      const choice = choices[i]!
+      const marker = i === defaultIndex ? '>' : ' '
+      const suffix = choice.detail ? `  (${choice.detail})` : ''
+      const disabledNote = choice.disabled ? `  [unavailable${choice.disabledReason ? `: ${choice.disabledReason}` : ''}]` : ''
+      process.stdout.write(`  ${marker} ${i + 1}. ${choice.label}${suffix}${disabledNote}\n`)
+    }
+
+    while (true) {
+      const raw = await this.ask('Select an option', String(defaultIndex + 1))
+      const idx = Number.parseInt(raw, 10) - 1
+      if (Number.isInteger(idx) && idx >= 0 && idx < choices.length) {
+        const picked = choices[idx]!
+        if (picked.disabled) {
+          process.stdout.write(`Option ${idx + 1} is unavailable${picked.disabledReason ? `: ${picked.disabledReason}` : ''}. Choose another option.\n`)
+          continue
+        }
+        return picked.value
+      }
+      const byValue = choices.find((c) => c.value.toLowerCase() === raw.toLowerCase())
+      if (byValue && !byValue.disabled) return byValue.value
+      process.stdout.write(`Enter a number between 1 and ${choices.length}.\n`)
+    }
   }
 
   close(): void {

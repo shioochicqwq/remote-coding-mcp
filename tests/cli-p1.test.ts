@@ -25,7 +25,7 @@ import {
   resolveEnabledRuntimeProviders,
   resolveProviderInstallPath,
 } from '../src/cli/runtime.js'
-import { loadServerEnv } from '../src/cli/serverenv.js'
+import { loadServerEnv, parseHealthBody } from '../src/cli/serverenv.js'
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 const cliPath = path.join(repoRoot, 'bin', 'rcm.mjs')
@@ -213,9 +213,25 @@ test('doctor: checkRuntimeProvider inspects all ENABLED_RUNTIME_PROVIDERS and fa
       `PI_INSTALL_PATH=${piDir}`,
     ].join('\n') + '\n',
   )
-  const okCheck = await checkRuntimeProvider(loadServerEnv(okFixture.layout), true)
-  assert.equal(okCheck.status, 'PASS', okCheck.detail)
-  assert.match(okCheck.detail, /enabled=\[native, pi\]/)
+  const env = loadServerEnv(okFixture.layout)
+  const activeCheck = await checkRuntimeProvider(env, true, { isRootFn: () => false })
+  assert.equal(activeCheck.status, 'PASS', activeCheck.detail)
+  const rootOptions = {
+    isRootFn: () => true,
+    probeProvider: async (id: string): Promise<never> => assert.fail(`root must not actively probe ${id}`),
+  }
+  const staticCheck = await checkRuntimeProvider(env, true, rootOptions)
+  assert.equal(staticCheck.status, 'WARN', staticCheck.detail)
+  assert.match(staticCheck.detail, /enabled=\[native, pi\].*active runtime probe skipped as root/)
+  const healthyCheck = await checkRuntimeProvider(env, true, {
+    ...rootOptions,
+    localHealth: { status: 200, error: null, rawBody: '', health: parseHealthBody(JSON.stringify({
+      ok: true, service: 'remote-coding-mcp', deployment_profile: 'isolated', exec_backend: 'local',
+      enabled_runtime_providers: ['native', 'pi'],
+    })) },
+  })
+  assert.equal(healthyCheck.status, 'PASS', healthyCheck.detail)
+  assert.match(healthyCheck.detail, /reported ready by local service/)
 
   // Non-default provider under isolated+sandbox must fail matrix check in doctor
   const sandboxFixture = makeTestEnv(
@@ -228,7 +244,7 @@ test('doctor: checkRuntimeProvider inspects all ENABLED_RUNTIME_PROVIDERS and fa
       `PI_INSTALL_PATH=${piDir}`,
     ].join('\n') + '\n',
   )
-  const sandboxCheck = await checkRuntimeProvider(loadServerEnv(sandboxFixture.layout), false)
+  const sandboxCheck = await checkRuntimeProvider(loadServerEnv(sandboxFixture.layout), false, rootOptions)
   assert.equal(sandboxCheck.status, 'FAIL')
   assert.match(sandboxCheck.detail, /pi:/)
 
@@ -244,7 +260,7 @@ test('doctor: checkRuntimeProvider inspects all ENABLED_RUNTIME_PROVIDERS and fa
       'DSH_INSTALL_PATH=/nonexistent/dsh-launcher-missing',
     ].join('\n') + '\n',
   )
-  const badCheck = await checkRuntimeProvider(loadServerEnv(badFixture.layout), true)
+  const badCheck = await checkRuntimeProvider(loadServerEnv(badFixture.layout), true, rootOptions)
   assert.equal(badCheck.status, 'FAIL')
   assert.match(badCheck.detail, /dsh:/)
 })

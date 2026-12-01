@@ -1,4 +1,5 @@
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { readEnvFile, type Layout } from './layout.js'
 import {
@@ -6,11 +7,13 @@ import {
   describeHttpError,
   firstLine,
   httpRequest,
+  isExecutableFile,
+  isRoot,
   readFileSyncOrNull,
   run,
   which,
 } from './util.js'
-import { findExecutable } from './probe.js'
+import { lookupUser } from './probe.js'
 
 export interface ServerEnv {
   source: 'env-file' | 'process' | 'defaults'
@@ -199,31 +202,112 @@ export interface GithubToken {
   file: string | null
 }
 
+export function readExplicitGithubToken(file: string): { path: string; token: string } {
+  const resolved = path.resolve(file)
+  const raw = readFileSyncOrNull(resolved)
+  if (raw === null) throw new CliError(`Cannot read --github-token-file ${resolved}.`)
+  const token = raw.trim()
+  if (!token) throw new CliError(`--github-token-file ${resolved} is empty.`)
+  if (/\s/.test(token)) throw new CliError(`--github-token-file ${resolved} contains whitespace; use a single-line token.`)
+  return { path: resolved, token }
+}
+
+const VALID_UNIX_USERNAME = /^[a-z_][a-z0-9_-]*[$]?$/i
+const SYSTEM_PATH = '/usr/local/bin:/usr/bin:/bin'
+
+/** Return the invoking non-root username when running under sudo. */
+export function detectSudoUser(env: NodeJS.ProcessEnv = process.env, isRootFn: () => boolean = isRoot): string | null {
+  if (!isRootFn()) return null
+  const candidate = env.SUDO_USER?.trim()
+  return candidate && candidate !== 'root' && VALID_UNIX_USERNAME.test(candidate) ? candidate : null
+}
+
+/** Find a fixed, absolute, root-administered executable without consulting PATH. */
+export function trustedRootExecutable(candidates: readonly string[]): string | null {
+  for (const candidate of candidates) {
+    if (!path.isAbsolute(candidate)) continue
+    try {
+      const resolved = fs.realpathSync(candidate)
+      if (!isExecutableFile(resolved)) continue
+      // Return the checked canonical path, so no intermediate symlink is used at exec time.
+      for (let current = resolved; ; current = path.dirname(current)) {
+        const stat = fs.lstatSync(current)
+        if (stat.isSymbolicLink() || stat.uid !== 0 || (stat.mode & 0o022) !== 0) break
+        if (path.dirname(current) === current) return resolved
+      }
+    } catch {
+      // Try the next fixed system path.
+    }
+  }
+  return null
+}
+
+export interface GhAuthProbe {
+  available: boolean
+  loggedIn: boolean
+  token: string | null
+  asUser: string | null
+}
+
+/** Probe OS-account gh auth without forwarding parent credentials or loader settings. */
+export async function probeGhCliAuth(options: {
+  asUser?: string | null
+  env?: NodeJS.ProcessEnv
+  runFn?: typeof run
+  ghPath?: string | null
+  isRootFn?: () => boolean
+  runuserPath?: string | null
+} = {}): Promise<GhAuthProbe> {
+  const env = options.env ?? process.env
+  const root = (options.isRootFn ?? isRoot)()
+  const asUser = options.asUser ?? null
+  const gh = options.ghPath !== undefined
+    ? options.ghPath
+    : root
+      ? trustedRootExecutable(['/usr/bin/gh', '/bin/gh', '/usr/local/bin/gh'])
+      : which('gh', { env }) ?? which('/usr/bin/gh') ?? which('/usr/local/bin/gh')
+  const unavailable = { available: gh !== null, loggedIn: false, token: null, asUser }
+  if (!gh) return unavailable
+
+  let command = gh
+  let args = ['auth', 'token']
+  const childEnv: NodeJS.ProcessEnv = { PATH: root ? SYSTEM_PATH : (env.PATH ?? SYSTEM_PATH), GH_PROMPT_DISABLED: '1' }
+  if (asUser) {
+    if (!root || asUser === 'root' || !VALID_UNIX_USERNAME.test(asUser) || lookupUser(asUser)?.uid === 0) return unavailable
+    const runuser = options.runuserPath !== undefined
+      ? options.runuserPath
+      : trustedRootExecutable(['/usr/sbin/runuser', '/sbin/runuser'])
+    if (!runuser) return unavailable
+    command = runuser
+    args = ['-u', asUser, '--', gh, 'auth', 'token']
+    // runuser sets HOME/USER/LOGNAME to the target account; do not pass the caller's config or credentials.
+  } else if (root) {
+    // Do not let sudo-preserved HOME/GH_CONFIG_DIR select the invoking user's account as root.
+    childEnv.HOME = os.userInfo().homedir
+  } else {
+    for (const key of ['HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_RUNTIME_DIR', 'GH_CONFIG_DIR', 'GH_HOST', 'LANG', 'LC_ALL', 'APPDATA', 'LOCALAPPDATA', 'USERPROFILE', 'SystemRoot']) {
+      if (env[key]) childEnv[key] = env[key]
+    }
+  }
+  const result = await (options.runFn ?? run)(command, args, { timeoutMs: 10_000, env: childEnv })
+  const token = result.stdout.trim()
+  return result.code === 0 && token && !/\s/.test(token)
+    ? { ...unavailable, loggedIn: true, token }
+    : unavailable
+}
+
 /** Resolve a GitHub credential without ever echoing it. */
 export async function resolveGithubToken(layout: Layout, explicitFile?: string): Promise<GithubToken> {
-  if (explicitFile) {
-    const resolved = path.resolve(explicitFile)
-    const raw = readFileSyncOrNull(resolved)
-    if (raw === null) throw new CliError(`Cannot read --github-token-file ${resolved}.`)
-    const token = raw.trim()
-    if (!token) throw new CliError(`--github-token-file ${resolved} is empty.`)
-    if (/\s/.test(token)) throw new CliError(`--github-token-file ${resolved} contains whitespace; use a single-line token.`)
-    return { token, source: 'github-token-file-flag', file: resolved }
+  if (explicitFile !== undefined) {
+    const explicit = readExplicitGithubToken(explicitFile)
+    return { token: explicit.token, source: 'github-token-file-flag', file: explicit.path }
   }
-  const stored = readFileSyncOrNull(layout.githubTokenFile)
-  if (stored !== null) {
-    const token = stored.trim()
-    if (token) return { token, source: 'env-file', file: layout.githubTokenFile }
-  }
+  const stored = readFileSyncOrNull(layout.githubTokenFile)?.trim()
+  if (stored && !/\s/.test(stored)) return { token: stored, source: 'env-file', file: layout.githubTokenFile }
   const fromEnvironment = process.env.GITHUB_TOKEN?.trim()
-  if (fromEnvironment) return { token: fromEnvironment, source: 'environment', file: null }
-  const gh = findExecutable(['gh', '/usr/bin/gh', '/usr/local/bin/gh'])
-  if (gh) {
-    const result = await run(gh, ['auth', 'token'], { timeoutMs: 10_000, env: { ...process.env, GH_PROMPT_DISABLED: '1' } })
-    const token = result.stdout.trim()
-    if (result.code === 0 && token && !/\s/.test(token)) return { token, source: 'gh', file: null }
-  }
-  return { token: null, source: null, file: null }
+  if (fromEnvironment && !/\s/.test(fromEnvironment)) return { token: fromEnvironment, source: 'environment', file: null }
+  const gh = await probeGhCliAuth()
+  return { token: gh.token, source: gh.token ? 'gh' : null, file: null }
 }
 
 export interface HealthInfo {
@@ -321,12 +405,15 @@ export async function journalTail(unitName: string, lines = 30): Promise<Journal
   return { text: result.stdout.trimEnd(), error: null }
 }
 
-export async function systemctlShow(unitName: string): Promise<{ ok: boolean; fields: Record<string, string>; error: string | null }> {
-  const systemctl = which('systemctl')
+export async function systemctlShow(
+  unitName: string,
+  options: { systemctl?: string; runFn?: typeof run; env?: NodeJS.ProcessEnv } = {},
+): Promise<{ ok: boolean; fields: Record<string, string>; error: string | null }> {
+  const systemctl = options.systemctl ?? which('systemctl')
   if (!systemctl) return { ok: false, fields: {}, error: 'systemctl is not available' }
   const properties = ['LoadState', 'ActiveState', 'SubState', 'UnitFileState', 'MainPID', 'FragmentPath', 'ExecMainStartTimestamp']
   const args = ['show', `${unitName}.service`, '--no-pager', ...properties.flatMap((property) => ['-p', property])]
-  const result = await run(systemctl, args, { timeoutMs: 10_000 })
+  const result = await (options.runFn ?? run)(systemctl, args, { timeoutMs: 10_000, env: options.env })
   if (result.code !== 0) return { ok: false, fields: {}, error: firstLine(result.stderr) || `systemctl exited ${result.code}` }
   const fields: Record<string, string> = {}
   for (const line of result.stdout.split('\n')) {

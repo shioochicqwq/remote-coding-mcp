@@ -35,6 +35,7 @@ import { evaluateRuntimeMatrix, type RuntimeProviderId, type RuntimeToolMode } f
 import { probeRuntimeProvider } from '../runtime/registry.js'
 import { assertModelBrokerSocketPath } from '../net/model-broker.js'
 import { resolveEnabledRuntimeProviders, resolveProviderInstallPath } from './runtime.js'
+import { inspectRuntimeInstallPath } from './setup-steps.js'
 import { inspectKeyFile, inspectSystemdUnit, MODEL_BROKER_UNIT, modelKeyPaths } from './model.js'
 import {
   dshBridgeEnv,
@@ -76,9 +77,10 @@ export async function runDoctor(layout: Layout, options: DoctorOptions = {}): Pr
   const serviceUser = isDarwin ? 'the current user' : (options.serviceUser ?? 'remote-coding-mcp')
   const passwd = isDarwin ? { name: serviceUser, uid: currentUid(), gid: currentGid() } : lookupUser(serviceUser)
   const fullAccess = isFullAccess(env)
+  const localHealth = await fetchHealth(env.port)
 
   checks.push(checkRuntime(layout, tools, isDarwin))
-  checks.push(await checkRuntimeProvider(env, fullAccess))
+  checks.push(await checkRuntimeProvider(env, fullAccess, { localHealth }))
   checks.push(await checkModelBroker(layout, env))
   checks.push(isDarwin
     ? makeCheck('sandbox', 'execution isolation', 'WARN', 'No macOS sandbox: jobs and the server share the logged-in account, including its credentials and network.')
@@ -86,7 +88,7 @@ export async function runDoctor(layout: Layout, options: DoctorOptions = {}): Pr
   checks.push(checkConfiguration(layout, env, isDarwin))
   checks.push(checkPermissions(layout, env, serviceUser, passwd, isDarwin))
   checks.push(isDarwin ? await checkLaunchd() : await checkSystemd(layout))
-  checks.push(await checkPort(env))
+  checks.push(await checkPort(env, localHealth))
   checks.push(checkStorage(layout, env, serviceUser, passwd, isDarwin))
   checks.push(await checkGithub(layout, isDarwin))
   checks.push(checkOauthRegistry(env, serviceUser, isDarwin))
@@ -165,9 +167,19 @@ function checkRuntime(layout: Layout, tools: Awaited<ReturnType<typeof detectToo
   return makeCheck('runtime', 'runtime versions', state.status, details.join('; '), hint)
 }
 
-export async function checkRuntimeProvider(env: ReturnType<typeof loadServerEnv>, fullAccess: boolean): Promise<Check> {
-  const defaultProvider = (env.values.RUNTIME_PROVIDER || 'native') as RuntimeProviderId
-  const defaultMode = (env.values.RUNTIME_TOOL_MODE || (defaultProvider === 'native' ? 'compatible' : 'native')) as RuntimeToolMode
+export async function checkRuntimeProvider(
+  env: ReturnType<typeof loadServerEnv>,
+  fullAccess: boolean,
+  options: {
+    isRootFn?: () => boolean
+    probeProvider?: typeof probeRuntimeProvider
+    localHealth?: Awaited<ReturnType<typeof fetchHealth>>
+  } = {},
+): Promise<Check> {
+  const root = (options.isRootFn ?? isRoot)()
+  const probeProvider = options.probeProvider ?? probeRuntimeProvider
+  const defaultProvider = (env.values.RUNTIME_PROVIDER || 'native').trim().toLowerCase() as RuntimeProviderId
+  const defaultMode = (env.values.RUNTIME_TOOL_MODE || (defaultProvider === 'native' ? 'compatible' : 'native')).trim().toLowerCase() as RuntimeToolMode
   const execBackend = (env.execBackend || 'sandbox') as 'local' | 'podman' | 'sandbox'
   const deploymentProfile = (env.profile || 'isolated') as 'development' | 'preview' | 'isolated'
   const enabledProviders = resolveEnabledRuntimeProviders(env.values)
@@ -187,18 +199,37 @@ export async function checkRuntimeProvider(env: ReturnType<typeof loadServerEnv>
       execBackend,
       allowUnsandboxedExec: fullAccess,
     })
-    const probe = await probeRuntimeProvider(provider, {
-      installPath: installPath || undefined,
-      config: { execBackend, deploymentProfile, maxJobTimeoutMs: 120_000 },
-      runtimePreset: env.values.RUNTIME_PRESET,
-      dshBridgeEnv: dshBridgeEnv(env.values),
-    })
     const tag = provider === defaultProvider ? `${provider}[default]` : provider
-    const item = `${tag}(mode=${mode}, isolation=${matrix.effectiveIsolation}${probe.version ? `, v${probe.version}` : ''}${installPath ? `, path=${installPath}` : ''})`
-    summaries.push(item)
+    const item = `${tag}(mode=${mode}, isolation=${matrix.effectiveIsolation}${installPath ? `, path=${installPath}` : ''}`
     if (!matrix.allowed) {
+      summaries.push(`${item})`)
       failures.push(`${provider}: ${matrix.reason ?? 'disallowed by isolation matrix'}`)
-    } else if (!probe.available) {
+      continue
+    }
+    if (root && provider !== 'native') {
+      const health = options.localHealth?.health
+      const reportedProviders = health?.raw.enabled_runtime_providers
+      const reportedReady = options.localHealth?.status === 200 && health?.ok &&
+        health.service === 'remote-coding-mcp' && health.profile === deploymentProfile && health.execBackend === execBackend &&
+        Array.isArray(reportedProviders) && reportedProviders.includes(provider)
+      if (!inspectRuntimeInstallPath(provider, installPath)) {
+        failures.push(`${provider}: installation not found at "${installPath}"`)
+      } else if (!reportedReady) {
+        warnings.push(`${provider}: path found; active runtime probe skipped as root and readiness not confirmed by local service health`)
+      }
+      summaries.push(`${item}${reportedReady ? ', reported ready by local service' : ''})`)
+      continue
+    }
+    const probe = provider === 'native'
+      ? await probeRuntimeProvider('native')
+      : await probeProvider(provider, {
+          installPath: installPath || undefined,
+          config: { execBackend, deploymentProfile, maxJobTimeoutMs: 120_000 },
+          runtimePreset: env.values.RUNTIME_PRESET,
+          dshBridgeEnv: dshBridgeEnv(env.values),
+        })
+    summaries.push(`${item}${probe.version ? `, v${probe.version}` : ''})`)
+    if (!probe.available) {
       failures.push(`${provider}: ${probe.reason ?? 'unavailable'}`)
     } else if (probe.warnings.length > 0) {
       warnings.push(`${provider}: ${probe.warnings.join('; ')}`)
@@ -489,11 +520,10 @@ async function checkSystemd(layout: Layout): Promise<Check> {
   )
 }
 
-async function checkPort(env: ReturnType<typeof loadServerEnv>): Promise<Check> {
+async function checkPort(env: ReturnType<typeof loadServerEnv>, health: Awaited<ReturnType<typeof fetchHealth>>): Promise<Check> {
   const port = parsePort(String(env.port))
   if (port === null) return makeCheck('port', 'listen address and port', 'FAIL', `PORT=${env.port} is invalid`, 'Fix PORT in the env file.')
   const listeners = await listListeners(port)
-  const health = await fetchHealth(port)
   const listenerDetail = listeners.length > 0 ? ` (${listeners.length} socket${listeners.length === 1 ? '' : 's'} listening)` : ''
   if (health.status === 200 && health.health?.service === 'remote-coding-mcp') {
     return makeCheck(
@@ -684,6 +714,25 @@ async function checkOauthEndpoints(env: ReturnType<typeof loadServerEnv>): Promi
   const problems: string[] = []
   const details: string[] = []
   try {
+    const protectedRes = await httpRequest(`${base}/.well-known/oauth-protected-resource`, { timeoutMs: 4000, maxBytes: 256 * 1024 })
+    if (protectedRes.status !== 200) {
+      problems.push(`oauth-protected-resource returned HTTP ${protectedRes.status}`)
+    } else {
+      try {
+        const parsed = JSON.parse(protectedRes.body) as Record<string, unknown>
+        if (typeof parsed.resource !== 'string' || !Array.isArray(parsed.authorization_servers)) {
+          problems.push('oauth-protected-resource is missing resource or authorization_servers')
+        } else {
+          details.push('OAuth protected-resource metadata is served')
+        }
+      } catch {
+        problems.push('oauth-protected-resource body is not JSON')
+      }
+    }
+  } catch (error) {
+    problems.push(`oauth-protected-resource request failed (${describeHttpError(error)})`)
+  }
+  try {
     const discovery = await httpRequest(`${base}/.well-known/oauth-authorization-server`, { timeoutMs: 4000, maxBytes: 256 * 1024 })
     if (discovery.status !== 200) {
       problems.push(`discovery returned HTTP ${discovery.status}`)
@@ -806,6 +855,15 @@ async function checkPublicUrl(env: ReturnType<typeof loadServerEnv>, layout: Lay
     }
   }
   try {
+    const protectedRes = await httpRequest(`${base}/.well-known/oauth-protected-resource`, { timeoutMs: 8000, maxBytes: 256 * 1024 })
+    if (protectedRes.status !== 200) problems.push(`public OAuth protected-resource returned HTTP ${protectedRes.status}`)
+    else details.push('public OAuth protected-resource is served')
+  } catch (error) {
+    const described = describeHttpError(error)
+    if (/CERT|TLS|SSL|SELF_SIGNED|ALTNAME|DEPTH_ZERO|UNABLE_TO_VERIFY/i.test(described)) problems.push(`public protected-resource TLS failure (${described})`)
+    else warnings.push(`public OAuth protected-resource unreachable (${described})`)
+  }
+  try {
     const discovery = await httpRequest(`${base}/.well-known/oauth-authorization-server`, { timeoutMs: 8000, maxBytes: 256 * 1024 })
     if (discovery.status !== 200) problems.push(`public OAuth discovery returned HTTP ${discovery.status}`)
     else details.push('public OAuth discovery is served')
@@ -848,8 +906,39 @@ async function checkPublicUrl(env: ReturnType<typeof loadServerEnv>, layout: Lay
   )
 }
 
+const CHECK_IMPACT: Record<string, string> = {
+  runtime: 'Missing or outdated runtime dependencies prevent the server or sandbox from starting.',
+  'runtime-provider': 'Disabled or misconfigured coding runtimes cannot serve workspace tools.',
+  'model-broker': 'The call_model tool cannot reach upstream models until the broker socket and keys are healthy.',
+  sandbox: 'Without a working bubblewrap sandbox, isolated mode refuses to run workspace commands.',
+  configuration: 'Invalid isolated.env settings prevent the server from starting or enforcing security policies.',
+  permissions: 'Unsafe permissions or ownership can block the service from reading credentials or expose secrets.',
+  systemd: 'The background service is not running, so MCP clients cannot connect.',
+  launchd: 'The macOS LaunchAgent is not running, so local MCP clients cannot connect.',
+  port: 'Loopback traffic cannot reach Remote Coding MCP on the configured port.',
+  storage: 'Workspaces or control-plane state cannot be stored safely until directory ownership and space are fixed.',
+  github: 'Workspace cloning, pushing, and GitHub operations will fail without a valid GitHub credential.',
+  'oauth-registry': 'OAuth clients cannot authenticate until the client registry exists with safe permissions.',
+  'oauth-endpoints': 'OAuth discovery or anonymous 401 protection is broken on the local server.',
+  'public-url': 'Remote MCP clients such as Gemini App cannot complete HTTPS/OAuth handshake until the public endpoint passes.',
+}
+
 export function renderDoctorReport(report: DoctorReport, output: Output): void {
-  renderChecks(report.checks, output)
+  for (const check of report.checks) {
+    if (check.status === 'PASS') {
+      output.line(`[PASS] ${check.title}: ${check.detail}`)
+      continue
+    }
+    output.line(`[${check.status}] ${check.title}`)
+    output.line(`       Reason:    ${check.detail}`)
+    const impact = CHECK_IMPACT[check.id]
+    if (impact) {
+      output.line(`       Impact:    ${impact}`)
+    }
+    if (check.hint) {
+      output.line(`       Next step: ${check.hint}`)
+    }
+  }
   const failures = report.checks.filter((check) => check.status === 'FAIL').length
   const warnings = report.checks.filter((check) => check.status === 'WARN').length
   output.line(

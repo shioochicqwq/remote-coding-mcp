@@ -21,6 +21,7 @@ type RegisteredClient = ManualClient
 
 interface AuthCodeRecord {
   clientId: string
+  credentialGeneration?: string
   redirectUri: string
   codeChallenge: string
   scope: string
@@ -30,6 +31,7 @@ interface AuthCodeRecord {
 interface TokenRecord {
   refreshHash: string
   clientId: string
+  credentialGeneration?: string
   scope: string
   accessExpiresAt: number
   refreshExpiresAt: number
@@ -165,21 +167,23 @@ function deserializeState(raw: string, manualClients?: ManualClient[]): OAuthSta
   }
   for (const [key, value] of Object.entries(ownRecord(parsed.codes ?? {}))) {
     const c = ownRecord(value)
-    const { clientId, redirectUri, codeChallenge, scope, expiresAt } = c
-    if (typeof clientId !== 'string' || !state.clients[clientId] || typeof redirectUri !== 'string' ||
+    const { clientId, credentialGeneration, redirectUri, codeChallenge, scope, expiresAt } = c
+    if (typeof clientId !== 'string' || !state.clients[clientId] ||
+        credentialGeneration !== state.clients[clientId].credentialGeneration || typeof redirectUri !== 'string' ||
         typeof codeChallenge !== 'string' || !S256_CHALLENGE.test(codeChallenge) ||
         typeof scope !== 'string' || oauthScope(scope) === null || !isTimestamp(expiresAt)) continue
     if (TOKEN_HASH.test(key)) {
-      state.codes[key] = { clientId, redirectUri, codeChallenge, scope, expiresAt }
+      state.codes[key] = { clientId, credentialGeneration: state.clients[clientId].credentialGeneration, redirectUri, codeChallenge, scope, expiresAt }
     }
   }
   for (const [key, value] of Object.entries(ownRecord(parsed.tokens ?? {}))) {
     const t = ownRecord(value)
-    const { clientId, refreshHash, scope, accessExpiresAt, refreshExpiresAt } = t
-    if (typeof clientId !== 'string' || !state.clients[clientId] || typeof scope !== 'string' ||
+    const { clientId, credentialGeneration, refreshHash, scope, accessExpiresAt, refreshExpiresAt } = t
+    if (typeof clientId !== 'string' || !state.clients[clientId] ||
+        credentialGeneration !== state.clients[clientId].credentialGeneration || typeof scope !== 'string' ||
         oauthScope(scope) === null || !isTimestamp(accessExpiresAt) || !isTimestamp(refreshExpiresAt) ||
         !TOKEN_HASH.test(key) || typeof refreshHash !== 'string' || !TOKEN_HASH.test(refreshHash)) continue
-    state.tokens[key] = { refreshHash, clientId, scope, accessExpiresAt, refreshExpiresAt }
+    state.tokens[key] = { refreshHash, clientId, credentialGeneration: state.clients[clientId].credentialGeneration, scope, accessExpiresAt, refreshExpiresAt }
     state.refreshIndex[refreshHash] = key
   }
   return state
@@ -378,7 +382,10 @@ export class OAuthService {
       if (codes.length >= CODE_LIMIT || (this.config.oauthClientRegistry && codes.filter(entry => entry.clientId === clientId).length >= 32)) {
         return { result: 'temporarily_unavailable' }
       }
-      state.codes[sha256Base64Url(code)] = { clientId, redirectUri, codeChallenge, scope, expiresAt: Date.now() + CONSENT_TTL_MS }
+      state.codes[sha256Base64Url(code)] = {
+        clientId, credentialGeneration: client.credentialGeneration, redirectUri, codeChallenge, scope,
+        expiresAt: Date.now() + CONSENT_TTL_MS,
+      }
       return { result: null, changed: true }
     })
     if (error) return sendTokenError(res, error)
@@ -641,6 +648,7 @@ export class OAuthService {
           s.tokens[accessHash] = {
             refreshHash,
             clientId: rec.clientId,
+            credentialGeneration: client.credentialGeneration,
             scope: rec.scope,
             accessExpiresAt: now + this.config.oauthAccessTtlSec * 1000,
             refreshExpiresAt: now + this.config.oauthRefreshTtlSec * 1000,

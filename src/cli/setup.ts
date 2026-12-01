@@ -1,8 +1,7 @@
 import crypto from 'node:crypto'
 import fs from 'node:fs'
-import os from 'node:os'
 import path from 'node:path'
-import { validManualRedirect } from '../auth/client-registry.js'
+import { listManualClients, validManualRedirect } from '../auth/client-registry.js'
 import { booleanFlag, numberFlag, parseFlags, stringFlag, unknownPositionals, type ParsedFlags } from './args.js'
 import { LAYOUT_FLAGS, layoutFromFlags } from './flags.js'
 import {
@@ -14,9 +13,20 @@ import {
   parseEnvText,
   type Layout,
 } from './layout.js'
-import { createClient, validateClientName, type CreateClientResult } from './client.js'
+import { CLIENT_PRESETS, createClient, validateClientName, type CreateClientResult } from './client.js'
+import { connectGemini, isGeminiClient, type ConnectGeminiResult } from './connect.js'
 import { formatInstallHint, type DependencyKey } from './deps.js'
 import { renderDoctorReport, runDoctor } from './doctor.js'
+import { resolveEnabledRuntimeProviders, resolveProviderInstallPath } from './runtime.js'
+import { evaluateRuntimeMatrix } from '../runtime/provider.js'
+import {
+  applyConfigureHttpsStep,
+  renderEndpointVerification,
+  runConfigureHttpsStep,
+  verifyPublicEndpoint,
+  type ConfigureHttpsPlan,
+  type PublicEndpointVerification,
+} from './https-setup.js'
 import {
   LAUNCHD_LABEL,
   getLaunchdStatus,
@@ -36,6 +46,18 @@ import {
   REQUIRED_GIT,
   REQUIRED_NODE,
 } from './probe.js'
+import {
+  SETUP_STEP_TITLES,
+  formatEnvironmentLines,
+  inspectEnvironment,
+  printSetupBanner,
+  printSetupStep,
+  runConnectGithubStep,
+  runSelectRuntimeStep,
+  runtimeEnvOverrides,
+  type EnvironmentInspection,
+  type SelectRuntimeStepResult,
+} from './setup-steps.js'
 import {
   CliError,
   type Check,
@@ -80,12 +102,22 @@ interface SetupValues {
   publicUrl?: string
   repos?: string
   githubTokenFile?: string
+  /** In-memory token collected interactively (written 0600, never logged). */
+  githubTokenInline?: string
+  githubTokenSource?: 'github-token-file-flag' | 'env-file' | 'environment' | 'gh' | 'prompt'
   clientName?: string
   clientRedirect?: string
   clientOut?: string
   installService: boolean
   /** true: full access, false: sandboxed, undefined: keep the existing mode / default. */
   fullAccess?: boolean
+  /** True when the user explicitly confirmed full-access during the interactive runtime step. */
+  fullAccessConfirmed?: boolean
+  runtimeSelection?: SelectRuntimeStepResult | null
+  httpsStep?: ConfigureHttpsPlan
+  connectGeminiNow?: boolean
+  geminiRedirect?: string
+  geminiClientId?: string
 }
 
 interface SetupResult {
@@ -140,7 +172,7 @@ export function setupHelp(): string {
     '  --full-access              DANGEROUS: run workspace commands without a sandbox',
     '                             (writes EXEC_BACKEND=local and ALLOW_UNSANDBOXED_EXEC=1;',
     '                             requires confirmation or --yes)',
-    '  --sandboxed                explicitly re-enable the sandbox and remove ALLOW_UNSANDBOXED_EXEC',
+    '  --sandboxed                re-enable the sandbox (requires no incompatible enabled runtimes)',
     '  --yes                      accept confirmations',
     '  --json                     print one JSON object (progress goes to stderr)',
     '',
@@ -183,11 +215,13 @@ function validateSetupValues(values: SetupValues, nonInteractive: boolean): {
 
 async function collectInteractive(
   values: SetupValues,
-  defaults: Pick<Layout, 'prefix' | 'etc' | 'varRoot'>,
-  askIsolation: boolean,
+  layout: Layout,
+  priorEnv: Record<string, string>,
   existingFullAccess: boolean,
+  explicitSandboxedFlag: boolean,
   isDarwin: boolean,
-): Promise<void> {
+  output: Output,
+): Promise<EnvironmentInspection> {
   if (!process.stdin.isTTY) {
     throw new CliError(
       'stdin is not a TTY.',
@@ -196,33 +230,126 @@ async function collectInteractive(
   }
   const prompter = new Prompter()
   try {
-    values.prefix = await prompter.ask('Install prefix', defaults.prefix)
-    values.etc = await prompter.ask('Configuration directory', defaults.etc)
-    values.varRoot = await prompter.ask('State and workspace root', defaults.varRoot)
-    const portText = await prompter.ask('Loopback port (>= 1024)', String(values.port ?? 3101))
-    values.port = Number(portText)
-    const suggestedUrl = isDarwin ? `http://127.0.0.1:${values.port}` : `https://${os.hostname() || 'mcp.example.com'}`
-    values.publicUrl = await prompter.ask(isDarwin ? 'Local loopback origin' : 'Public HTTPS origin', values.publicUrl ?? suggestedUrl)
-    values.repos = await prompter.ask('Allowed repositories (exact owner/repo, comma separated, or *)', values.repos ?? '*')
-    values.githubTokenFile = await prompter.ask(
-      'GitHub token file (empty: reuse existing token or "gh auth token")',
-      values.githubTokenFile ?? '',
-    )
-    values.clientName = await prompter.ask('Create an OAuth client now (name, empty to skip)', values.clientName ?? '')
+    printSetupBanner(output)
+
+    // [1/5] Check environment
+    printSetupStep(1, SETUP_STEP_TITLES.length, SETUP_STEP_TITLES[0], output)
+    const initialFullAccess = values.fullAccess ?? existingFullAccess
+    const preferredPort = values.port ?? 3101
+    const inspection = await inspectEnvironment(layout, {
+      preferredPort,
+      installService: values.installService,
+      fullAccess: initialFullAccess,
+      isDarwin,
+    })
+    for (const line of formatEnvironmentLines(inspection)) {
+      output.line(`  ${line}`)
+    }
+    output.line('')
+
+    // Resolve loopback port (suggest next free port on conflict without stopping other services)
+    if (inspection.portResolution.conflict) {
+      const suggested = inspection.portResolution.suggestedPort ?? preferredPort + 1
+      let chosenPort: number | null = null
+      while (chosenPort === null) {
+        const portText = await prompter.ask(
+          `Loopback port ${preferredPort} is in use. Enter port to use (>= 1024)`,
+          String(suggested),
+        )
+        try {
+          chosenPort = validatePort(Number(portText))
+        } catch (error) {
+          output.warn(error instanceof CliError ? error.message : String(error))
+        }
+      }
+      values.port = chosenPort
+      output.line(`  ✓ Using loopback port ${chosenPort}`)
+      output.line('')
+    } else {
+      values.port = inspection.portResolution.port
+    }
+
+    // [2/5] Connect GitHub
+    printSetupStep(2, SETUP_STEP_TITLES.length, SETUP_STEP_TITLES[1], output)
+    const githubResult = await runConnectGithubStep({
+      layout,
+      prompter,
+      output,
+      existingRepos: values.repos,
+      explicitTokenFile: values.githubTokenFile,
+    })
+    values.githubTokenInline = githubResult.token
+    values.githubTokenSource = githubResult.source
+    values.repos = githubResult.repos.join(',')
+    output.line('')
+
+    // [3/5] Select coding runtime
+    printSetupStep(3, SETUP_STEP_TITLES.length, SETUP_STEP_TITLES[2], output)
+    const runtimeSelection = await runSelectRuntimeStep({
+      prompter,
+      output,
+      deploymentProfile: 'isolated',
+      execBackend: initialFullAccess ? 'local' : 'sandbox',
+      fullAccess: initialFullAccess,
+      existingEnvValues: priorEnv,
+      explicitSandboxedFlag,
+    })
+    values.runtimeSelection = runtimeSelection
+    if (runtimeSelection.switchedToFullAccess) {
+      values.fullAccess = true
+      values.fullAccessConfirmed = true
+    }
+    output.line('')
+
+    // [4/5] Configure HTTPS endpoint
+    printSetupStep(4, SETUP_STEP_TITLES.length, SETUP_STEP_TITLES[3], output)
+    const httpsStep = await runConfigureHttpsStep({
+      layout,
+      port: values.port ?? 3101,
+      prompter,
+      output,
+      existingPublicUrl: values.publicUrl,
+      isDarwin,
+    })
+    values.httpsStep = httpsStep
+    values.publicUrl = httpsStep.publicUrl
+    output.line('')
+
+    // [5/5] Connect Gemini
+    printSetupStep(5, SETUP_STEP_TITLES.length, SETUP_STEP_TITLES[4], output)
     if (values.clientName) {
-      values.clientRedirect = await prompter.ask('Exact client redirect URI', values.clientRedirect ?? '')
-      values.clientOut = await prompter.ask('Secret output file (absolute, empty for default)', values.clientOut ?? '')
+      if (!values.clientRedirect) {
+        values.clientRedirect = await prompter.ask('Exact client redirect URI', CLIENT_PRESETS.gemini.redirectUri)
+      }
+    } else {
+      const registered = statOrNull(layout.clientsDir) ? await listManualClients(layout.clientsDir) : []
+      const candidates = registered.filter((client) => isGeminiClient({ clientName: client.clientName, redirectUri: client.redirectUris[0]! }))
+      if (candidates.length > 1) {
+        output.warn('Multiple Gemini OAuth clients are registered. Select one after setup with "rcm connect --client-id ID".')
+      } else {
+        const existing = candidates[0]
+        values.connectGeminiNow = await prompter.askYesNo(
+          existing ? 'Reuse the registered Gemini OAuth client now?' : 'Register a Gemini OAuth client now?',
+          true,
+        )
+        if (values.connectGeminiNow && existing) {
+          values.geminiClientId = existing.clientId
+          output.line(`  ✓ Will reuse Gemini OAuth callback ${existing.redirectUris[0]}`)
+        } else if (values.connectGeminiNow) {
+          const redirect = await prompter.ask('Exact OAuth callback URI shown by Gemini (Enter to accept the preset)', CLIENT_PRESETS.gemini.redirectUri)
+          if (!validManualRedirect(redirect)) {
+            throw new CliError('Invalid Gemini callback URI.', 'Use the exact HTTPS or explicit-port HTTP loopback callback shown by Gemini.')
+          }
+          values.geminiRedirect = redirect
+          output.line(`  ✓ Will configure Gemini OAuth client (${redirect})`)
+        } else {
+          output.line('  Skipped for now; you can connect Gemini anytime with "rcm connect".')
+        }
+      }
     }
-    if (askIsolation) {
-      const isolation = await prompter.ask(
-        'Execution isolation: 1 = bubblewrap sandbox (recommended), 2 = full access (no sandbox)',
-        values.fullAccess === true || existingFullAccess ? '2' : '1',
-      )
-      values.fullAccess = isolation.trim() === '2'
-    }
-    if (values.installService) {
-      values.installService = await prompter.askYesNo(`Install and start the ${isDarwin ? 'user LaunchAgent' : 'systemd service'}?`, true)
-    }
+    output.line('')
+
+    return inspection
   } finally {
     prompter.close()
   }
@@ -424,12 +551,43 @@ function ensureUnitDir(layout: Layout): void {
   fs.mkdirSync(layout.unitDir, { recursive: true, mode: 0o755 })
 }
 
+/** Validate the same default, explicit, and path-implied providers the server enables. */
+export function validateSandboxedRuntimeConfig(values: Record<string, string>): void {
+  const ids = ['native', 'pi', 'dsh', 'codex']
+  const defaultProvider = (values.RUNTIME_PROVIDER ?? 'native').trim().toLowerCase()
+  const defaultMode = (values.RUNTIME_TOOL_MODE ?? (defaultProvider === 'native' ? 'compatible' : 'native')).trim().toLowerCase()
+  const explicitProviders = (values.ENABLED_RUNTIME_PROVIDERS ?? '').split(',').map((id) => id.trim().toLowerCase()).filter(Boolean)
+  const hint = 'Keep full access, or deliberately migrate external workspaces and change the runtime configuration before re-running setup. No providers were disabled.'
+  if (!ids.includes(defaultProvider) || explicitProviders.some((id) => !ids.includes(id))) {
+    throw new CliError('Cannot configure sandboxed mode: invalid runtime provider configuration.', hint)
+  }
+  if (defaultMode !== 'native' && defaultMode !== 'compatible') {
+    throw new CliError('Cannot configure sandboxed mode: invalid RUNTIME_TOOL_MODE.', hint)
+  }
+  const incompatible = resolveEnabledRuntimeProviders(values).flatMap((id) => {
+    const matrix = evaluateRuntimeMatrix({
+      runtimeProvider: id,
+      runtimeToolMode: id === defaultProvider ? defaultMode : 'native',
+      runtimeInstallPath: resolveProviderInstallPath(id, values),
+      deploymentProfile: 'isolated',
+      execBackend: 'sandbox',
+      allowUnsandboxedExec: false,
+    })
+    return matrix.allowed ? [] : [`${id}: ${matrix.reason ?? 'not supported in sandboxed mode'}`]
+  })
+  if (incompatible.length > 0) {
+    throw new CliError(`Cannot configure sandboxed mode with the existing runtime settings (${incompatible.join('; ')}).`, hint)
+  }
+}
+
 function desiredEnv(
   layout: Layout,
   values: { port: number; publicUrl: string; repos: string[] },
   fullAccess: boolean,
+  runtimeSelection?: SelectRuntimeStepResult | null,
+  priorEnv?: Record<string, string>,
 ): Record<string, string> {
-  return {
+  const base: Record<string, string> = {
     DEPLOYMENT_PROFILE: 'isolated',
     EXEC_BACKEND: fullAccess ? 'local' : 'sandbox',
     ...(fullAccess ? { ALLOW_UNSANDBOXED_EXEC: '1' } : {}),
@@ -442,6 +600,8 @@ function desiredEnv(
     DATA_DIR: layout.dataDir,
     WORKSPACE_DIR: layout.workspaceDir,
   }
+  Object.assign(base, runtimeEnvOverrides(runtimeSelection ?? null, priorEnv))
+  return base
 }
 
 function connectionLines(
@@ -555,39 +715,6 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
     validateLaunchAgentSetup(values.fullAccess)
     if (isRoot()) throw new CliError('Run macOS LaunchAgent setup as the logged-in user, not with sudo.')
   }
-  if (!nonInteractive) {
-    // Seed the wizard with the current installation so re-running setup does not
-    // silently change the port, public URL, repository policy or isolation mode.
-    const preliminary = layoutFromFlags({
-      prefix: values.prefix,
-      etc: values.etc,
-      var: values.varRoot,
-      data: values.dataDir,
-      ...(stringFlag(flags, 'unit-dir') !== undefined ? { 'unit-dir': stringFlag(flags, 'unit-dir') } : {}),
-      ...(stringFlag(flags, 'unit-name') !== undefined ? { 'unit-name': stringFlag(flags, 'unit-name') } : {}),
-    })
-    let prior: Record<string, string> = {}
-    try {
-      prior = parseEnvText(readFileSyncOrNull(preliminary.envFile))
-    } catch {
-      prior = {}
-    }
-    if (values.port === undefined) {
-      const priorPort = parsePort(prior.PORT)
-      if (priorPort !== null) values.port = priorPort
-    }
-    if (!values.publicUrl && prior.PUBLIC_BASE_URL) values.publicUrl = prior.PUBLIC_BASE_URL
-    if (!values.repos && prior.ALLOWED_REPOS) values.repos = prior.ALLOWED_REPOS
-    const priorFullAccess = prior.EXEC_BACKEND === 'local' && prior.ALLOW_UNSANDBOXED_EXEC === '1'
-    await collectInteractive(
-      values,
-      preliminary,
-      !isDarwin && !booleanFlag(flags, 'full-access') && !booleanFlag(flags, 'sandboxed'),
-      priorFullAccess,
-      isDarwin,
-    )
-  }
-  const { port, publicUrl, repos } = validateSetupValues(values, nonInteractive)
   const layout = layoutFromFlags({
     prefix: values.prefix,
     etc: values.etc,
@@ -596,6 +723,24 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
     ...(stringFlag(flags, 'unit-dir') !== undefined ? { 'unit-dir': stringFlag(flags, 'unit-dir') } : {}),
     ...(stringFlag(flags, 'unit-name') !== undefined ? { 'unit-name': stringFlag(flags, 'unit-name') } : {}),
   })
+  const explicitSandboxed = booleanFlag(flags, 'sandboxed')
+  const prior = parseEnvText(readFileSyncOrNull(layout.envFile))
+  if (explicitSandboxed) validateSandboxedRuntimeConfig(prior)
+
+  let interactiveInspection: EnvironmentInspection | null = null
+  if (!nonInteractive) {
+    // Seed the wizard with the current installation so re-running setup does not
+    // silently change the port, public URL, repository policy or isolation mode.
+    if (values.port === undefined) {
+      const priorPort = parsePort(prior.PORT)
+      if (priorPort !== null) values.port = priorPort
+    }
+    if (!values.publicUrl && prior.PUBLIC_BASE_URL) values.publicUrl = prior.PUBLIC_BASE_URL
+    if (!values.repos && prior.ALLOWED_REPOS) values.repos = prior.ALLOWED_REPOS
+    const priorFullAccess = prior.EXEC_BACKEND === 'local' && prior.ALLOW_UNSANDBOXED_EXEC === '1'
+    interactiveInspection = await collectInteractive(values, layout, prior, priorFullAccess, explicitSandboxed, isDarwin, output)
+  }
+  const { port, publicUrl, repos } = validateSetupValues(values, nonInteractive)
   const installService = values.installService && (process.platform === 'linux' || isDarwin)
   if (values.installService && !installService) {
     throw new CliError(
@@ -609,6 +754,14 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
     existingEnvValues.EXEC_BACKEND === 'local' && existingEnvValues.ALLOW_UNSANDBOXED_EXEC === '1'
   if (isDarwin && installService) validateLaunchAgentSetup(values.fullAccess, publicUrl)
   const fullAccess = values.fullAccess ?? existingFullAccess
+  if (!fullAccess) validateSandboxedRuntimeConfig(existingEnvValues)
+  const desired = desiredEnv(layout, { port, publicUrl, repos }, fullAccess, values.runtimeSelection, existingEnvValues)
+  const removeKeys = fullAccess ? [] : ['ALLOW_UNSANDBOXED_EXEC']
+  const previousDefault = (existingEnvValues.RUNTIME_PROVIDER ?? 'native').trim().toLowerCase()
+  if (values.runtimeSelection?.provider === 'native' && previousDefault !== 'native') removeKeys.push('RUNTIME_INSTALL_PATH')
+  const merged = mergeEnvText(existingEnvText, desired, removeKeys)
+  if (!fullAccess) validateSandboxedRuntimeConfig(parseEnvText(merged.text))
+
   if (values.clientName) {
     validateClientName(values.clientName)
     if (!values.clientRedirect) throw new CliError('--client-name requires --client-redirect.')
@@ -629,7 +782,7 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
       `Re-run with sudo, for example: sudo ${path.join(layout.root, 'bin', 'rcm.mjs')} setup ${nonInteractive ? '--non-interactive ' : ''}--prefix ${layout.prefix} --etc ${layout.etc} --var ${layout.varRoot}`,
     )
   }
-  const tools = await detectToolchain()
+  const tools = interactiveInspection ? interactiveInspection.toolchain : await detectToolchain()
   const checks = toolchainChecks(tools, installService, fullAccess)
   const existingUser = isDarwin ? null : lookupUser(SERVICE_USER)
   if (isDarwin || fullAccess) {
@@ -645,7 +798,7 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
       ),
     )
   } else {
-    const probe = await probeSandbox({ runAsUser: existingUser && isRoot() ? SERVICE_USER : undefined })
+    const probe = interactiveInspection?.sandboxProbe ?? (await probeSandbox({ runAsUser: existingUser && isRoot() ? SERVICE_USER : undefined }))
     checks.push(
       makeCheck(
         'sandbox',
@@ -656,7 +809,13 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
       ),
     )
   }
-  const credential: GithubToken = await resolveGithubToken(layout, values.githubTokenFile)
+  const credential: GithubToken = values.githubTokenInline
+    ? {
+        token: values.githubTokenInline,
+        source: values.githubTokenSource === 'prompt' ? 'environment' : (values.githubTokenSource ?? 'environment'),
+        file: values.githubTokenSource === 'env-file' ? layout.githubTokenFile : null,
+      }
+    : await resolveGithubToken(layout, values.githubTokenFile)
   if (!credential.token) {
     checks.push(
       makeCheck(
@@ -668,12 +827,22 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
       ),
     )
   } else {
+    const sourceLabel =
+      values.githubTokenSource === 'prompt'
+        ? 'interactive input'
+        : credential.source === 'env-file'
+          ? layout.githubTokenFile
+          : credential.source === 'github-token-file-flag'
+            ? 'the supplied token file'
+            : credential.source === 'gh'
+              ? 'gh auth token'
+              : 'GITHUB_TOKEN'
     checks.push(
       makeCheck(
         'github',
         'GitHub credential',
         'PASS',
-        `credential loaded from ${credential.source === 'env-file' ? layout.githubTokenFile : credential.source === 'github-token-file-flag' ? 'the supplied token file' : credential.source === 'gh' ? 'gh auth token' : 'GITHUB_TOKEN'} (not printed)`,
+        `credential loaded from ${sourceLabel} (not printed)`,
       ),
     )
   }
@@ -719,7 +888,7 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
           'OAuth, workspace ownership and the Git broker stay enforced, but kernel-level isolation is gone.',
       )
     }
-    if (values.fullAccess === true && !booleanFlag(flags, 'yes')) {
+    if (values.fullAccess === true && !values.fullAccessConfirmed && !booleanFlag(flags, 'yes')) {
       if (!process.stdin.isTTY) {
         throw new CliError(
           'Enabling --full-access requires explicit confirmation.',
@@ -745,11 +914,15 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
     output.line(`  isolation:     ${fullAccess ? 'NONE (full access)' : 'bubblewrap sandbox'}`)
     output.line(`  GitHub token:  ${credential.token ? 'available (not printed)' : 'MISSING'}`)
     output.line(`  ${isDarwin ? 'LaunchAgent:  ' : 'systemd unit: '} ${installService ? 'install and start' : 'skip (--no-service)'}`)
-    output.line(`  OAuth client:  ${values.clientName ? values.clientName : 'not created'}`)
+    output.line(`  OAuth client:  ${values.clientName ? values.clientName : values.connectGeminiNow ? 'Gemini (reuse or register)' : 'not created'}`)
     if (!(await confirmAction('Proceed with these settings?', false))) {
       output.line('Aborted.')
       throw new CliError('Setup cancelled.', 'Re-run when ready; no changes were made.')
     }
+  }
+  if (values.httpsStep) {
+    const endpoint = await applyConfigureHttpsStep(values.httpsStep, { output })
+    if (endpoint.status === 'failed') throw new CliError(endpoint.error)
   }
   const serviceUser = installService && !isDarwin
     ? await ensureServiceUser(SERVICE_USER)
@@ -782,8 +955,6 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
   if (credential.token) {
     record('github-token', await writeManagedFile(layout.githubTokenFile, `${credential.token}\n`, { mode: 0o600, ...rootOwner }))
   }
-  const desired = desiredEnv(layout, { port, publicUrl, repos }, fullAccess)
-  const merged = mergeEnvText(existingEnvText, desired, fullAccess ? [] : ['ALLOW_UNSANDBOXED_EXEC'])
   record('env', await writeManagedFile(layout.envFile, merged.text, { mode: 0o600, ...rootOwner }))
   if (merged.changedKeys.length > 0) {
     output.note(`updated isolated.env keys: ${merged.changedKeys.join(', ')} (EXEC_BACKEND=${fullAccess ? 'local' : 'sandbox'})`)
@@ -898,6 +1069,7 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
     }
   }
   let client: CreateClientResult | null = null
+  let geminiConnect: ConnectGeminiResult | null = null
   if (values.clientName && values.clientRedirect) {
     client = await createClient({
       layout,
@@ -906,12 +1078,26 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
       outFile: values.clientOut,
       output,
     })
+  } else if (values.connectGeminiNow) {
+    geminiConnect = await connectGemini({
+      layout,
+      output,
+      redirectUri: values.geminiRedirect,
+      clientId: values.geminiClientId,
+      outFile: values.clientOut,
+    })
   }
+
+  let endpointVerification: PublicEndpointVerification | null = null
+  if (serviceStarted && !isLoopbackHostname(new URL(publicUrl).hostname)) {
+    endpointVerification = await verifyPublicEndpoint(publicUrl)
+  }
+
   const doctor = await runDoctor(layout, { serviceUser: SERVICE_USER })
   if (!output.json) renderDoctorReport(doctor, output)
   const result: SetupResult = {
     ok: installService ? doctor.ok : true,
-    changed: changed.length > 0 || client !== null,
+    changed: changed.length > 0 || client !== null || (geminiConnect !== null && geminiConnect.status !== 'reused'),
     serviceInstalled: installService,
     serviceStarted,
     fullAccess,
@@ -940,15 +1126,61 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
     },
   }
   if (!output.json) {
+    const mcpUrl = `${publicUrl.replace(/\/+$/, '')}/mcp`
+    const firstRepo = repos[0] === '*' ? 'owner/repo' : repos[0]
     output.line('')
-    output.line(installService ? 'Setup complete.' : 'Setup complete (files only; --no-service).')
-    for (const line of connectionLines(layout, env.port, publicUrl, client, fullAccess)) output.line(line)
+    output.line(installService ? 'Setup summary:' : 'Setup summary (files only; --no-service):')
+    if (serviceStarted) {
+      output.line(`  ✓ Service running locally (http://127.0.0.1:${env.port}/healthz)`)
+    } else {
+      output.line(`  ! Service not started (${installService ? 'check rcm logs' : '--no-service'})`)
+    }
+    if (endpointVerification) {
+      if (endpointVerification.ok) {
+        output.line(`  ✓ Public HTTPS endpoint verified (${publicUrl})`)
+      } else {
+        output.line(`  ! Public HTTPS endpoint not verified yet (${endpointVerification.summary})`)
+        renderEndpointVerification(endpointVerification, output, '    ')
+      }
+    } else if (isLoopbackHostname(new URL(publicUrl).hostname)) {
+      output.line(`  ! Endpoint is loopback (${publicUrl}); public HTTPS not configured`)
+    } else {
+      output.line(`  ! Public HTTPS endpoint configured (${publicUrl}), not yet verified`)
+    }
+    if (geminiConnect) {
+      if (geminiConnect.status === 'existing-secret-missing') {
+        output.line(`  ! Gemini client registered (${geminiConnect.clientId}), but secret file is missing — run "rcm connect --rotate"`)
+      } else {
+        output.line(`  ✓ Gemini client registered (waiting for Gemini connection)`)
+      }
+    } else if (client) {
+      output.line(`  ✓ OAuth client "${client.clientName}" registered (waiting for client connection)`)
+    } else {
+      output.line('  ! No Gemini client registered yet — run "rcm connect"')
+    }
+
+    output.line('')
+    output.line(`MCP URL:         ${mcpUrl}`)
+    if (geminiConnect?.secretFile) {
+      output.line(`Secret file:     ${geminiConnect.secretFile} (mode 0600)`)
+      output.line(`Client ID:       ${geminiConnect.clientId}`)
+    } else if (client) {
+      output.line(`Client ID:       ${client.clientId}`)
+      output.line(`Client secret:   ${client.secret}`)
+      output.line(`Secret file:     ${client.secretFile} (mode 0600, shown once)`)
+    } else {
+      for (const line of connectionLines(layout, env.port, publicUrl, client, fullAccess)) output.line(line)
+    }
+
+    output.line('')
+    output.line('Try this first prompt in Gemini after connecting:')
+    output.line(`  "List my allowed repositories and open a workspace for ${firstRepo}."`)
     output.line('')
     if (installService) {
-      output.line('Next steps:')
-      output.line('  1. rcm doctor            (read-only health check)')
-      output.line('  2. rcm client create ... (one client per MCP client)')
-      output.line('  3. rcm status / rcm logs --lines 100')
+      output.line('Useful commands:')
+      output.line('  rcm status               (check service, endpoint and Gemini registration)')
+      output.line('  rcm connect              (view or rotate Gemini App connection details)')
+      output.line('  rcm doctor               (read-only full diagnostic check)')
     } else {
       if (isDarwin) {
         output.line('The LaunchAgent was not installed. Re-run without --no-service and with --full-access to install it.')

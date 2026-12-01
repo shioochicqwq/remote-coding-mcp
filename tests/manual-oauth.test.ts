@@ -4,7 +4,7 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
-import { createManualClient, listManualClients, revokeManualClient, validManualRedirect } from '../src/auth/client-registry.js'
+import { createManualClient, listManualClients, revokeManualClient, rotateManualClient, validManualRedirect } from '../src/auth/client-registry.js'
 import { loadConfig } from '../src/config.js'
 import { startRemoteCodingServer } from '../src/server.js'
 
@@ -50,11 +50,34 @@ test('manual registry authorizes a non-Gemini client without a password and supp
     const refresh = await post('/oauth/token', { grant_type: 'refresh_token', client_id: id, client_secret: secret, refresh_token })
     assert.equal(refresh.status, 200)
     const { access_token } = await refresh.json() as { access_token: string }
-    const mcp = () => fetch(base + '/mcp', { headers: { Authorization: `Bearer ${access_token}` } })
-    assert.equal((await mcp()).status, 405)
+    const mcp = (bearer: string) => fetch(base + '/mcp', { headers: { Authorization: `Bearer ${bearer}` } })
+    assert.equal((await mcp(access_token)).status, 405)
+
+    const pending = await fetch(base + '/oauth/authorize?' + request, { redirect: 'manual' })
+    assert.equal(pending.status, 302)
+    const pendingCode = new URL(pending.headers.get('location')!).searchParams.get('code')!
+    const newSecretFile = path.join(root, 'rotated.json')
+    await assert.rejects(rotateManualClient(registry, id, callback, secretFile), { code: 'EEXIST' })
+    assert.equal((await mcp(access_token)).status, 405, 'failed rotation must leave existing access intact')
+    await rotateManualClient(registry, id, callback, newSecretFile)
+    assert.equal((await listManualClients(registry))[0].clientId, id, 'workspace principal is unchanged')
+    const newSecret = JSON.parse(await fs.readFile(newSecretFile, 'utf8')).client_secret as string
+    assert.equal((await mcp(access_token)).status, 401, 'prior access tokens are invalidated immediately')
+    const refreshGrant = { grant_type: 'refresh_token', client_id: id, client_secret: newSecret, refresh_token }
+    assert.equal((await post('/oauth/token', refreshGrant)).status, 400, 'prior refresh grants do not survive')
+    assert.equal((await post('/oauth/token', { ...refreshGrant, client_secret: secret })).status, 401)
+    assert.equal((await post('/oauth/token', { ...grant, code: pendingCode, client_id: id, client_secret: newSecret })).status, 400)
+
+    const newAuth = await fetch(base + '/oauth/authorize?' + request, { redirect: 'manual' })
+    assert.equal(newAuth.status, 302)
+    const newCode = new URL(newAuth.headers.get('location')!).searchParams.get('code')!
+    const newGrant = await post('/oauth/token', { ...grant, code: newCode, client_id: id, client_secret: newSecret })
+    assert.equal(newGrant.status, 200)
+    const fresh = await newGrant.json() as { access_token: string; refresh_token: string }
+    assert.equal((await mcp(fresh.access_token)).status, 405)
     await revokeManualClient(registry, id)
-    assert.equal((await mcp()).status, 401)
-    assert.equal((await post('/oauth/token', { grant_type: 'refresh_token', client_id: id, client_secret: secret, refresh_token })).status, 401)
+    assert.equal((await mcp(fresh.access_token)).status, 401)
+    assert.equal((await post('/oauth/token', { ...refreshGrant, refresh_token: fresh.refresh_token })).status, 401)
   } finally {
     await app?.close()
     await fs.rm(root, { force: true, recursive: true })

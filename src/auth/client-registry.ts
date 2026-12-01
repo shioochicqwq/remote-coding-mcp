@@ -4,6 +4,7 @@ import path from 'node:path'
 
 export const CLIENT_ID = /^rcm_[a-f0-9]{24}$/
 const CLIENT_HASH = /^[A-Za-z0-9_-]{43}$/
+const CLIENT_GENERATION = /^[a-f0-9]{24}$/
 const CLIENT_LIMIT = 128
 const CALLBACK_FIELDS = new Set(['code', 'state', 'error', 'error_description', 'error_uri', 'iss'])
 
@@ -13,6 +14,8 @@ export interface ManualClient {
   clientName: string
   redirectUris: string[]
   createdAt: number
+  // Missing on legacy registrations; rotated clients have a new generation.
+  credentialGeneration?: string
 }
 
 export function validManualRedirect(uri: string): boolean {
@@ -56,7 +59,10 @@ export async function listManualClients(dir: string): Promise<ManualClient[]> {
       if (data.clientId !== name.slice(0, -5) || !CLIENT_HASH.test(data.clientSecretHash) ||
           typeof data.clientName !== 'string' || !validName(data.clientName) || !Array.isArray(data.redirectUris) ||
           data.redirectUris.length !== 1 || typeof data.redirectUris[0] !== 'string' || !validManualRedirect(data.redirectUris[0]) ||
-          !Number.isSafeInteger(data.createdAt)) throw new Error('Invalid OAuth client registry record')
+          !Number.isSafeInteger(data.createdAt) || (data.credentialGeneration !== undefined &&
+            (typeof data.credentialGeneration !== 'string' || !CLIENT_GENERATION.test(data.credentialGeneration)))) {
+        throw new Error('Invalid OAuth client registry record')
+      }
       results.push(data)
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err
@@ -100,8 +106,85 @@ export async function createManualClient(dir: string, name: string, uri: string,
   return clientId
 }
 
-export async function revokeManualClient(dir: string, id: string): Promise<void> {
+async function withClientLock<T>(dir: string, id: string, action: () => Promise<T>): Promise<T> {
   if (!CLIENT_ID.test(id)) throw new Error('Invalid OAuth client ID')
   await listManualClients(dir)
-  await fs.unlink(fileFor(dir, id))
+  const lock = path.join(dir, `.${id}.lock`)
+  try {
+    await fs.mkdir(lock, { mode: 0o700 })
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err
+    throw new Error(`OAuth client is locked at ${lock}; retry after the other operation. If the operator process exited, remove the empty lock directory before retrying.`)
+  }
+  try {
+    return await action()
+  } finally {
+    // A cleanup problem must not turn a successful credential switch into a failed one.
+    await fs.rmdir(lock).catch(() => {})
+  }
+}
+
+/** Rotate without changing the workspace principal. Publish the registry record last. */
+export async function rotateManualClient(dir: string, id: string, uri: string, output: string): Promise<void> {
+  if (!validManualRedirect(uri)) throw new Error('Use an exact HTTPS or explicit-port loopback callback')
+  if (!path.isAbsolute(output)) throw new Error('The credential output must be an absolute path')
+  await withClientLock(dir, id, async () => {
+    const prior = (await listManualClients(dir)).find(client => client.clientId === id)
+    if (!prior) throw new Error('OAuth client is no longer registered')
+    const location = await fs.realpath(path.dirname(output))
+    const registry = await fs.realpath(dir)
+    if (location === registry || location.startsWith(`${registry}${path.sep}`)) {
+      throw new Error('Never store the secret inside the client registry')
+    }
+    const outputDir = await fs.lstat(location)
+    if (!outputDir.isDirectory() || outputDir.uid !== process.getuid?.() || (outputDir.mode & 0o077) !== 0) {
+      throw new Error('Use a private credential output directory owned by the operator')
+    }
+    const destination = path.join(location, path.basename(output))
+    const registryFile = fileFor(registry, id)
+    const registryFileStat = await fs.lstat(registryFile)
+    const secret = crypto.randomBytes(24).toString('base64url')
+    const record: ManualClient = {
+      ...prior, redirectUris: [uri],
+      clientSecretHash: crypto.createHash('sha256').update(secret).digest('base64url'),
+      credentialGeneration: crypto.randomBytes(12).toString('hex'),
+    }
+    const temp = path.join(registry, `.${id}.${record.credentialGeneration}.tmp`)
+    let ownsOutput = false
+    let ownsStage = false
+    try {
+      const credentials = await fs.open(destination, 'wx', 0o600)
+      ownsOutput = true
+      try {
+        await credentials.chmod(0o600)
+        await credentials.writeFile(JSON.stringify({ name: prior.clientName, redirect_uri: uri, client_id: id, client_secret: secret }, null, 2) + '\n')
+        await credentials.sync()
+      } finally {
+        await credentials.close()
+      }
+      const stage = await fs.open(temp, 'wx', 0o640)
+      ownsStage = true
+      try {
+        const stat = await stage.stat()
+        if (stat.uid !== registryFileStat.uid || stat.gid !== registryFileStat.gid) {
+          await stage.chown(registryFileStat.uid, registryFileStat.gid)
+        }
+        await stage.chmod(registryFileStat.mode & 0o777)
+        await stage.writeFile(JSON.stringify(record) + '\n')
+        await stage.sync()
+      } finally {
+        await stage.close()
+      }
+      await fs.rename(temp, registryFile)
+    } catch (err) {
+      if (ownsOutput) await fs.unlink(destination).catch(() => {})
+      throw err
+    } finally {
+      if (ownsStage) await fs.unlink(temp).catch(() => {})
+    }
+  })
+}
+
+export async function revokeManualClient(dir: string, id: string): Promise<void> {
+  await withClientLock(dir, id, () => fs.unlink(fileFor(dir, id)))
 }

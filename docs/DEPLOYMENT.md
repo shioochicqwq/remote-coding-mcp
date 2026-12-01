@@ -23,28 +23,59 @@ Python is not required, and pip is not validated inside the sandbox.
 ## 1. Automated install
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/shioochicqwq/remote-coding-mcp/main/scripts/install.sh \
-  | sudo bash -s -- --version 0.2.0
+# Install the latest stable GitHub release and run its setup command
+curl -fsSL https://raw.githubusercontent.com/shioochicqwq/remote-coding-mcp/main/scripts/install.sh | sudo bash
 ```
 
-The script verifies the arch, root, Node ≥ 20.19, downloads `remote-coding-mcp-<version>-linux-<arch>.tar.gz` and `SHA256SUMS` from the GitHub release, verifies the checksum, extracts into `<prefix>/releases/<version>`, and points `<prefix>/isolated-current` at it. It then runs `bin/rcm.mjs setup`:
+The script verifies the arch, root, and prerequisites (offering distro-appropriate installs for missing `git`, `ripgrep`, `bubblewrap`, or Node.js ≥ 20.19), downloads `remote-coding-mcp-<version>-linux-<arch>.tar.gz` and `SHA256SUMS` from the GitHub release, verifies the checksum, extracts into `<prefix>/releases/<version>`, and points `<prefix>/isolated-current` at it. It then runs `bin/rcm.mjs setup`:
 
-- From a terminal, the interactive wizard runs (the script reattaches `/dev/tty` when stdin is the pipe from `curl`).
+- From a terminal, the script runs the setup CLI shipped in the selected archive; it reattaches `/dev/tty` when stdin is piped from `curl`. A release containing the 5-step wizard covers environment and sandbox checks → GitHub and `ALLOWED_REPOS` → coding runtime and isolation → HTTPS endpoint → Gemini OAuth client and systemd service. Older stable archives do not gain the wizard or `rcm connect` just by using the installer from `main`.
 - Without a terminal, it stops after installing and prints the release path plus the `rcm setup` command to run.
+- With `--no-setup`, it installs the release without running `rcm setup`. Use the exact follow-up command it prints: the PATH launcher needs a supported `node` on PATH, while the printed command can use the verified bundled Node.
 - With `--non-interactive`, `rcm setup` never prompts and requires `--port`, `--public-url`, and `--repos`.
+
+Offline / local tarball install (e.g., preview builds built from source):
+
+```bash
+npm ci && npm run build
+npm run build:release -- --version 0.3.0-preview.3 --with-node
+sudo bash scripts/install.sh \
+  --tarball release-artifacts/remote-coding-mcp-0.3.0-preview.3-linux-x64.tar.gz \
+  --sha256sums release-artifacts/SHA256SUMS
+```
 
 Unattended example:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/shioochicqwq/remote-coding-mcp/main/scripts/install.sh \
-  | sudo bash -s -- --version 0.2.0 --non-interactive \
+  | sudo bash -s -- --non-interactive \
       --port 3101 --public-url https://mcp.example.com --repos 'owner/repo' \
       --github-token-file /root/github-token
 ```
 
 A non-interactive run installs the service, so a GitHub credential must resolve: `--github-token-file`, an existing `<etc>/github-token`, `GITHUB_TOKEN`, or `gh auth token`. Set up the token file as `0600` root before running.
 
-`install.sh` flags: `--version V`, `--prefix DIR`, `--non-interactive`, `--yes`, `--full-access`, `--sandboxed`, `--help`. It forwards `--etc`, `--var`, `--data`, `--port`, `--public-url`, `--repos`, `--github-token-file`, `--client-name`, `--client-redirect`, `--client-out`, `--no-service`, `--unit-dir`, and `--unit-name` to `rcm setup`. Unknown flags are rejected.
+`install.sh` flags: `--version V`, `--tarball PATH`, `--sha256sums PATH`, `--prefix DIR`, `--non-interactive`, `--no-setup`, `--yes`, `--full-access`, `--sandboxed`, `--help`. It forwards `--etc`, `--var`, `--data`, `--port`, `--public-url`, `--repos`, `--github-token-file`, `--client-name`, `--client-redirect`, `--client-out`, `--no-service`, `--unit-dir`, and `--unit-name` to `rcm setup`. Unknown flags are rejected.
+
+On a systemd host, change a single setting with `sudo rcm config [github|repos|endpoint|runtime|gemini|advanced]`. On macOS, rerun `rcm setup` as the logged-in user to regenerate the LaunchAgent and its credential files.
+
+### Other platforms and local development
+
+- **macOS (`launchd`, experimental, trusted local host only)**: install `git`, `ripgrep`, and `node` with Homebrew, build from source, and run setup under your login user (without `sudo`):
+  ```bash
+  brew install git ripgrep node
+  git clone https://github.com/shioochicqwq/remote-coding-mcp.git && cd remote-coding-mcp
+  npm ci && npm run build
+  node bin/rcm.mjs setup --non-interactive --port 3101 --public-url http://127.0.0.1:3101 --repos owner/repo --full-access --yes
+  ```
+  Manage the background agent with `node bin/rcm.mjs start|stop|restart|status|logs`.
+- **Windows / WSL2**: for isolated production mode, run inside **WSL2** (Debian/Ubuntu) using the Linux installer above. For native Windows local development, use Git Bash (`node bin/rcm.mjs dev --init` then `node bin/rcm.mjs dev`).
+- **Docker Compose (local development)**: create `.env` with `MCP_BEARER_TOKEN` (e.g. `openssl rand -hex 32`), `GITHUB_TOKEN`, and `ALLOWED_REPOS`, then run:
+  ```bash
+  docker compose -f deploy/compose.yaml up -d --build
+  curl -fsS http://127.0.0.1:3101/healthz
+  ```
+- **Local source development**: run `npm ci && npm run build`, `node bin/rcm.mjs dev --init`, and `node bin/rcm.mjs dev` (defaults to `127.0.0.1:3101`).
 
 `rcm setup` writes and secures:
 
@@ -231,6 +262,7 @@ sudo rcm setup --full-access
 sudo rcm setup --sandboxed
 ```
 
+- Before restoring the sandbox, switch the default to Native and explicitly disable enabled external runtimes. Setup refuses an incompatible configuration rather than dropping existing harness settings or workspace bindings.
 - It writes `EXEC_BACKEND=local` and `ALLOW_UNSANDBOXED_EXEC=1` into `isolated.env`. OAuth, per-client workspace ownership, the OAuth client registry, and the trusted Git broker all remain in force.
 - Commands, file tools, and the broker's worker-side Git run as the `remote-coding-mcp` service user with the host network and no namespace isolation. The broker-side object validation and the single-ref push are unchanged. A compromised client can reach anything that user can reach; the workspace volume is no longer a kernel boundary.
 - Enabling it requires explicit confirmation. In non-interactive runs you must also pass `--yes`, otherwise setup refuses with `Enabling --full-access requires explicit confirmation.`
@@ -240,15 +272,29 @@ sudo rcm setup --sandboxed
 
 Do not enable this on a shared or internet-facing host. It is not a supported substitute for the sandbox.
 
-## 9. OAuth client
+## 9. OAuth client (Gemini App & lower-level management)
 
-Provision a client before connecting anything:
+For Gemini App, use `rcm connect` (idempotent; registers or reuses the Gemini OAuth client and prints the MCP URL, Client ID, Redirect URI, and `0600` secret file path):
 
 ```bash
-sudo rcm client create "Gemini" "https://client.example.com/callback" --out /root/gemini-client.json
+sudo rcm connect                                   # default /mcp endpoint
+sudo rcm connect --verify                          # also verify public HTTPS /healthz, OAuth & /mcp 401
+sudo rcm connect --runtime pi                      # target a specific enabled runtime endpoint
+sudo rcm connect --redirect-uri '<URI>'            # first registration with exact callback
+sudo rcm connect --rotate --redirect-uri '<URI>'   # update existing callback and rotate its secret in place
 ```
 
-or directly:
+Rotation requires confirmation (`--rotate --yes` for automation), commits only after writing the new `0600` credential file, and immediately invalidates old grants on a rotation-aware server. Reauthorize Gemini with the new secret. The Client ID, and thus ownership of existing workspaces, does not change. If there are multiple matching registrations, select one explicitly with `--client-id`. Do not roll a rotated registry and live OAuth grant store back to a server that predates rotation support: older versions do not enforce the credential generation.
+
+For lower-level client management or custom redirect URIs:
+
+```bash
+sudo rcm client create "Gemini" --preset gemini --out /root/gemini-client.json
+sudo rcm client list
+sudo rcm client revoke <client-id>
+```
+
+Or invoke the server CLI directly:
 
 ```bash
 sudo node /opt/remote-coding-mcp/isolated-current/dist/src/index.js oauth-client create \
@@ -256,9 +302,7 @@ sudo node /opt/remote-coding-mcp/isolated-current/dist/src/index.js oauth-client
   /root/gemini-client.json
 ```
 
-The callback must be the exact redirect URI the client will use. The command writes the client ID and secret once to the private output file; the registry stores only a hash. Give the ID and secret to the client through a private channel, then delete the file when it is no longer needed.
-
-Revoke with `sudo rcm client revoke <client-id>` (or `oauth-client revoke <dir> <client-id>`). No restart is required.
+The callback must be the exact redirect URI the client will use. The command writes the client ID and secret once to the private output file; the registry stores only a hash. Revocation (`rcm client revoke <client-id>`) is immediate and needs no restart.
 
 ## 10. Acceptance
 

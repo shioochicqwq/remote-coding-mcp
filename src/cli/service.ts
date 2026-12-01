@@ -1,7 +1,10 @@
 import fs from 'node:fs'
+import path from 'node:path'
 import { booleanFlag, numberFlag, parseFlags, unknownPositionals } from './args.js'
+import { listRegisteredClients } from './client.js'
+import { findExistingGeminiClient } from './connect.js'
 import { LAYOUT_FLAGS, layoutFromFlags } from './flags.js'
-import { installedVersion } from './layout.js'
+import { installedVersion, type Layout } from './layout.js'
 import {
   LAUNCHD_LABEL,
   getLaunchdStatus,
@@ -11,11 +14,12 @@ import {
   launchdStop,
   readLaunchdLogs,
 } from './launchd.js'
+import { resolveEnabledRuntimeProviders } from './runtime.js'
 import {
   CliError,
   createOutput,
-  formatBytes,
   isRoot,
+  readFileSyncOrNull,
   run,
   statOrNull,
   which,
@@ -23,6 +27,7 @@ import {
 import {
   fetchHealth,
   isFullAccess,
+  isLoopbackHostname,
   isServiceRunning,
   journalTail,
   loadServerEnv,
@@ -153,8 +158,40 @@ export function statusHelp(): string {
   return [
     'Usage: rcm status [--json] [--prefix DIR] [--etc DIR] [--var DIR]',
     '',
-    'Read-only summary: version, systemd state, listen address, profile and storage usage.',
+    'Read-only summary: version, service state, endpoint, GitHub, runtime, isolation, Gemini and workspaces.',
   ].join('\n')
+}
+
+async function inspectGeminiRegistration(layout: Layout): Promise<{
+  status: 'registered' | 'not_registered' | 'unknown'
+  client_id: string | null
+  total_clients: number
+}> {
+  try {
+    const clients = await listRegisteredClients(layout)
+    const gemini = findExistingGeminiClient(clients)
+    if (gemini) {
+      return { status: 'registered', client_id: gemini.clientId, total_clients: clients.length }
+    }
+    return { status: 'not_registered', client_id: null, total_clients: clients.length }
+  } catch {
+    return { status: 'unknown', client_id: null, total_clients: 0 }
+  }
+}
+
+function inspectWorkspaceCounts(dataDir: string): { total: number; existing: number } {
+  const file = path.join(dataDir, 'state', 'workspaces.json')
+  const raw = readFileSyncOrNull(file)
+  if (!raw) return { total: 0, existing: 0 }
+  try {
+    const parsed = JSON.parse(raw) as Record<string, { checkoutDir?: unknown }>
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return { total: 0, existing: 0 }
+    const values = Object.values(parsed).filter((v) => v && typeof v === 'object')
+    const existing = values.filter((v) => typeof v.checkoutDir === 'string' && v.checkoutDir !== '' && statOrNull(v.checkoutDir) !== null).length
+    return { total: values.length, existing }
+  } catch {
+    return { total: 0, existing: 0 }
+  }
 }
 
 export async function runStatus(argv: readonly string[]): Promise<number> {
@@ -189,6 +226,22 @@ export async function runStatus(argv: readonly string[]): Promise<number> {
   const healthReportsFullAccess = health.status === 200 && health.health?.execBackend === 'local'
   const fullAccess = health.status === 200 && health.health ? healthReportsFullAccess : isFullAccess(env)
   const isolation = fullAccess ? 'none (full access)' : 'bubblewrap sandbox'
+
+  const defaultRuntime = (env.values.RUNTIME_PROVIDER || 'native').trim().toLowerCase()
+  const enabledRuntimes = resolveEnabledRuntimeProviders(env.values)
+  const githubTokenPresent = statOrNull(layout.githubTokenFile) !== null
+  const geminiReg = await inspectGeminiRegistration(layout)
+  const workspaces = inspectWorkspaceCounts(env.dataDir)
+
+  let endpointState: 'configured' | 'loopback' | 'not_configured' = 'not_configured'
+  if (env.publicBaseUrl) {
+    try {
+      endpointState = isLoopbackHostname(new URL(env.publicBaseUrl).hostname) ? 'loopback' : 'configured'
+    } catch {
+      endpointState = 'configured'
+    }
+  }
+
   const summary = {
     version: health.health?.version ?? installed,
     installed_version: installed,
@@ -205,55 +258,57 @@ export async function runStatus(argv: readonly string[]): Promise<number> {
     storage,
     env_file: env.envFile,
     running,
+    runtime: { default: defaultRuntime, enabled: enabledRuntimes },
+    github: { configured: githubTokenPresent, allowed_repos: env.allowedRepos || null },
+    gemini: geminiReg,
+    workspaces,
   }
   if (parsed.flags.json) {
     output.jsonOut(summary)
     return 0
   }
-  output.line(`remote-coding-mcp ${summary.version ?? 'unknown'}`)
-  if (!unitInstalled) {
-    output.line(
-      isDarwin
-        ? `launchd:  ${LAUNCHD_LABEL} is not installed (run "rcm setup")`
-        : `unit:     ${layout.unitName}.service is not installed (run "sudo rcm setup")`,
-    )
-  } else {
-    output.line(
-      isDarwin
-        ? `launchd:  ${LAUNCHD_LABEL}  ${enabled}, ${active}${summary.unit.pid ? `, pid ${summary.unit.pid}` : ''}`
-        : `unit:     ${layout.unitName}.service  ${enabled}, ${active}${sub !== 'unknown' ? ` (${sub})` : ''}${summary.unit.pid ? `, pid ${summary.unit.pid}` : ''}`,
-    )
-  }
-  output.line(`listen:   ${env.host}:${env.port}${env.publicBaseUrl ? `  (${env.publicBaseUrl})` : ''}`)
-  output.line(
-    `profile:  ${summary.profile ?? 'unknown'}  exec=${summary.exec_backend ?? 'unknown'}  auth=${summary.auth_mode ?? 'unknown'}`,
-  )
-  output.line(`isolation: ${isolation}${fullAccess ? '  (WARNING: no bubblewrap sandbox)' : ''}`)
-  if (health.status === 200 && health.health) {
-    output.line(`health:   ok, version ${health.health.version ?? 'unknown'}`)
-    if (installed && health.health.version && installed !== health.health.version) {
-      output.line(`warning:  healthz reports ${health.health.version} but the installed release is ${installed}`)
-    }
-  } else {
-    output.line(`health:   not responding (${health.error ?? `HTTP ${health.status ?? 'none'}`})`)
-  }
-  const seenDevices = new Set<string>()
-  for (const entry of storage) {
-    if (entry.device && seenDevices.has(entry.device)) {
-      output.line(`storage:  ${entry.label} ${entry.path}  (same filesystem as above)`)
-      continue
-    }
-    if (entry.device) seenDevices.add(entry.device)
-    if (!entry.exists) {
-      output.line(`storage:  ${entry.label} ${entry.path} is missing`)
-    } else if (entry.totalBytes === null || entry.freeBytes === null) {
-      output.line(`storage:  ${entry.label} ${entry.path} (capacity unavailable)`)
-    } else {
-      const used = Math.max(0, entry.totalBytes - entry.freeBytes)
-      output.line(
-        `storage:  ${entry.label} ${entry.path}  ${formatBytes(used)} used, ${formatBytes(entry.freeBytes)} free of ${formatBytes(entry.totalBytes)}`,
-      )
-    }
+
+  const serviceLine = !unitInstalled
+    ? `Not installed (run "${isDarwin ? 'rcm setup --full-access' : 'sudo rcm setup'}")`
+    : running && health.status === 200
+      ? `Running (Verified locally on ${env.host}:${env.port}${summary.unit.pid ? `, pid ${summary.unit.pid}` : ''})`
+      : running
+        ? `Running (local health not responding: ${health.error ?? `HTTP ${health.status ?? 'none'}`})`
+        : `Stopped (${active}${sub !== 'unknown' ? `/${sub}` : ''})`
+
+  const endpointLine = endpointState === 'not_configured'
+    ? 'Not configured (run "rcm config" -> Network endpoint)'
+    : endpointState === 'loopback'
+      ? `${env.publicBaseUrl} (Loopback only)`
+      : `${env.publicBaseUrl.replace(/\/+$/, '')}/mcp (Configured; run "rcm doctor" to verify TLS/OAuth)`
+
+  const githubLine = githubTokenPresent
+    ? `Configured${env.allowedRepos ? ` (repos: ${env.allowedRepos})` : ''}`
+    : 'Not configured (run "rcm config" -> GitHub access)'
+
+  const geminiLine = geminiReg.status === 'registered'
+    ? `Registered (${geminiReg.client_id}, waiting for Gemini connection)`
+    : geminiReg.status === 'not_registered'
+      ? geminiReg.total_clients > 0
+        ? `Not registered (${geminiReg.total_clients} other OAuth client(s) registered; run "rcm connect")`
+        : 'Not registered (run "rcm connect")'
+      : 'Unavailable (client registry not readable)'
+
+  const workspacesLine = workspaces.total === 0
+    ? '0 tracked'
+    : `${workspaces.total} tracked (${workspaces.existing} on disk)`
+
+  output.line(`Version:     ${summary.version ?? 'unknown'}`)
+  output.line(`Service:     ${serviceLine}`)
+  output.line(`Endpoint:    ${endpointLine}`)
+  output.line(`GitHub:      ${githubLine}`)
+  output.line(`Runtime:     ${defaultRuntime} (enabled: ${enabledRuntimes.join(', ')})`)
+  output.line(`Isolation:   ${isolation}${fullAccess ? ' (WARNING: no bubblewrap sandbox)' : ''}`)
+  output.line(`Gemini:      ${geminiLine}`)
+  output.line(`Workspaces:  ${workspacesLine}`)
+
+  if (installed && health.health?.version && installed !== health.health.version) {
+    output.line(`Warning:     healthz reports ${health.health.version} but installed release is ${installed}`)
   }
   return 0
 }

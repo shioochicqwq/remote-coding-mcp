@@ -2,200 +2,175 @@
 
 [中文](README.md) | [English](README.en.md)
 
-A self-hosted MCP server that gives an OAuth-capable AI client a persistent, isolated remote coding workspace and delivers the result through GitHub. Workspaces survive chat sessions and restarts; commands, file access, and local Git run inside a `bubblewrap` sandbox; clones and pushes are performed by a trusted server-side Git publisher, so the GitHub credential never enters the sandbox.
+**Give Gemini a coding environment on your own machine or server.**
 
-- **18 tools**: workspace lifecycle, bounded file I/O, shell execution with background jobs, and a GitHub control plane.
-- **Clients**: Gemini custom apps / Connected Apps (first choice), Gemini Enterprise, and any MCP client that supports a confidential OAuth 2.1 client with PKCE.
-- **Verified scope**: OAuth discovery, PKCE exchange, refresh and revocation, the 18 tools, `TextContent` output, static schemas, anonymous `401`, `GET /mcp` returning `405`, and the isolated workspace workflow end to end. A live Gemini app connection is not part of this release's automated tests — run one read-only tool call yourself before enabling writes.
-
-> **It edits code and pushes branches.** Approving an OAuth client hands it that share of the configured GitHub write access.
-
-## Quick start
-
-Prerequisites: Linux with unprivileged user namespaces, `bubblewrap` ≥ 0.12, Node.js ≥ 20.19, Git ≥ 2.40, ripgrep, `curl`/`tar`/`sha256sum`, root access, and a hostname you can serve over HTTPS. You also need a GitHub token, from one of the sources below. No database is required.
-
-Install a pinned release with one command (SHA256 verified, extracted to `/opt/remote-coding-mcp`):
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/shioochicqwq/remote-coding-mcp/main/scripts/install.sh \
-  | sudo bash -s -- --version 0.2.0
-```
-
-The installer then runs the interactive `rcm setup` wizard. If no terminal is available (for example in CI or without `/dev/tty`), it installs the release, prints the release path and the `rcm setup` command to run, and exits. A configured host can install unattended:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/shioochicqwq/remote-coding-mcp/main/scripts/install.sh \
-  | sudo bash -s -- --version 0.2.0 --non-interactive \
-      --port 3101 --public-url https://mcp.example.com --repos 'owner/repo' \
-      --github-token-file /root/github-token
-```
-
-`--github-token-file` points at a `0600` file containing a single token line; without it, setup tries `<etc>/github-token`, then `GITHUB_TOKEN`, then `gh auth token`.
-
-The wizard asks, in order, for the install prefix, configuration directory, state directory, loopback port, public HTTPS origin, allowed repositories, GitHub token file, whether to create an OAuth client in the same run, and whether to install and start the systemd unit:
+Remote Coding MCP (RCM) is a self-hosted remote coding MCP server that provides Gemini App (or other MCP-compatible AI clients) with persistent workspaces, file inspection and editing, command execution, and GitHub collaboration. You can use the built-in **Native** runtime (with Linux `bubblewrap` sandboxing) or reuse the tool layer of **Pi**, **Codex**, or **DSH**.
 
 ```text
-Install prefix [/opt/remote-coding-mcp]: /opt/remote-coding-mcp
-Configuration directory [/etc/remote-coding-mcp]: /etc/remote-coding-mcp
-State and workspace root [/var/lib/remote-coding-mcp-isolated]: /var/lib/remote-coding-mcp-isolated
-Loopback port (>= 1024) [3101]: 3101
-Public HTTPS origin: https://mcp.example.com
-Allowed repositories (exact owner/repo, comma separated, or *) [*]: owner/repo
-GitHub token file (empty: reuse existing token or "gh auth token"):
-Create an OAuth client now (name, empty to skip) []: Gemini
-Exact client redirect URI: https://gemini.google.com/oauth-redirect
-Secret output file (absolute, empty for default): /root/gemini-client.json
-Execution isolation: 1 = bubblewrap sandbox (recommended), 2 = full access (no sandbox) [1]: 1
-Install and start the systemd service? [Y/n]: y
+Gemini App (or other MCP client)
+                │
+                ▼
+        Remote Coding MCP
+                │
+     Native / Pi / Codex / DSH
+                │
+       Workspace + GitHub
 ```
 
-Afterwards `rcm` is linked at `/usr/local/bin/rcm` and the service is already running by default. Self-check:
+## Quick Start
+
+On a Linux host (Debian/Ubuntu recommended, x86-64 / arm64), run the one-line installer:
 
 ```bash
-sudo rcm status
-sudo rcm doctor
-curl -fsS https://mcp.example.com/healthz
+curl -fsSL https://raw.githubusercontent.com/shioochicqwq/remote-coding-mcp/main/scripts/install.sh | sudo bash
 ```
 
-If the wizard skipped the systemd install, no unit exists and `rcm` is not linked: re-run `sudo rcm setup` and choose to install. If it is installed but stopped, run `sudo rcm start` (a no-op when already running).
+The script defaults to the latest stable [GitHub Release](https://github.com/shioochicqwq/remote-coding-mcp/releases); it does not build the service from `main`. The wizard and `rcm connect` below require a release archive containing those features. If none has been published yet, follow the [deployment guide](docs/DEPLOYMENT.md) to build and install an offline archive.
 
-`/healthz` should report `deployment_profile: isolated`, `exec_backend: sandbox`, and `isolation: sandbox`. `rcm doctor` checks runtime versions, a live sandbox probe, configuration, permissions, systemd, the port, storage, the GitHub credential, the OAuth registry, the OAuth endpoints and public TLS; any `FAIL` makes it exit non-zero.
+The installer checks prerequisites (Git, ripgrep, Node.js ≥ `20.19.0`, `bubblewrap`), verifies the release archive with SHA-256, and launches the packaged `rcm setup`. The new interactive wizard covers:
 
-### Domain and HTTPS
+1. Environment and sandbox check
+2. GitHub credential and allowed repositories (`ALLOWED_REPOS`)
+3. Coding runtime (`native` by default) and isolation mode
+4. Public HTTPS endpoint (Caddy, Cloudflare Tunnel, or existing reverse proxy) and live reachability check
+5. Gemini OAuth client registration and `systemd` service startup
 
-The backend listens on loopback only. Two supported ingress shapes:
-
-- **Existing reverse proxy**: proxy one hostname to `127.0.0.1:3101` with flushing enabled — see [`deploy/Caddyfile.example`](deploy/Caddyfile.example). Set `PUBLIC_BASE_URL` to that HTTPS origin.
-- **No public IP**: use Cloudflare Tunnel; only outbound connectivity is needed:
-
-  ```bash
-  cloudflared tunnel login
-  cloudflared tunnel create remote-coding-mcp
-  cloudflared tunnel route dns remote-coding-mcp mcp.example.com
-  ```
-
-  Then set the tunnel id, hostname, and `service: http://127.0.0.1:3101` in [`deploy/cloudflared.example.yml`](deploy/cloudflared.example.yml) and install it as a service. TLS terminates at Cloudflare's edge; keep `PUBLIC_BASE_URL=https://mcp.example.com`.
-
-Do not put Cloudflare Access or a browser challenge in front of `/mcp` or the OAuth endpoints — MCP clients are not browsers. See [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) for the full procedure.
-
-## Connect an AI client
-
-Using a Gemini custom app / Connected App:
-
-1. Create the app in Gemini and set the MCP server URL to `https://mcp.example.com/mcp`.
-2. Gemini shows the exact callback URL (of the form `https://oauth-redirect.googleusercontent.com/r/<project>`; use whatever the page displays).
-3. Register the client on the server, passing the callback as a positional argument:
-
-   ```bash
-   sudo rcm client create "Gemini" \
-     "https://oauth-redirect.googleusercontent.com/r/<project>" \
-     --out /root/gemini-client.json
-   ```
-
-   The command prints the client ID and client secret once and writes them to a `0600` file; the registry stores only a hash of the secret. `sudo rcm client list` later shows the ID, name, and callback, never the secret.
-
-4. Put the Client ID and Client Secret into Gemini's manual/advanced OAuth settings, with the MCP URL from step 1.
-5. The first connection runs the OAuth flow. After approval, call `list_workspaces` once to prove the link before letting the model write files or push.
-
-Where each value goes: the **MCP URL** goes into the client; the **OAuth Client ID / Secret** go into the client's OAuth settings; the **callback URL** is registered on the server only and must match the client's value exactly. The callback may be any exact HTTPS URL, or HTTP loopback with an explicit port. The legacy dynamic-registration mode (`OAUTH_REDIRECT_URI` + owner password) still works for experiments but is not the recommended shape.
-
-## Tools
-
-**Workspace** — `open_workspace`, `list_workspaces`, `workspace_status`
-
-**Runtime** — `read`, `grep`, `write`, `batch_edit`, `exec`, `job_status`
-
-**Publish** — `push_branch`
-
-**GitHub API** — `github_list_repos`, `github_list_issues`, `github_get_issue`, `github_create_issue`, `github_comment_issue`, `github_list_prs`, `github_create_pr`, `github_ci_status`
-
-The runtime tools do the daily work: `grep` to locate, `read` to inspect, `batch_edit` for exact replacements, `write` for new files, `exec` to run tests, `job_status` to collect output.
-
-Minimal workflow:
-
-```
-list_workspaces → open_workspace → grep/read → batch_edit → exec("npm test") → job_status → push_branch → github_create_pr
-```
-
-All responses are MCP `TextContent`. Schemas are static and flat, with explicit `annotations`.
-
-Administrators can opt in to [`call_model`](docs/MODELS.md) so write-enabled OAuth clients can ask DeepSeek V4.1 Flash or CPA GPT 6.2 Sol from workspaces they own. This does not replace the coding harness or upload files automatically. Only the separate model broker gets the upstream keys.
-
-## Runtime contracts
-
-| Tool | Continuation |
-|---|---|
-| `read` | `next_offset_line` + `next_offset_byte` → `offset_line` + `offset_byte`. The byte offset is within the first requested UTF-8 line. |
-| `grep` | `next_offset_matches` → `offset_matches` with the same query on an unchanged checkout. `literal=true` matches a fixed string; otherwise the pattern is a ripgrep regex. |
-| `batch_edit` | Exact literal replacements, up to 32 per call and 4 MiB per file. Any failure writes nothing and reports `error_code` / `edit_number`. |
-| `write` | Creates files; replacing requires `overwrite=true`. |
-| `exec` / `job_status` | `sync_wait_ms` controls the first wait; `max_output_bytes` bounds a page. Poll with `cursor=next_cursor`. `has_more` means retained output is unread; `output_capped` means bytes past the 2 MiB job log were discarded. |
-
-`exec` takes two more optional parameters: `cwd` (a relative subdirectory inside the workspace; it must already exist, and absolute paths, `..`, and symlink escapes are rejected) and `network` (default `off`; `dependencies` is opt-in per call and allows package registry hosts only — see Security and limits).
-
-## Daily management
+If you skipped the connection step during setup, run `rcm connect` at any time to register or reuse the Gemini OAuth client and display your connection details (pass `--verify` to also probe the public HTTPS endpoint):
 
 ```bash
-sudo rcm status                 # version, unit state, listen address, isolation mode, storage
-sudo rcm start                  # systemctl start, then wait for /healthz
-sudo rcm stop                   # stop the unit
-sudo rcm restart                # restart, then wait for /healthz
-sudo rcm logs --lines 200       # last N journald lines (default 100)
-sudo rcm doctor                 # read-only checks; non-zero exit on FAIL
-sudo rcm update                 # download the latest release, verify SHA256, swap, restart, roll back on failure
-sudo rcm update --version 0.2.0 # pin a version
-sudo rcm uninstall              # stop and remove the unit and releases, keep data and credentials
-sudo rcm uninstall --purge --yes  # also delete data and credentials
+sudo rcm connect
 ```
 
-Clients and workspaces:
+### Add the MCP server in Gemini App
+
+`sudo rcm connect` prints your connection parameters and writes the private secret to a `0600` file (under `/etc/remote-coding-mcp/client-secrets/` by default):
+
+1. Open Gemini App's custom MCP / Connected Apps settings and choose to add a custom MCP server.
+2. Enter the **MCP URL** (for example `https://mcp.example.com/mcp`, or an enabled per-runtime endpoint such as `/mcp/native`).
+3. Enter the **Client ID** and **Client Secret** from the server's `0600` secret file in the OAuth settings.
+   - Use the exact callback URI displayed by Gemini. On first registration use `sudo rcm connect --redirect-uri '<displayed-callback-uri>'`; to change an existing registration use `sudo rcm connect --rotate --redirect-uri '<displayed-callback-uri>'`. Rotation requires reauthorization but preserves the Client ID and existing workspace ownership.
+4. Save and complete the browser OAuth approval flow.
+
+### Your first message to Gemini
+
+Start with a read-only check to verify the end-to-end connection:
+
+> Inspect `owner/repo`, open a workspace, run the test suite, and summarize the current test results.
+
+Once verified, continue in the same workspace to fix an issue and open a PR:
+
+> Diagnose the failing test, apply the fix, re-run the test suite to confirm everything passes, then commit your changes, push the task branch, and open a Pull Request against `main`.
+
+> For other installation methods (macOS `launchd`, Windows / WSL2, Docker Compose, offline `--tarball` installs, `--no-setup`, and `--non-interactive` unattended setups), see [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md).
+
+## Usage Examples
+
+Send natural-language requests directly in Gemini App — no manual MCP JSON required. Four core workflows:
+
+1. **Explore a repository**
+   > Open `owner/repo`, map out the modules under `src/`, and show me where configuration loading and OAuth authentication are implemented.
+2. **Edit code and run tests**
+   > In the current workspace, fix config validation so empty strings are rejected, add unit tests, and run `npm test` to verify.
+3. **Resume an existing persistent workspace**
+   > List my existing workspaces, return to the auth-refactor workspace from earlier, check `git status` and recent commits, and finish the remaining changes.
+4. **Commit changes and open a PR**
+   > Review `git diff` in the workspace, commit the changes to the task branch, push to GitHub, and open a Pull Request against `main` with a summary and test results.
+
+> All file operations and shell commands execute on the host running RCM, bounded by `ALLOWED_REPOS`, task-branch rules, and the active isolation mode.
+
+## Coding Runtimes
+
+A **Coding Runtime** in RCM is the **tool and execution layer** (file I/O, search, editing, and shell execution) — **not model selection**. Reasoning is always driven by the model you use in Gemini App; if you want an optional tool to query an external model from a workspace, enable the separate Model Broker ([`call_model`](docs/MODELS.md)).
+
+### Overview
+
+| Runtime | Endpoint | Role & Tool Source | Default | Isolation Support |
+| --- | --- | --- | --- | --- |
+| **Native** | `/mcp/native` | Built-in RCM tool layer with zero external harness dependencies, atomic batch edits, and async jobs | Built-in default | `development`, `preview`, `isolated` (`bubblewrap` sandbox or explicit `full-access`) |
+| **Pi** | `/mcp/pi` | Reuses the Pi SDK (`@earendil-works/pi-coding-agent` / `@mariozechner/pi-coding-agent`) tool layer | Optional | `development` or explicit `full-access` only (`isolated + sandbox` rejected) |
+| **Codex** | `/mcp/codex` | Reuses `codex app-server` for shell jobs, supplemented with RCM's built-in file tools | Optional | `development` or explicit `full-access` only (`isolated + sandbox` rejected) |
+| **DSH** | `/mcp/dsh` | Reuses DSH Pareto coding tools over a private stdio bridge (escalation and background fields stripped) | Experimental optional | `development` (local) or explicit `full-access` only (`sandbox` / `podman` rejected) |
+
+> Connecting to `/mcp` (or `/mcp/v1`) serves the server's default `RUNTIME_PROVIDER`. Passing `runtime_provider="auto"` to `open_workspace` assigns the least-loaded enabled runtime and dynamically mounts its unprefixed tool catalog onto the current MCP session.
+
+### Shared Control-Plane Tools (Available on All Runtimes)
+
+All 4 runtimes share the same **12** workspace and GitHub control-plane tools provided by **RCM**:
+
+- **Workspace management (3)**: `open_workspace` (clone an authorized repo onto a dedicated persistent task branch), `list_workspaces` (list resumable workspaces), `workspace_status` (inspect branch, HEAD, ahead/behind, dirty status, and recent commits)
+- **Controlled publish & GitHub API (9)**: `push_branch` (push task-branch commits with server-managed credentials; refuses protected branches and force-pushes), `github_list_repos`, `github_list_issues`, `github_get_issue`, `github_create_issue`, `github_comment_issue`, `github_list_prs`, `github_create_pr`, `github_ci_status`
+- **Optional extension (1, disabled by default)**: `call_model` (exposed only when an administrator configures the Model Broker for write-enabled OAuth 2.1 clients; see [`docs/MODELS.md`](docs/MODELS.md))
+
+### Coding Tools Exposed per Runtime
+
+Each endpoint exposes **only one active runtime's unprefixed coding toolset** alongside the 12 shared tools above:
+
+- **Native (`/mcp/native`, 6 coding tools, all built into RCM)**
+  - `read`: Read numbered UTF-8 lines, chunked `base64`, or images (with `ALLOW_IMAGE_CONTENT=1`) using pagination cursors
+  - `grep`: Search workspace text with `ripgrep` (regex or literal) with match pagination
+  - `batch_edit`: Atomic multi-edit literal replacements on one UTF-8 file (up to 32 edits per call, 4 MiB file cap; writes nothing if any edit fails)
+  - `write`: Create a UTF-8 file (`overwrite=true` required to replace existing files)
+  - `exec`: Run a shell command in the workspace (or relative `cwd`); offline by default, optional per-call `network="dependencies"` allowlisted package-registry proxy in `isolated + sandbox`, optional `stdin_open`
+  - `job_status`: Poll background job output by byte cursor, write/close stdin, or cancel a running job
+- **Pi (`/mcp/pi`, 7 coding tools, all provided by Pi SDK with RCM path jailing and scrubbed env)**
+  - `read`, `edit`, `write`, `bash`, `grep`, `find`, `ls`
+  - Does not expose RCM's `batch_edit`, `exec`, or `job_status`.
+  - Prerequisites: `@earendil-works/pi-coding-agent` requires Node.js ≥ `22.19.0` and an administrator-set absolute `PI_INSTALL_PATH`; supports `RUNTIME_TOOL_MODE=native` only.
+- **Codex (`/mcp/codex`, 2 provided by Codex harness + 4 supplemented by RCM)**
+  - **Provided by Codex harness (2)**: `exec_command` (runs commands via `codex app-server` holding RCM's workspace write lease with bounded 2 MiB logs), `write_stdin` (poll output by cursor, write/close stdin, or terminate a running job)
+  - **Supplemented by RCM (4)**: `read`, `grep`, `batch_edit`, `write` (RCM native file tools, since `codex-cli` has no standalone model-free `apply_patch`)
+  - Does not expose RCM's `exec` or `job_status`.
+  - Prerequisites: Requires an administrator-set absolute `CODEX_INSTALL_PATH`; supports `RUNTIME_TOOL_MODE=native` only.
+- **DSH (`/mcp/dsh`, 5 coding tools, all provided by the DSH bridge)**
+  - `read`, `write`, `edit`, `batch_edit` (Pareto batch edit), `bash` (foreground commands only; `sandbox_permissions`, `justification`, and `run_in_background` are stripped)
+  - Does not expose RCM's built-in coding tools.
+  - Prerequisites: Requires the reviewed `@deepseek-ai/dsh`, `dsh-preset-pareto`, and `deploy/dsh-coding-bridge/launch` (`DSH_INSTALL_PATH` / `DSH_CLI_PATH` / `DSH_PARETO_PATH`) plus a Linux Node runtime with `process.execve` (Node 24 recommended); supports `RUNTIME_TOOL_MODE=native` only.
+
+### Runtime Management Commands
 
 ```bash
-sudo rcm client list
-sudo rcm client revoke <client-id>
-sudo rcm workspace list
-sudo rcm workspace clean --yes
+rcm runtime detect                          # Read-only probe of installed harnesses (never reads model credentials)
+rcm runtime status                          # Show default and enabled runtimes, paths, and isolation compatibility
+sudo rcm runtime enable pi --full-access    # Probe and enable an external runtime (requires explicit full-access)
+sudo rcm runtime use pi                     # Switch the default runtime (run "sudo rcm restart" to apply)
+sudo rcm runtime disable pi --restart       # Disable a non-default runtime and restart the service
 ```
 
-`rcm update` only replaces `<prefix>/releases/<version>` and swaps `isolated-current`; data, workspaces, and the mode recorded in `isolated.env` are untouched. `rcm workspace clean` prints a preview and then deletes checkouts: a dirty tree needs `--force`, records whose checkout is already gone need `--all`, and any path outside `WORKSPACE_DIR` is always refused. Workspaces with running jobs are refused even with `--force`.
+For multi-runtime architecture, per-session dynamic mounting, and DSH bridge setup, see [`docs/RUNTIMES.md`](docs/RUNTIMES.md).
 
-For safer cleanup and sync, use the server-side lifecycle command (also preview-only by default; `--yes` applies; workspaces with running jobs, uncommitted changes, or unpublished commits are excluded). It reads `DATA_DIR`/`WORKSPACE_DIR` from the process environment, not from `isolated.env`; run it as the service user so state-file ownership is preserved:
+## CLI
 
-```bash
-sudo -u remote-coding-mcp env \
-  DATA_DIR=/var/lib/remote-coding-mcp-isolated/control \
-  WORKSPACE_DIR=/var/lib/remote-coding-mcp-isolated/workspaces \
-  node /opt/remote-coding-mcp/isolated-current/dist/src/index.js workspace clean --yes
-```
+Common day-to-day commands:
 
-The same entry point also has `workspace list`, `workspace purge <workspace-id> --yes`, `workspace sync <workspace-id>`, and `workspace prune-logs --yes`.
+| Command | Purpose |
+| --- | --- |
+| `sudo rcm setup` | Interactive 5-step setup wizard (or `--non-interactive` with flags) |
+| `sudo rcm connect` | Register or reuse the Gemini OAuth client and print connection details (`--runtime`, `--rotate`, `--verify`) |
+| `sudo rcm status` | Concise overview of service, endpoint, GitHub, runtime, Gemini connection, and workspaces |
+| `sudo rcm doctor [--json]` | Read-only diagnostics (runtime, sandbox, config, permissions, GitHub, OAuth, public TLS); exits non-zero on `FAIL` |
+| `sudo rcm config [section]` | Lightweight interactive editor for individual settings (`github`, `repos`, `endpoint`, `runtime`, `gemini`, `advanced`) |
+| `rcm runtime detect\|status\|use\|enable\|disable` | Detect, inspect, switch, enable, or disable coding runtimes |
+| `sudo rcm logs [--lines N]` | Show the last N service log entries |
+| `sudo rcm update [--version V]` | Verified release update with automatic rollback on failure |
+| `sudo rcm uninstall [--purge]` | Remove unit and releases (keeps data and credentials unless `--purge` is passed) |
 
-## Security and limits
+For lower-level commands (`rcm client`, `rcm workspace`, `rcm model`, `rcm proxy`, `rcm dev`, `rcm start|stop|restart`, `rcm version`), run `rcm --help` or see [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md).
 
-- **GitHub credential risk**: the control plane holds a GitHub token that can push to task branches and read or write issues and pull requests within `ALLOWED_REPOS`. Every approved client inherits that access. Use a least-privilege token and revoke clients you no longer use. The credential arrives as a systemd credential and never reaches the sandbox, `.git/config`, or a tool response.
-- **Network**: the sandbox has no network by default. `exec` with `network: 'dependencies'` is opt-in per call and only reaches the default npm/Yarn and PyPI package registry hosts through a controlled proxy; it never allows GitHub, the general internet, or the host network, and the sandbox network namespace stays unshared. npm is verified; the PyPI hosts are allowlisted but pip is untested.
-- **Full access mode (dangerous, not the default)**: `sudo rcm setup --full-access` disables `bubblewrap`, so commands, file tools, and worker-side Git all run as the service user with host network access. OAuth, per-client workspace ownership, and the trusted Git publisher remain, but kernel-level isolation is gone. It requires explicit confirmation, `rcm doctor` reports it as `WARN` and never as a pass, and `sudo rcm setup --sandboxed` restores isolation.
-- **Platform**: Linux only. Windows and macOS hosts are not supported for isolated mode; Docker Compose is experimental; the legacy `podman` backend is not an isolation mechanism for this server.
-- **Scale**: Git object handoff is capped at 32 MiB and 100,000 objects; very large repositories need a pre-seeded baseline, which is not implemented.
-- **Resources**: up to 2 concurrent jobs, a 30-minute job ceiling, and a 2 MiB retained log per job.
+## Security
 
-See [`docs/SECURITY.md`](docs/SECURITY.md) and [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for details.
+- **Repository authorization**: Access is strictly scoped to `ALLOWED_REPOS`. Every approved OAuth client inherits that share of GitHub write access, so use a least-privilege token and revoke unused clients promptly.
+- **GitBroker credential custody**: The GitHub token is loaded by the trusted control plane as a `systemd` credential and never enters the sandbox, `.git/config`, or tool output. Server-side Git publishing validates pack objects, refuses protected branches (`main`/`master`), and never force-pushes.
+- **Linux `bubblewrap` sandbox & external runtime boundaries**: In the default `isolated + sandbox` mode, Native file tools and `exec` run inside an offline `bubblewrap` sandbox (with optional per-call `network="dependencies"` reaching only allowlisted package registries). Enabling external runtimes (Pi, Codex, DSH) currently requires explicit `full-access` (`EXEC_BACKEND=local` + `ALLOW_UNSANDBOXED_EXEC=1`), which disables kernel sandboxing and should only be used on a trusted single-operator host.
 
-## More documentation
+See [`docs/SECURITY.md`](docs/SECURITY.md) for the full threat model and residual risks.
 
-- [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) — manual install, systemd, Caddy, Cloudflare Tunnel, storage and permissions, upgrade and rollback, uninstall, full access mode
-- [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md) — install failures, sandbox, OAuth callbacks, ports, TLS, MCP compatibility, disk and dependencies
-- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — control and execution planes, workspace layout, job lifecycle, Git object handoff, OAuth principals, where limits live
-- [`docs/SECURITY.md`](docs/SECURITY.md) — security review and residual risks
-- [`CONTRIBUTING.md`](CONTRIBUTING.md) — local development, the `rcm` dev workflow, tests
-- [`SECURITY.md`](SECURITY.md) — vulnerability reporting
-- [`LICENSE`](LICENSE) — MIT
+## Documentation
 
-Development and tests:
-
-```bash
-npm ci
-npm run build
-npm test                 # unit + integration; live sandbox and dependency-network tests need RCM_TEST_BWRAP=1
-npm run verify:mcp       # HTTP and MCP protocol compatibility check
-```
+- [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) — Platform installs (Linux, macOS, Windows/WSL2, Docker), offline/unattended setup, reverse proxies, upgrades, rollback, and workspace maintenance
+- [`docs/RUNTIMES.md`](docs/RUNTIMES.md) — Multi-runtime architecture, per-endpoint tool catalogs, dynamic session mounting, and DSH bridge setup
+- [`docs/SECURITY.md`](docs/SECURITY.md) — Security review, isolation boundaries, and residual risks
+- [`docs/MODELS.md`](docs/MODELS.md) — Optional Model Broker (`call_model`) setup, key isolation, and limits
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Control and execution planes, workspace layout, job lifecycle, and Git object handoff
+- [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md) — Install failures, `bubblewrap` sandbox, OAuth, TLS, ports, and dependency-network diagnostics
+- [`docs/REUSE-DECISION.md`](docs/REUSE-DECISION.md) — External coding harness reuse evaluation and decision log
+- [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`SECURITY.md`](SECURITY.md) · [`LICENSE`](LICENSE)
