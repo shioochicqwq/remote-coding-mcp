@@ -19,6 +19,65 @@ import {
   statOrNull,
 } from './util.js'
 
+export type ClientPresetId = 'gemini' | 'claude' | 'codex' | 'cursor' | 'chatgpt'
+export type ClientExportFormat = 'json' | 'gemini' | 'claude' | 'codex' | 'cursor'
+export type HarnessEndpointId = 'native' | 'pi' | 'codex' | 'dsh'
+
+export interface ClientPreset {
+  id: ClientPresetId
+  label: string
+  redirectUri: string
+  note: string
+}
+
+export const CLIENT_PRESETS: Record<ClientPresetId, ClientPreset> = {
+  gemini: {
+    id: 'gemini',
+    label: 'Gemini',
+    redirectUri: 'https://gemini.google.com/oauth/callback',
+    note: 'Default Gemini OAuth callback; pass an explicit redirect URI to override if your Gemini client displays a different one.',
+  },
+  claude: {
+    id: 'claude',
+    label: 'Claude',
+    redirectUri: 'https://claude.ai/api/mcp/auth_callback',
+    note: 'Default Claude web/desktop MCP OAuth callback; pass an explicit redirect URI to override for Claude Code loopback ports.',
+  },
+  codex: {
+    id: 'codex',
+    label: 'Codex CLI',
+    redirectUri: 'http://127.0.0.1:1455/auth/callback',
+    note: 'Default Codex CLI loopback callback (port 1455); pass an explicit redirect URI if your CLI binds a different port.',
+  },
+  cursor: {
+    id: 'cursor',
+    label: 'Cursor',
+    redirectUri: 'http://127.0.0.1:8765/callback',
+    note: 'Default Cursor local OAuth callback (port 8765); pass an explicit redirect URI if Cursor reports a different port.',
+  },
+  chatgpt: {
+    id: 'chatgpt',
+    label: 'ChatGPT',
+    redirectUri: 'https://chatgpt.com/connector_platform_oauth_redirect',
+    note: 'Default ChatGPT connector OAuth callback; pass an explicit redirect URI to override.',
+  },
+}
+
+const VALID_HARNESSES: readonly HarnessEndpointId[] = ['native', 'pi', 'codex', 'dsh']
+const VALID_EXPORT_FORMATS: readonly ClientExportFormat[] = ['json', 'gemini', 'claude', 'codex', 'cursor']
+
+export function resolveClientPreset(raw: string): ClientPreset {
+  const key = raw.trim().toLowerCase() as ClientPresetId
+  const preset = CLIENT_PRESETS[key]
+  if (!preset) {
+    throw new CliError(
+      `Unknown client preset "${raw}".`,
+      `Supported presets: ${Object.keys(CLIENT_PRESETS).join(', ')}.`,
+    )
+  }
+  return preset
+}
+
 /** Prefer the registry configured for the running service; fall back to <etc>/clients. */
 function registryDir(layout: Layout): string {
   try {
@@ -29,7 +88,6 @@ function registryDir(layout: Layout): string {
   }
   return layout.clientsDir
 }
-
 
 export interface CreateClientResult {
   clientId: string
@@ -144,21 +202,52 @@ export async function createClient(options: {
   }
 }
 
-function mcpUrl(layout: Layout): string | null {
+export function enabledHarnessProvidersFromValues(values: Record<string, string>): HarnessEndpointId[] {
+  const enabled = new Set<HarnessEndpointId>(['native'])
+  const active = (values.RUNTIME_PROVIDER ?? '').trim().toLowerCase()
+  if (active === 'pi' || active === 'codex' || active === 'dsh') enabled.add(active)
+  if (values.PI_INSTALL_PATH?.trim()) enabled.add('pi')
+  if (values.CODEX_INSTALL_PATH?.trim()) enabled.add('codex')
+  if (values.DSH_INSTALL_PATH?.trim()) enabled.add('dsh')
+  if (values.ENABLED_RUNTIME_PROVIDERS?.trim()) {
+    for (const raw of values.ENABLED_RUNTIME_PROVIDERS.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean)) {
+      if (raw === 'native' || raw === 'pi' || raw === 'codex' || raw === 'dsh') enabled.add(raw)
+    }
+  }
+  return VALID_HARNESSES.filter((h) => enabled.has(h))
+}
+
+export function enabledHarnessEndpoints(layout: Layout): {
+  baseUrl: string | null
+  mcpUrl: string | null
+  dedicated: { harness: HarnessEndpointId; url: string }[]
+} {
   try {
     const env = loadServerEnv(layout)
-    return env.publicBaseUrl ? `${env.publicBaseUrl.replace(/\/+$/, '')}/mcp` : null
+    if (!env.publicBaseUrl) return { baseUrl: null, mcpUrl: null, dedicated: [] }
+    const base = env.publicBaseUrl.replace(/\/+$/, '')
+    const providers = enabledHarnessProvidersFromValues(env.values)
+    return {
+      baseUrl: base,
+      mcpUrl: `${base}/mcp`,
+      dedicated: providers.map((harness) => ({ harness, url: `${base}/mcp/${harness}` })),
+    }
   } catch {
-    return null
+    return { baseUrl: null, mcpUrl: null, dedicated: [] }
   }
 }
 
 export function clientHelp(): string {
+  const presetList = Object.keys(CLIENT_PRESETS).join('|')
   return [
     'Usage:',
-    '  rcm client create <name> <redirect-uri> [--out FILE] [--json]',
+    `  rcm client create <name> [redirect-uri] [--preset ${presetList}] [--out FILE] [--json]`,
+    `  rcm client export <id-or-name> [--format ${VALID_EXPORT_FORMATS.join('|')}] [--harness ${VALID_HARNESSES.join('|')}] [--secret-file FILE]`,
     '  rcm client list [--json]',
     '  rcm client revoke <client-id> [--yes] [--json]',
+    '',
+    'Presets (supply default redirect URI; an explicit redirect-uri overrides it):',
+    ...Object.values(CLIENT_PRESETS).map((p) => `  ${p.id.padEnd(8)} ${p.redirectUri}`),
     '',
     'The client secret is written once to a private 0600 file and printed once by create;',
     'list never prints secrets. Revocation takes effect without a service restart.',
@@ -174,22 +263,42 @@ export async function runClient(argv: readonly string[]): Promise<number> {
     return subcommand ? 0 : 1
   }
   if (subcommand === 'create') return runClientCreate(rest)
+  if (subcommand === 'export') return runClientExport(rest)
   if (subcommand === 'list') return runClientList(rest)
   if (subcommand === 'revoke') return runClientRevoke(rest)
-  throw new CliError(`Unknown client subcommand "${subcommand}".`, 'Use: rcm client create|list|revoke')
+  throw new CliError(`Unknown client subcommand "${subcommand}".`, 'Use: rcm client create|export|list|revoke')
 }
 
 async function runClientCreate(argv: readonly string[]): Promise<number> {
-  const parsed = parseFlags(argv, { ...LAYOUT_FLAGS, out: 'string', json: 'boolean', help: 'boolean' })
+  const parsed = parseFlags(argv, {
+    ...LAYOUT_FLAGS,
+    preset: 'string',
+    out: 'string',
+    json: 'boolean',
+    help: 'boolean',
+  })
   if (booleanFlag(parsed.flags, 'help')) {
     console.log(clientHelp())
     return 0
   }
   const output = createOutput(booleanFlag(parsed.flags, 'json'))
-  if (parsed.positional.length !== 2) {
-    throw new CliError('Usage: rcm client create <name> <redirect-uri> [--out FILE]')
+  const presetName = stringFlag(parsed.flags, 'preset')
+  const preset = presetName !== undefined ? resolveClientPreset(presetName) : null
+
+  if (parsed.positional.length < 1 || parsed.positional.length > 2) {
+    throw new CliError(
+      'Usage: rcm client create <name> [redirect-uri] [--preset gemini|claude|codex|cursor|chatgpt] [--out FILE]',
+    )
   }
-  const [name, redirectUri] = parsed.positional
+  const [name, explicitRedirect] = parsed.positional
+  const redirectUri = explicitRedirect ?? preset?.redirectUri
+  if (!redirectUri) {
+    throw new CliError(
+      'Usage: rcm client create <name> <redirect-uri> [--out FILE]',
+      `Or pass --preset (${Object.keys(CLIENT_PRESETS).join(', ')}) to use a built-in callback URI.`,
+    )
+  }
+
   const layout = layoutFromFlags(parsed.flags)
   const result = await createClient({
     layout,
@@ -198,7 +307,7 @@ async function runClientCreate(argv: readonly string[]): Promise<number> {
     outFile: stringFlag(parsed.flags, 'out'),
     output,
   })
-  const url = mcpUrl(layout)
+  const endpoints = enabledHarnessEndpoints(layout)
   if (parsed.flags.json) {
     output.jsonOut({
       client_id: result.clientId,
@@ -206,6 +315,13 @@ async function runClientCreate(argv: readonly string[]): Promise<number> {
       redirect_uri: result.redirectUri,
       secret_file: result.secretFile,
       client_secret: result.secret,
+      ...(preset ? { preset: preset.id } : {}),
+      ...(endpoints.mcpUrl ? { mcp_url: endpoints.mcpUrl } : {}),
+      ...(endpoints.dedicated.length > 0
+        ? {
+            endpoints: Object.fromEntries(endpoints.dedicated.map((e) => [e.harness, e.url])),
+          }
+        : {}),
     })
     return 0
   }
@@ -214,11 +330,229 @@ async function runClientCreate(argv: readonly string[]): Promise<number> {
   output.line(`  client_secret: ${result.secret}`)
   output.line(`  redirect_uri:  ${result.redirectUri}`)
   output.line(`  secret_file:   ${result.secretFile} (mode 0600)`)
+  if (preset) {
+    output.line(`  preset:        ${preset.id} (${preset.note})`)
+  }
   output.line('')
   output.line('The secret is shown once and is not recoverable. Paste the client ID and secret into')
   output.line('your MCP client\'s manual/advanced OAuth settings (confidential client + PKCE).')
-  if (url) output.line(`MCP endpoint: ${url}`)
+  if (endpoints.mcpUrl) {
+    output.line(`MCP endpoint:  ${endpoints.mcpUrl}`)
+    if (endpoints.dedicated.length > 0) {
+      output.line('Enabled harness endpoints:')
+      for (const entry of endpoints.dedicated) {
+        output.line(`  ${entry.harness.padEnd(8)} ${entry.url}`)
+      }
+    }
+  }
+  output.line(`Export config: rcm client export ${result.clientId} --secret-file ${result.secretFile}`)
   output.line('Revoke with "rcm client revoke <client-id>" if the credential leaks.')
+  return 0
+}
+
+export interface ClientExportInput {
+  clientId: string
+  clientName: string
+  redirectUri: string
+  clientSecret: string
+  endpoint: string
+  format: ClientExportFormat
+}
+
+export function renderClientExport(input: ClientExportInput): string {
+  const serverKey = slugify(input.clientName) || 'remote-coding-mcp'
+  if (input.format === 'json') {
+    return `${JSON.stringify(
+      {
+        name: input.clientName,
+        endpoint: input.endpoint,
+        oauth: {
+          client_id: input.clientId,
+          client_secret: input.clientSecret,
+          redirect_uri: input.redirectUri,
+          auth_method: 'client_secret_basic',
+          pkce: 'S256',
+        },
+      },
+      null,
+      2,
+    )}\n`
+  }
+  if (input.format === 'gemini') {
+    return `${JSON.stringify(
+      {
+        mcpServers: {
+          [serverKey]: {
+            httpUrl: input.endpoint,
+            oauth: {
+              clientId: input.clientId,
+              clientSecret: input.clientSecret,
+              redirectUri: input.redirectUri,
+            },
+          },
+        },
+      },
+      null,
+      2,
+    )}\n`
+  }
+  if (input.format === 'claude') {
+    return `${JSON.stringify(
+      {
+        mcpServers: {
+          [serverKey]: {
+            type: 'http',
+            url: input.endpoint,
+            oauth: {
+              clientId: input.clientId,
+              clientSecret: input.clientSecret,
+              redirectUri: input.redirectUri,
+            },
+          },
+        },
+      },
+      null,
+      2,
+    )}\n`
+  }
+  if (input.format === 'cursor') {
+    return `${JSON.stringify(
+      {
+        mcpServers: {
+          [serverKey]: {
+            url: input.endpoint,
+            auth: {
+              CLIENT_ID: input.clientId,
+              CLIENT_SECRET: input.clientSecret,
+              REDIRECT_URI: input.redirectUri,
+            },
+          },
+        },
+      },
+      null,
+      2,
+    )}\n`
+  }
+  // codex: TOML snippet for ~/.codex/config.toml
+  const tomlEscape = (value: string) => value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')
+  return [
+    `[mcp_servers.${serverKey}]`,
+    `url = "${tomlEscape(input.endpoint)}"`,
+    `oauth_client_id = "${tomlEscape(input.clientId)}"`,
+    `oauth_client_secret = "${tomlEscape(input.clientSecret)}"`,
+    `oauth_redirect_uri = "${tomlEscape(input.redirectUri)}"`,
+    '',
+  ].join('\n')
+}
+
+function readSecretFromFile(secretFile: string, expectedClientId: string): string {
+  const resolved = path.resolve(secretFile)
+  let raw: string
+  try {
+    raw = fs.readFileSync(resolved, 'utf8')
+  } catch (error) {
+    throw new CliError(`Could not read --secret-file ${resolved}: ${error instanceof Error ? error.message : String(error)}`)
+  }
+  let parsed: { client_id?: unknown; client_secret?: unknown }
+  try {
+    parsed = JSON.parse(raw) as { client_id?: unknown; client_secret?: unknown }
+  } catch {
+    throw new CliError(`--secret-file ${resolved} is not valid JSON.`)
+  }
+  if (typeof parsed.client_secret !== 'string' || !parsed.client_secret.trim()) {
+    throw new CliError(`--secret-file ${resolved} does not contain a non-empty "client_secret".`)
+  }
+  if (typeof parsed.client_id === 'string' && parsed.client_id !== expectedClientId) {
+    throw new CliError(
+      `--secret-file ${resolved} belongs to client "${parsed.client_id}", not "${expectedClientId}".`,
+      'Pass the secret file matching the exported client.',
+    )
+  }
+  return parsed.client_secret
+}
+
+async function runClientExport(argv: readonly string[]): Promise<number> {
+  const parsed = parseFlags(argv, {
+    ...LAYOUT_FLAGS,
+    format: 'string',
+    harness: 'string',
+    'secret-file': 'string',
+    help: 'boolean',
+  })
+  if (booleanFlag(parsed.flags, 'help')) {
+    console.log(clientHelp())
+    return 0
+  }
+  if (parsed.positional.length !== 1) {
+    throw new CliError(
+      'Usage: rcm client export <id-or-name> [--format json|gemini|claude|codex|cursor] [--harness native|pi|codex|dsh] [--secret-file FILE]',
+    )
+  }
+  const [target] = parsed.positional
+  const formatRaw = (stringFlag(parsed.flags, 'format') ?? 'json').trim().toLowerCase()
+  if (!VALID_EXPORT_FORMATS.includes(formatRaw as ClientExportFormat)) {
+    throw new CliError(
+      `Unknown export format "${formatRaw}".`,
+      `Supported formats: ${VALID_EXPORT_FORMATS.join(', ')}.`,
+    )
+  }
+  const format = formatRaw as ClientExportFormat
+
+  const harnessRaw = stringFlag(parsed.flags, 'harness')?.trim().toLowerCase()
+  if (harnessRaw !== undefined && !VALID_HARNESSES.includes(harnessRaw as HarnessEndpointId)) {
+    throw new CliError(
+      `Unknown harness "${harnessRaw}".`,
+      `Supported harnesses: ${VALID_HARNESSES.join(', ')}.`,
+    )
+  }
+  const harness = harnessRaw as HarnessEndpointId | undefined
+
+  const layout = layoutFromFlags(parsed.flags)
+  const clients = await delegatedList(layout)
+  const normalized = clients.map((c) => ({
+    clientId: typeof c.client_id === 'string' ? c.client_id : '',
+    clientName: typeof c.name === 'string' ? c.name : '',
+    redirectUri: typeof c.redirect_uri === 'string' ? c.redirect_uri : '',
+  }))
+
+  let matched = normalized.find((c) => c.clientId === target)
+  if (!matched) {
+    const byName = normalized.filter((c) => c.clientName.toLowerCase() === target.toLowerCase())
+    if (byName.length > 1) {
+      throw new CliError(
+        `Multiple OAuth clients match name "${target}": ${byName.map((c) => c.clientId).join(', ')}.`,
+        'Pass the exact client ID instead.',
+      )
+    }
+    matched = byName[0]
+  }
+  if (!matched) {
+    throw new CliError(`OAuth client "${target}" not found in ${registryDir(layout)}.`, 'Run "rcm client list" to see registered clients.')
+  }
+
+  const secretFile = stringFlag(parsed.flags, 'secret-file')
+  const clientSecret = secretFile ? readSecretFromFile(secretFile, matched.clientId) : '<YOUR_CLIENT_SECRET>'
+  const endpoints = enabledHarnessEndpoints(layout)
+  const base = endpoints.baseUrl ?? '<PUBLIC_BASE_URL>'
+  const endpoint = harness ? `${base}/mcp/${harness}` : `${base}/mcp`
+
+  const rendered = renderClientExport({
+    clientId: matched.clientId,
+    clientName: matched.clientName,
+    redirectUri: matched.redirectUri,
+    clientSecret,
+    endpoint,
+    format,
+  })
+  process.stdout.write(rendered)
+  if (!secretFile) {
+    console.error(
+      `note: client_secret is a placeholder (<YOUR_CLIENT_SECRET>). Pass --secret-file <path> to fill the real secret.`,
+    )
+  }
+  if (!endpoints.baseUrl) {
+    console.error('note: PUBLIC_BASE_URL is not configured; replace <PUBLIC_BASE_URL> with your public origin.')
+  }
   return 0
 }
 

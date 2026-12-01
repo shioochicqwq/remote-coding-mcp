@@ -91,3 +91,8 @@
 - 经 PR #3 审查给常驻 Pi 池加入 4 worker 上限、60 秒空闲回收、有界 IPC 帧和终止闸门；取消信号进入 Pi SDK，正常取消等待工具清理后才释放工作区锁，关闭不再接受新请求。
 - 增加可选的通用 `call_model`，对工作区所有者的 OAuth 写会话开放。只向独立 UID 的 Unix socket broker 转发显式提示词及其模型/输出上限；固定 DeepSeek Flash 和 CPA GPT 6.2 Sol 绑定、拒绝响应模型不符、限制并发和速率，密钥不进入 RCM 服务或工具执行环境。
 - 既有 full access 下同 UID shell 可直接使用同样受限的 broker socket，不能把 MCP 归属检查当作其沙箱。完整部署配置、限制与回滚入口见 `docs/MODELS.md`。
+
+## 2026-12-01 — CLI 安装体验与离线包校验
+
+- PR #5 新增开发、客户端与运维 CLI。`rcm dev` 复用当前 `gh` 登录身份的行为保留；README 说明默认权限、`.env` 和本机信任边界。
+- 离线安装要求可信校验文件中的唯一匹配 SHA256，先校验私有归档副本再解包；拒绝链接、特殊文件与同版本替换，验证包内 Node 后才原子切换 `isolated-current`。

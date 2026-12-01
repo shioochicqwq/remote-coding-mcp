@@ -31,7 +31,14 @@ npm ci
 npm run build
 ```
 
-配置最小环境变量并启动（默认监听 `127.0.0.1:3100`，`DEPLOYMENT_PROFILE=development`）：
+`rcm dev` 可生成并自动加载当前目录的 `.env`，默认监听 `127.0.0.1:3101`，以 `DEPLOYMENT_PROFILE=development`、`AUTH_MODE=none`、`EXEC_BACKEND=local` 和 `ALLOWED_REPOS=*` 启动。若未设置 `GITHUB_TOKEN`，它会用 `gh auth token` 复用当前 GitHub 登录身份及其仓库权限。**仅在可信本机和可信目录使用**：本机其他进程可在默认无认证模式下调用写入和命令工具。运行前请检查 `.env`，包括 `GITHUB_API_BASE_URL`；不要让真实令牌发往第三方地址，也不要把开发服务接到公网反代。需要本机认证时，可按下面的 bearer 示例配置。
+
+```bash
+node bin/rcm.mjs dev --init   # 生成 .env 模板（按需填入 GITHUB_TOKEN 与 ALLOWED_REPOS）
+node bin/rcm.mjs dev          # 启动本地开发服务（默认 127.0.0.1:3101）
+```
+
+也可以手动导出环境变量并通过 `npm start` 启动：
 
 ```bash
 export HOST=127.0.0.1
@@ -50,31 +57,30 @@ npm start
 
 ### 方式二：Linux 生产安装（`rcm` CLI + systemd）
 
-生产环境建议使用 `rcm` 管理安装、OAuth 客户端登记与 systemd 单元（详细步骤见 [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md)）。`scripts/install.sh --version` 只能安装 [GitHub Releases](https://github.com/shioochicqwq/remote-coding-mcp/releases) 中已有对应平台发布包与 `SHA256SUMS` 的版本；不要把源码版本号直接当作可下载版本。若安装较旧的稳定版，请参照该版本的文档。
+生产环境建议使用 `rcm` 管理安装、OAuth 客户端登记与 systemd 单元（详细步骤见 [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md)）。`scripts/install.sh` 支持自动检测当前发行版并在缺少 `git`/`rg`/`bwrap`/`node` 等依赖时直接输出对应发行版的一键安装命令：
 
-安装未发布的 `0.3.0-preview.2` 时，从对应源码检出构建校验包。以下示例仅用于**全新安装**（发布目录和 `isolated-current` 尚不存在）；现有服务请按部署文档备份配置、预置候选版本，再执行可回滚切换。
+- **安装已发布版本**：`sudo bash scripts/install.sh --version <release-version>`（仅适用于 [GitHub Releases](https://github.com/shioochicqwq/remote-coding-mcp/releases) 中已有对应平台发布包与 `SHA256SUMS` 的版本）。
+- **离线 / 源码预构建包安装（`--tarball`）**：仅使用自己从可信源码构建的包，或从可信渠道取得的包和校验文件。`--sha256sums` 可指定校验文件，省略时读取包旁的 `SHA256SUMS`；必须有唯一匹配的 SHA256 条目，校验失败不会解包，也不会替换 `isolated-current`。安装目录必须位于 root 管理、无符号链接的路径下。现有同版本目录不会被复用或覆盖；已有生产部署时，先保留回滚点再安装。
 
 ```bash
-(
-  set -eu
-  umask 022
-  npm run build:release -- --version 0.3.0-preview.2 --with-node
-  (cd release-artifacts && sha256sum --check SHA256SUMS)
-  # 以下为 Linux x86_64 示例，arm64 主机使用对应的 linux-arm64 包。
-  release=/opt/remote-coding-mcp/releases/0.3.0-preview.2
-  sudo test ! -e /opt/remote-coding-mcp/isolated-current
-  sudo test ! -L /opt/remote-coding-mcp/isolated-current
-  sudo mkdir -p /opt/remote-coding-mcp/releases
-  sudo mkdir -m 0755 "$release"
-  sudo tar -xzf release-artifacts/remote-coding-mcp-0.3.0-preview.2-linux-x64.tar.gz -C "$release"
-  sudo ln -sT "$release" /opt/remote-coding-mcp/isolated-current
-  sudo "$release/bin/node" "$release/bin/rcm.mjs" setup
-)
+umask 022
+npm run build:release -- --version 0.3.0-preview.2 --with-node
+sudo bash scripts/install.sh \
+  --tarball release-artifacts/remote-coding-mcp-0.3.0-preview.2-linux-x64.tar.gz \
+  --sha256sums release-artifacts/SHA256SUMS
 ```
 
-非交互安装时，将最后一步的 `setup` 改为 `setup --non-interactive --port 3101 --public-url https://mcp.example.com --repos owner/repo --github-token-file /root/github-token`。
+非交互安装时，可向 `setup` 传递 `--non-interactive --port 3101 --public-url https://mcp.example.com --repos owner/repo --github-token-file /root/github-token`。
 
-服务只监听回环地址（`127.0.0.1` / `::1`）。公网 HTTPS 可通过反向代理（参考 [`deploy/Caddyfile.example`](deploy/Caddyfile.example)）或 Cloudflare Tunnel（参考 [`deploy/cloudflared.example.yml`](deploy/cloudflared.example.yml)）接入。不要在 `/mcp` 或 `/oauth/*` 前启用 Cloudflare Access 或浏览器人机挑战。
+服务只监听回环地址（`127.0.0.1` / `::1`）。可用 `rcm proxy init` 直接生成公网 HTTPS 反代配置或启动命令（参考 [`deploy/Caddyfile.example`](deploy/Caddyfile.example) 与 [`deploy/cloudflared.example.yml`](deploy/cloudflared.example.yml)）：
+
+```bash
+rcm proxy init caddy --domain mcp.example.com --out /etc/caddy/Caddyfile
+rcm proxy init cloudflared --domain mcp.example.com --out /etc/cloudflared/config.yml
+rcm proxy init tailscale
+```
+
+> 不要在 `/mcp*` 或 `/oauth/*` 前启用 Cloudflare Access 或浏览器人机挑战。
 
 ### 健康检查（`/healthz`）
 
@@ -105,14 +111,17 @@ curl -fsS http://127.0.0.1:3101/healthz  # 使用 setup 时配置的端口；源
 
 ### 客户端接入示例
 
-#### 1. OAuth 2.1 客户端（推荐，如 Gemini Connected Apps）
+#### 1. OAuth 2.1 客户端（推荐，如 Gemini / Claude / Cursor / Codex）
 
-在服务器上登记精确回调地址（密钥仅打印一次并写入 `0600` 文件，服务端只存散列）：
+在服务器上登记精确回调地址（支持 `--preset gemini|claude|cursor|codex` 内置常用回调地址，密钥仅打印一次并写入 `0600` 文件，服务端只存散列）：
 
 ```bash
-sudo rcm client create "Gemini" \
-  "https://oauth-redirect.googleusercontent.com/r/<project>" \
-  --out /root/gemini-client.json
+sudo rcm client create "Gemini" --preset gemini --out /root/gemini-client.json
+# 或显式指定回调地址：
+# sudo rcm client create "Gemini" "https://oauth-redirect.googleusercontent.com/r/<project>" --out /root/gemini-client.json
+
+# 按客户端格式一键导出配置片段（json / gemini / claude / cursor / codex）：
+sudo rcm client export "Gemini" --format gemini --secret-file /root/gemini-client.json
 ```
 
 在客户端填写：
@@ -275,11 +284,20 @@ curl -sS -X POST http://127.0.0.1:3100/mcp \
 sudo rcm status                          # 版本、systemd 状态、监听地址、隔离模式与磁盘占用
 sudo rcm start                           # 停止和重启分别使用 sudo rcm stop / sudo rcm restart
 sudo rcm logs --lines 200                # 查看最近 N 行 journald 日志（默认 100）
-sudo rcm doctor --json                   # 只读自检；省略 --json 则输出人类可读格式
-sudo rcm update --help                   # 更新已发布的版本；下载、校验、切换，失败回滚
-sudo rcm client list                     # 查看客户端；子命令 create / revoke 用于增删
+sudo rcm doctor --json                   # 只读自检（含全部已启用运行时与 model_broker 状态）
+sudo rcm update --help                   # 更新已发布版本（失败回滚，并联动重启 model_broker）
+rcm dev [--init]                         # 本地开发模式：生成 .env 模板或直接启动本地服务
+sudo rcm client create "Gemini" --preset gemini --out /root/gemini.json  # 预设回调创建客户端
+sudo rcm client export "Gemini" --format gemini --secret-file /root/gemini.json  # 导出客户端配置
+sudo rcm client list                     # 查看客户端；revoke <id> 用于撤销
 sudo rcm workspace list                  # 查看工作区；clean 默认预览
-sudo rcm runtime status                  # 查看运行时；detect 用于探测、use 用于切换
+sudo rcm runtime status                  # 查看默认与全部已启用运行时的路径、版本与兼容性
+sudo rcm runtime enable pi --full-access # 探测并启用额外运行时（支持 --path / DSH 路径 / --restart）
+sudo rcm runtime disable pi              # 禁用非默认运行时（支持 --restart）
+sudo rcm model setup --deepseek-key-file /root/ds.key --openai-key-file /root/cpa.key  # 配置 model_broker
+sudo rcm model status                    # 检查 model_broker socket、systemd、密钥权限与 /healthz
+sudo rcm model test deepseek-v4.1-flash  # 向运行中的 model_broker socket 发起轻量探测
+rcm proxy init caddy --domain mcp.example.com  # 生成 caddy / cloudflared / tailscale 反代配置
 sudo rcm uninstall --help                # 默认保留数据与凭据；仅显式 --purge 才删除
 ```
 

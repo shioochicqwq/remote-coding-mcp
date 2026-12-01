@@ -45,10 +45,14 @@ export const ENV_FALLBACK_KEYS = [
   'RUNTIME_TOOL_MODE',
   'RUNTIME_INSTALL_PATH',
   'RUNTIME_PRESET',
+  'ENABLED_RUNTIME_PROVIDERS',
+  'PI_INSTALL_PATH',
+  'CODEX_INSTALL_PATH',
   'DSH_INSTALL_PATH',
   'DSH_CLI_PATH',
   'DSH_PARETO_PATH',
   'DSH_NODE_PATH',
+  'MODEL_BROKER_SOCKET',
 ] as const
 
 export function dshBridgeEnv(values: Record<string, string>) {

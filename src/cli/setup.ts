@@ -18,6 +18,7 @@ import {
   type Layout,
 } from './layout.js'
 import { createClient, validateClientName, type CreateClientResult } from './client.js'
+import { formatInstallHint, type DependencyKey } from './deps.js'
 import { renderDoctorReport, runDoctor } from './doctor.js'
 import {
   ensureServiceUser,
@@ -227,7 +228,7 @@ function toolchainChecks(
       'Node.js runtime',
       nodeVersionOk(nodeVersion) ? 'PASS' : 'FAIL',
       `${process.version} at ${process.execPath} (require >= ${REQUIRED_NODE.join('.')})`,
-      nodeVersionOk(nodeVersion) ? undefined : 'Install Node >= 20.19 before installing.',
+      nodeVersionOk(nodeVersion) ? undefined : `Install Node >= 20.19 before installing. ${formatInstallHint('node')}`,
     ),
   )
   if (tools.git.path) {
@@ -238,16 +239,16 @@ function toolchainChecks(
         'Git',
         ok ? 'PASS' : 'WARN',
         `${tools.git.version ?? 'unknown'} at ${tools.git.path} (recommended >= ${REQUIRED_GIT.join('.')})`,
-        ok ? undefined : 'Upgrade Git; the workspace Git broker and sandbox git need >= 2.40.',
+        ok ? undefined : `Upgrade Git; the workspace Git broker and sandbox git need >= 2.40. ${formatInstallHint('git')}`,
       ),
     )
   } else {
-    checks.push(makeCheck('git', 'Git', 'FAIL', 'Git is not installed', 'Install git; the sandbox and workspace Git broker require it.'))
+    checks.push(makeCheck('git', 'Git', 'FAIL', 'Git is not installed', `Install git; the sandbox and workspace Git broker require it. ${formatInstallHint('git')}`))
   }
   if (tools.rg.path) {
     checks.push(makeCheck('ripgrep', 'ripgrep', 'PASS', `${tools.rg.version ?? 'unknown'} at ${tools.rg.path}`))
   } else {
-    checks.push(makeCheck('ripgrep', 'ripgrep', 'FAIL', 'ripgrep is not installed', 'Install ripgrep; the grep tool depends on it.'))
+    checks.push(makeCheck('ripgrep', 'ripgrep', 'FAIL', 'ripgrep is not installed', `Install ripgrep; the grep tool depends on it. ${formatInstallHint('rg')}`))
   }
   if (tools.bwrap.path) {
     const ok = tools.bwrap.versionNumbers !== null && versionAtLeast(tools.bwrap.versionNumbers, REQUIRED_BWRAP)
@@ -257,7 +258,7 @@ function toolchainChecks(
         'bubblewrap',
         ok ? 'PASS' : fullAccess ? 'WARN' : 'FAIL',
         `${tools.bwrap.version ?? 'unknown'} at ${tools.bwrap.path} (require >= ${REQUIRED_BWRAP.join('.')} for the sandbox)`,
-        ok ? undefined : 'Upgrade bubblewrap to >= 0.12; the sandboxed launcher passes --disable-userns.',
+        ok ? undefined : `Upgrade bubblewrap to >= 0.12; the sandboxed launcher passes --disable-userns. ${formatInstallHint('bwrap')}`,
       ),
     )
   } else {
@@ -267,7 +268,9 @@ function toolchainChecks(
         'bubblewrap',
         fullAccess ? 'WARN' : 'FAIL',
         'bubblewrap is not installed',
-        fullAccess ? 'Not required in full-access mode, but sandboxed mode would be unavailable.' : 'Install bubblewrap >= 0.12; the sandbox cannot run without it.',
+        fullAccess
+          ? 'Not required in full-access mode, but sandboxed mode would be unavailable.'
+          : `Install bubblewrap >= 0.12; the sandbox cannot run without it. ${formatInstallHint('bwrap')}`,
       ),
     )
   }
@@ -633,9 +636,17 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
   const failed = checks.filter((check) => check.status === 'FAIL')
   if (installService && failed.length > 0) {
     renderChecks(checks, output)
+    const missingDeps: DependencyKey[] = []
+    for (const check of failed) {
+      if (check.id === 'node') missingDeps.push('node')
+      else if (check.id === 'git') missingDeps.push('git')
+      else if (check.id === 'ripgrep') missingDeps.push('rg')
+      else if (check.id === 'bubblewrap') missingDeps.push('bwrap')
+    }
+    const installHint = missingDeps.length > 0 ? ` ${formatInstallHint(missingDeps)}` : ''
     throw new CliError(
       `Refusing to install: ${failed.map((check) => check.title).join(', ')} failed.`,
-      'rcm never installs a service that could fall back to unsandboxed execution. Fix the failures and re-run.',
+      `rcm never installs a service that could fall back to unsandboxed execution. Fix the failures and re-run.${installHint}`,
     )
   }
   if (!installService) {
