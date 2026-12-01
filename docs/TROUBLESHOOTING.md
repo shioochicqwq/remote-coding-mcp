@@ -23,7 +23,7 @@ It prints one line per check as `[PASS] title: detail` (plus a `hint:` line when
 | `oauth-endpoints` | OAuth discovery and anonymous 401 | discovery JSON, no dynamic registration in registry mode, anonymous `/mcp` returns `401` with `WWW-Authenticate` |
 | `public-url` | public URL TLS and reachability | public `/healthz`, certificate validity, public discovery, public anonymous `401`, version match |
 
-Add `sudo rcm status` (version, unit state, listen address, isolation mode, storage) and `sudo journalctl -u remote-coding-mcp-isolated -n 200 --no-pager` to any diagnosis. `rcm logs --lines 200` prints the same journal window.
+Add `sudo rcm status` (concise overview of service, endpoint, GitHub, runtime, Gemini connection, and workspaces) and `sudo rcm logs --lines 200` (same window as `journalctl -u remote-coding-mcp-isolated -n 200 --no-pager`) to any diagnosis. To adjust an individual setting without re-running the full wizard, use `sudo rcm config [github|repos|endpoint|runtime|gemini|advanced]`.
 
 ## Install fails
 
@@ -51,8 +51,10 @@ Inspect a failed install instead of piping it again:
 
 ```bash
 curl -fsSLo /tmp/install.sh https://raw.githubusercontent.com/shioochicqwq/remote-coding-mcp/main/scripts/install.sh
-sudo bash -x /tmp/install.sh --version 0.2.0
+sudo bash -x /tmp/install.sh
 ```
+
+For offline or preview builds, pass `--tarball <path> --sha256sums <path>`; pass `--no-setup` to install the release and `/usr/local/bin/rcm` first and run `sudo rcm setup` separately.
 
 `sudo rcm uninstall` removes a partial unit/release; add `--purge --yes` only if you also want to destroy data and credentials. Once the release is installed, `rcm doctor` reports the remaining gaps in its `runtime`, `configuration`, and `permissions` checks.
 
@@ -89,6 +91,7 @@ sudo journalctl -u remote-coding-mcp-isolated -n 80 --no-pager
 Typical output: the client reports `redirect_uri` is not registered, the authorization request is refused, or `/mcp` keeps returning `401` after approval.
 
 ```bash
+sudo rcm connect --verify
 sudo rcm client list
 curl -fsS https://mcp.example.com/.well-known/oauth-authorization-server
 curl -s -o /dev/null -w '%{http_code}\n' https://mcp.example.com/mcp    # 401 without a token
@@ -97,7 +100,7 @@ sudo ls -l /etc/remote-coding-mcp/clients
 sudo rcm doctor --json    # permissions, oauth-registry, oauth-endpoints, public-url
 ```
 
-- **Callback must match exactly**: scheme, host, port, path, trailing slash. There is no prefix matching.
+- **Callback must match exactly**: scheme, host, port, path, trailing slash. There is no prefix matching. If your Gemini client displays a different redirect URI than the default, rotate it with `sudo rcm connect --rotate --redirect-uri <URI>`.
 - **Allowed shapes**: any exact `https://` URL; `http://` only for `127.0.0.1`, `[::1]`, or `localhost` with an explicit port.
 - **Rejected shapes**: user info, fragments, and pre-bound callback parameters such as `code`, `state`, `error`, `error_description`, `error_uri`, or `iss`. Register the bare callback the client shows.
 - **Registry permissions**: the directory must reject all access except its owner and the service group. The shipped layout is `root:remote-coding-mcp` mode `2750`; each record must be owned by the same UID as the directory, must not be group-writable, and must grant nothing to others. The server refuses to start when the directory or a record is unsafe, so a bad `chmod` shows up as a startup failure, not a login failure.
@@ -170,7 +173,7 @@ sudo rcm doctor --json    # oauth-endpoints, public-url
 
 - **`401` without a token is correct.** The response advertises the protected-resource metadata path in `WWW-Authenticate`.
 - **`405` on `GET` or `DELETE /mcp` is correct.** This is a stateless Streamable HTTP server and only `POST` is supported. A client that requires `GET` for server-initiated messages is not compatible.
-- **Only `POST`**: send `Content-Type: application/json` and advertise both `application/json` and `text/event-stream` in `Accept`. Every request builds a fresh server; there are no MCP session IDs.
+- **Only `POST`**: send `Content-Type: application/json` and advertise both `application/json` and `text/event-stream` in `Accept`. Headerless requests and explicit `/mcp/<provider>` routes remain stateless; `/mcp` also supports server-issued `Mcp-Session-Id` for per-session dynamic harness mounting when `open_workspace(runtime_provider="auto")` is used (see [`RUNTIMES.md`](RUNTIMES.md)).
 - **No tools listed**: the grant's scope controls the surface. `mcp:read` exposes only tools with `readOnlyHint: true`; `mcp:write` is needed for `write`, `batch_edit`, `exec`, `push_branch`, and the write-side `github_*` tools. The `preview` profile exposes only `list_workspaces`.
 - **OAuth client requirements**: confidential client with `client_secret_basic` or `client_secret_post`, authorization code + PKCE `S256`. Public clients without a secret are not supported.
 - **`429` on `/oauth/authorize`**: enrollment is limited to 12 requests per IP per minute. Wait a minute; check that the proxy passes `X-Real-IP` or `CF-Connecting-IP` rather than an address of the proxy itself.

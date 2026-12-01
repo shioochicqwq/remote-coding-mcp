@@ -1,4 +1,6 @@
-# Pluggable Harness Runtimes (`v0.3.0-preview.1`)
+# Pluggable Harness Runtimes
+
+A **Coding Runtime** in Remote Coding MCP is the **tool and execution layer** (file I/O, search, editing, and shell execution) — **not AI model selection**. Model reasoning stays in Gemini App (or your MCP client); optional external model calls are configured separately through the Model Broker ([`MODELS.md`](MODELS.md)).
 
 Remote Coding MCP separates three independent dimensions and binds the coding harness **per workspace** at creation time:
 
@@ -36,6 +38,19 @@ Each MCP endpoint exposes **only the single active harness's unprefixed native t
 | `pi` | **Verified (Preview)** | `@earendil-works/pi-coding-agent@1.7.0` on Node `v22.21.1` (model-free `env -i`) | `development`, explicit `full-access` | `isolated + sandbox`, `compatible` mode | Uses Pi SDK directly without wrapping an extra sandbox; `isolated + sandbox` is rejected until Pi's own sandbox is wired and verified. |
 | `codex` | **Verified (Preview)** | `@openai/codex@0.172.0` (`codex app-server` JSON-RPC over stdio, model-free `env -i`) | `development`, explicit `full-access` | `isolated + sandbox`, `compatible` mode | Async jobs hold RCM write lease while running, write bounded 2 MiB disk logs to `StateStore`, route `write_stdin` by `job_id` without lock contention, wait for confirmed exit before marking `cancelled` and releasing the lease, and enforce 15 s control RPC timeouts. File tools remain RCM native (`codex-cli 0.172.0` has no standalone model-free `apply_patch`). |
 | `dsh` | **Preview** | `@deepseek-ai/dsh@0.2.3-alpha.2` + `dsh-preset-pareto@0.2.1` | `development` with local backend, explicit `full-access` | `sandbox`, `podman`, `compatible` mode | Dedicated model-free stdio profile mounted in a fresh private `DSH_HOME`, with DSH `read`, `write`, `edit`, `bash` and the real Pareto `batch_edit`. The bridge serves foreground commands only; it does not load model credentials, job tools or desktop tools.|
+
+## Managing Runtimes with `rcm`
+
+Use `rcm runtime` (or `sudo rcm config runtime`) to inspect and manage coding runtimes:
+
+```bash
+rcm runtime detect                          # Read-only probe of installed harnesses (never reads model credentials)
+rcm runtime status                          # Show default and enabled runtimes, paths, versions and isolation matrix
+sudo rcm runtime enable pi --full-access    # Probe and enable an external runtime (requires explicit full-access)
+sudo rcm runtime use pi                     # Switch default RUNTIME_PROVIDER (run "sudo rcm restart" to apply)
+sudo rcm runtime disable pi --restart       # Disable a non-default runtime and restart the service
+sudo rcm connect --runtime pi               # Print Gemini App connection details for /mcp/pi
+```
 
 ## Configure the DSH bridge
 
