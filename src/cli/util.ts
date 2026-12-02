@@ -621,15 +621,19 @@ function requestOnce(rawUrl: string, options: HttpOptions, redirectsLeft: number
       headers['Content-Length'] = String(Buffer.byteLength(options.body))
     }
     const timeoutMs = options.timeoutMs ?? 5000
+    // Also enforce a wall-clock deadline (DNS and slowly streaming bodies
+    // do not necessarily trigger a socket inactivity timeout).
+    const signal = AbortSignal.timeout(timeoutMs)
     const req = transport.request(
       {
         protocol: url.protocol,
-        hostname: url.hostname,
+        hostname: url.hostname.replace(/^\[|\]$/g, ''),
         port: url.port || (secure ? 443 : 80),
         path: `${url.pathname}${url.search}`,
         method: options.method ?? 'GET',
         headers,
         timeout: timeoutMs,
+        signal,
       },
       (res) => {
         const status = res.statusCode ?? 0
@@ -658,7 +662,11 @@ function requestOnce(rawUrl: string, options: HttpOptions, redirectsLeft: number
         const maxBytes = options.maxBytes ?? 1024 * 1024
         res.on('data', (chunk: Buffer) => {
           size += chunk.length
-          if (size <= maxBytes) chunks.push(chunk)
+          if (size > maxBytes) {
+            req.destroy(new HttpError('Response exceeds the configured byte limit', 'ETOOBIG'))
+            return
+          }
+          chunks.push(chunk)
         })
         res.on('error', (error) => reject(new HttpError(errorMessage(error), (error as NodeJS.ErrnoException).code)))
         res.on('end', () => {
@@ -679,7 +687,8 @@ function requestOnce(rawUrl: string, options: HttpOptions, redirectsLeft: number
       req.destroy(new HttpError(`Timed out after ${timeoutMs} ms`, 'ETIMEDOUT'))
     })
     req.on('error', (error) => {
-      if (error instanceof HttpError) reject(error)
+      if (signal.aborted) reject(new HttpError(`Timed out after ${timeoutMs} ms`, 'ETIMEDOUT'))
+      else if (error instanceof HttpError) reject(error)
       else reject(new HttpError(errorMessage(error), (error as NodeJS.ErrnoException).code))
     })
     if (options.body !== undefined) req.write(options.body)

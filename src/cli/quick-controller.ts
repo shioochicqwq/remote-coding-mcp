@@ -122,7 +122,7 @@ export interface QuickSessionSecretReveal {
 export interface QuickGateHandle {
   port: number
   sessionId: string
-  setTarget(value: number | null): void
+  setTarget(value: number | null, options?: { discoveryOnly?: boolean }): void
   close(): Promise<void>
 }
 
@@ -812,17 +812,6 @@ export class QuickSessionController {
       }
       observe(tunnel)
 
-      const sessionStarted = nowFn()
-      const binding = validated.stable
-        ? await issueStableClient(root, layout.clientsDir, origin, validated.redirectUri, validated.rebind, validated.client.label)
-        : { clientId: await issueQuickClient(layout.clientsDir, secretFile, validated.redirectUri, validated.client.label), secretFile, reused: false }
-      const { clientId } = binding
-      secretFile = binding.secretFile
-
-      // Register the issued client_secret for defense-in-depth redaction in any error/event strings.
-      const issuedSecret = await readSecretFromPrivateFile(secretFile).catch(() => undefined)
-      if (issuedSecret) secretsToRedact.push(issuedSecret)
-
       const startServerFn = hooks.startServer ?? (async (cfg) => {
         const { startRemoteCodingServer } = await import('../server.js')
         return startRemoteCodingServer(cfg)
@@ -830,19 +819,14 @@ export class QuickSessionController {
       server = await startServerFn({ ...serverConfig, publicBaseUrl: origin })
       if (abort.signal.aborted) throw new CliError('Quick Connect cancelled.')
       if (tunnelExited) throw new CliError('Quick Tunnel exited during startup.')
-      gate.setTarget(server.port)
+      gate.setTarget(server.port, { discoveryOnly: true })
 
       updateState({
         stage: 'preflight',
         provider: activeProvider,
         origin,
         mcpUrl: `${origin}/mcp`,
-        clientId,
-        reusedBinding: binding.reused,
-        secretFile,
         serverPort: server.port,
-        sessionStartedAt: new Date(sessionStarted).toISOString(),
-        telemetry: evaluateQuickTelemetry(null, sessionStarted, binding.reused),
       })
 
       const verifyFn = hooks.verifyPublicEndpoint ?? ((targetOrigin, opts) => verifyPublicEndpoint(targetOrigin, opts))
@@ -876,7 +860,30 @@ export class QuickSessionController {
         throw new CliError('Tunnel did not pass public OAuth preflight or points to another instance.')
       }
 
-      updateState({ stage: 'ready', reconnectingAttempt: 0 })
+      const sessionStarted = nowFn()
+      const binding = validated.stable
+        ? await issueStableClient(root, layout.clientsDir, origin, validated.redirectUri, validated.rebind, validated.client.label)
+        : { clientId: await issueQuickClient(layout.clientsDir, secretFile, validated.redirectUri, validated.client.label), secretFile, reused: false }
+      const { clientId } = binding
+      secretFile = binding.secretFile
+
+      // Register the issued client_secret for defense-in-depth redaction in any error/event strings.
+      const issuedSecret = await readSecretFromPrivateFile(secretFile).catch(() => undefined)
+      if (issuedSecret) secretsToRedact.push(issuedSecret)
+
+      if (abort.signal.aborted) throw new CliError('Quick Connect cancelled.')
+      if (tunnelExited) throw new CliError('Quick Tunnel exited during client setup.')
+      gate.setTarget(server.port)
+
+      updateState({
+        stage: 'ready',
+        clientId,
+        reusedBinding: binding.reused,
+        secretFile,
+        sessionStartedAt: new Date(sessionStarted).toISOString(),
+        telemetry: evaluateQuickTelemetry(null, sessionStarted, binding.reused),
+        reconnectingAttempt: 0,
+      })
       notifyEvent('ready', 'info', `Quick Connect ready at ${origin}/mcp`, { provider: activeProvider, verification })
 
       const revealSecret = () => readSecretFromPrivateFile(secretFile)

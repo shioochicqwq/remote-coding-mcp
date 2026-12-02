@@ -2,7 +2,7 @@ import crypto from 'node:crypto'
 import { constants } from 'node:fs'
 import fs from 'node:fs/promises'
 import path from 'node:path'
-import { assertWindowsPrivatePaths } from '../platform/windows-acl.js'
+import { assertWindowsPrivatePaths, assertWindowsPrivatePathsAsync } from '../platform/windows-acl.js'
 import { CLIENT_ID, listManualClients } from '../auth/client-registry.js'
 import type { WorkspaceRecord } from './store.js'
 
@@ -22,7 +22,7 @@ function validIds(workspace: WorkspaceIdentity, clientId: string): workspace is 
 
 async function checkedRegistry(registryDir: string) {
   const stat = await fs.lstat(registryDir)
-  if (process.platform === 'win32') assertWindowsPrivatePaths([registryDir])
+  if (process.platform === 'win32') await assertWindowsPrivatePathsAsync([registryDir])
   if (!stat.isDirectory() || (process.platform !== 'win32' && (stat.mode & 0o027) !== 0)) throw new Error('Unsafe OAuth client registry permissions.')
   return stat
 }
@@ -38,9 +38,9 @@ export async function hasWorkspaceGrant(registryDir: string, workspace: Workspac
     const target = grantPath(registryDir, workspace.id, clientId)
     if (process.platform === 'win32') {
       await fs.lstat(target)
-      assertWindowsPrivatePaths([target])
+      await assertWindowsPrivatePathsAsync([target])
     }
-    const handle = await fs.open(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+    const handle = await fs.open(target, process.platform === 'win32' ? 'r' : constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
     try {
       const stat = await handle.stat()
       if (!stat.isFile() || (process.platform === 'win32' ? stat.nlink !== 1 : stat.uid !== registry.uid || stat.gid !== registry.gid || (stat.mode & 0o027) !== 0) || stat.size > 256) return false

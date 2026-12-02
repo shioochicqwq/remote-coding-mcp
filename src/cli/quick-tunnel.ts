@@ -113,12 +113,19 @@ function forwardingHeaders(headers: IncomingHttpHeaders): IncomingHttpHeaders {
 
 export async function startQuickGate(listenPort = 0) {
   let target: number | null = null
+  let discoveryOnly = false
   const sessionId = randomBytes(24).toString('hex')
   const gate = http.createServer((req, res) => {
     res.setHeader('X-RCM-Quick-Session', sessionId)
     res.setHeader('Cache-Control', 'no-store')
     if (!req.url || !isQuickPublicPath(req.url)) return res.writeHead(404).end()
     if (target === null) return res.writeHead(503, { 'Cache-Control': 'no-store', Connection: 'close' }).end()
+    if (discoveryOnly) {
+      const pathname = req.url.split('?')[0]
+      const discovery = req.method === 'GET' && (pathname === '/healthz' || pathname.startsWith('/.well-known/'))
+      const anonymousMcp = req.method === 'POST' && pathname === '/mcp' && !req.headers.authorization
+      if (!discovery && !anonymousMcp) return res.writeHead(503, { Connection: 'close' }).end()
+    }
     const headers = forwardingHeaders(req.headers)
     // Provider-neutral gate: do not trust client-supplied IP headers.
     delete headers['cf-connecting-ip']
@@ -149,7 +156,10 @@ export async function startQuickGate(listenPort = 0) {
   const port = (gate.address() as AddressInfo).port
   return {
     port, sessionId,
-    setTarget(value: number | null) { target = value },
+    setTarget(value: number | null, options?: { discoveryOnly?: boolean }) {
+      target = value
+      discoveryOnly = options?.discoveryOnly === true
+    },
     async close() {
       target = null
       const done = new Promise<void>(resolve => gate.close(() => resolve()))
