@@ -3,7 +3,7 @@ import http, { type IncomingMessage, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import path from 'node:path'
 import type { Layout } from '../cli/layout.js'
-import { createRealUiAdapter, type UiBackendAdapter } from './adapters.js'
+import { buildProviderCatalog, createRealUiAdapter, type UiBackendAdapter } from './adapters.js'
 import { createFixtureUiAdapter } from './fixtures.js'
 import { OperationTracker } from './operations.js'
 import { checkRequestBoundary, securityHeaders, UiSecurityManager } from './security.js'
@@ -11,6 +11,7 @@ import type { ConnectionPlanRequest, ConnectionStartRequest, UiMode } from './ty
 
 const MAX_BODY_BYTES = 64 * 1024
 const SSE_HEARTBEAT_MS = 15_000
+const MAX_SSE_CLIENTS = 4
 
 const MIME_TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -72,6 +73,24 @@ async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknow
   return parsed as Record<string, unknown>
 }
 
+const PLAN_PROVIDERS = new Set(buildProviderCatalog('fixture').map(provider => provider.id))
+const PLAN_FIELDS = new Set(['provider', 'repos', 'securityMode', 'clientPreset', 'redirectUri', 'customUrl', 'proposedOrigin', 'runtime', 'localPort'])
+const CONSENT_FIELDS = new Set(['consentPublicAccess', 'consentUnsandboxed', 'confirmRebind'])
+
+function isConnectionRequest(body: Record<string, unknown>, start: boolean): body is Record<string, unknown> & ConnectionStartRequest {
+  if (Object.keys(body).some(key => !PLAN_FIELDS.has(key) && !(start && CONSENT_FIELDS.has(key)))) return false
+  if (!PLAN_PROVIDERS.has(body.provider as ConnectionPlanRequest['provider']) || typeof body.repos !== 'string' || body.repos.length > 8192) return false
+  if (body.securityMode !== undefined && body.securityMode !== 'sandboxed' && body.securityMode !== 'full-access') return false
+  if (body.runtime !== undefined && !['native', 'pi', 'codex', 'dsh'].includes(body.runtime as string)) return false
+  if (body.localPort !== undefined && (typeof body.localPort !== 'number' || !Number.isInteger(body.localPort) || body.localPort < 1024 || body.localPort > 65535)) return false
+  for (const key of ['clientPreset', 'redirectUri', 'customUrl', 'proposedOrigin']) {
+    const value = body[key]
+    if (value !== undefined && (typeof value !== 'string' || value.length > 2048 || /[\u0000-\u001f\u007f]/.test(value))) return false
+  }
+  for (const key of CONSENT_FIELDS) if (body[key] !== undefined && typeof body[key] !== 'boolean') return false
+  return true
+}
+
 function sendJson(res: ServerResponse, status: number, body: unknown, extraHeaders: Record<string, string> = {}): void {
   const payload = JSON.stringify(body)
   res.writeHead(status, securityHeaders({ 'Content-Type': 'application/json; charset=utf-8', ...extraHeaders }))
@@ -118,6 +137,7 @@ export interface StartUiServerOptions {
   adapter?: UiBackendAdapter
   staticDir?: string
   sessionTtlMs?: number
+  bootstrapTtlMs?: number
   bootstrapToken?: string
   sseHeartbeatMs?: number
 }
@@ -138,6 +158,7 @@ export async function startUiServer(options: StartUiServerOptions): Promise<Runn
   const security = new UiSecurityManager({
     sessionTtlMs: options.sessionTtlMs,
     bootstrapToken: options.bootstrapToken,
+    bootstrapTtlMs: options.bootstrapTtlMs,
   })
   const tracker = new OperationTracker()
   const staticDir = options.staticDir ?? path.join(options.layout.root, 'dist', 'web')
@@ -151,7 +172,7 @@ export async function startUiServer(options: StartUiServerOptions): Promise<Runn
     const frame = `event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`
     for (const client of sseClients) {
       if (!client.writableEnded) {
-        client.write(frame)
+        if (!client.write(frame)) client.destroy()
       }
     }
   }
@@ -168,6 +189,10 @@ export async function startUiServer(options: StartUiServerOptions): Promise<Runn
 
     const method = (req.method ?? 'GET').toUpperCase()
     const rawUrl = req.url ?? '/'
+    if (!rawUrl.startsWith('/') || rawUrl.startsWith('//') || rawUrl.includes('\\')) {
+      sendJson(res, 400, { error: 'Invalid request path.' })
+      return
+    }
     const parsedUrl = new URL(rawUrl, `http://127.0.0.1:${boundPort}`)
     const pathname = parsedUrl.pathname
 
@@ -209,7 +234,7 @@ export async function startUiServer(options: StartUiServerOptions): Promise<Runn
       return
     }
 
-    // Bootstrap endpoint: exchanges one-time token for HttpOnly session cookie + CSRF token
+    // Bootstrap endpoint: exchanges one-time token for header credentials
     if (pathname === '/api/v1/auth/bootstrap') {
       if (method !== 'POST') {
         sendJson(res, 405, { error: 'Use POST /api/v1/auth/bootstrap.' })
@@ -226,7 +251,7 @@ export async function startUiServer(options: StartUiServerOptions): Promise<Runn
       const token = typeof body.token === 'string' ? body.token : ''
       const exchanged = security.exchangeBootstrapToken(token)
       if (!exchanged) {
-        sendJson(res, 401, { error: 'Invalid or already-consumed bootstrap token.' })
+        sendJson(res, 401, { error: 'Invalid, expired, or already-consumed bootstrap token.' })
         return
       }
       sendJson(
@@ -235,15 +260,15 @@ export async function startUiServer(options: StartUiServerOptions): Promise<Runn
         {
           ok: true,
           mode,
-          csrfToken: exchanged.session.csrfToken,
-          expiresAt: new Date(exchanged.session.expiresAt).toISOString(),
+          sessionToken: exchanged.sessionId,
+          csrfToken: exchanged.csrfToken,
+          expiresAt: new Date(exchanged.expiresAt).toISOString(),
         },
-        { 'Set-Cookie': exchanged.cookieHeader },
       )
       return
     }
 
-    // All other /api/v1/* endpoints require a valid operator session cookie
+    // All other /api/v1/* endpoints require a valid operator session header
     const session = security.authenticateRequest(req)
     if (!session) {
       sendJson(res, 401, { error: 'Authentication required. Exchange the one-time unlock token via POST /api/v1/auth/bootstrap.' })
@@ -292,8 +317,7 @@ export async function startUiServer(options: StartUiServerOptions): Promise<Runn
         return
       }
       if (pathname === '/api/v1/diagnostics') {
-        const refresh = parsedUrl.searchParams.get('refresh') === '1' || parsedUrl.searchParams.get('refresh') === 'true'
-        sendJson(res, 200, await adapter.getDiagnostics({ refresh }))
+        sendJson(res, 200, await adapter.getDiagnostics())
         return
       }
       if (pathname === '/api/v1/logs') {
@@ -313,6 +337,10 @@ export async function startUiServer(options: StartUiServerOptions): Promise<Runn
         return
       }
       if (pathname === '/api/v1/events') {
+        if (sseClients.size >= MAX_SSE_CLIENTS) {
+          sendJson(res, 429, { error: 'Too many event streams.' })
+          return
+        }
         res.writeHead(
           200,
           securityHeaders({
@@ -327,10 +355,13 @@ export async function startUiServer(options: StartUiServerOptions): Promise<Runn
         }
         sseClients.add(res)
         const timer = setInterval(() => {
-          if (!res.writableEnded) res.write(': heartbeat\n\n')
+          if (!res.writableEnded && !res.write(': heartbeat\n\n')) res.destroy()
         }, heartbeatMs)
         timer.unref()
-        req.on('close', () => {
+        const expiry = setTimeout(() => res.end(), Math.max(0, session.expiresAt - Date.now()))
+        expiry.unref()
+        res.on('close', () => {
+          clearTimeout(expiry)
           clearInterval(timer)
           sseClients.delete(res)
         })
@@ -351,15 +382,18 @@ export async function startUiServer(options: StartUiServerOptions): Promise<Runn
         return
       }
 
-      if (pathname === '/api/v1/connections/plan') {
-        const plan = await adapter.planConnection(body as unknown as ConnectionPlanRequest)
-        sendJson(res, 200, plan)
-        return
-      }
-
-      if (pathname === '/api/v1/connections/start') {
-        const result = await adapter.startConnection(body as unknown as ConnectionStartRequest, tracker)
-        sendJson(res, result.status, result.body)
+      if (pathname === '/api/v1/connections/plan' || pathname === '/api/v1/connections/start') {
+        const start = pathname.endsWith('/start')
+        if (!isConnectionRequest(body, start)) {
+          sendJson(res, 400, { error: 'Invalid connection request fields.' })
+          return
+        }
+        if (start) {
+          const result = await adapter.startConnection(body, tracker)
+          sendJson(res, result.status, result.body)
+        } else {
+          sendJson(res, 200, await adapter.planConnection(body))
+        }
         return
       }
 
@@ -397,15 +431,18 @@ export async function startUiServer(options: StartUiServerOptions): Promise<Runn
   }
 
   const httpServer = http.createServer((req, res) => {
-    void handleRequest(req, res).catch((err) => {
+    void handleRequest(req, res).catch(() => {
       if (!res.headersSent) {
-        sendJson(res, 500, { error: err instanceof Error ? err.message : 'Internal server error.' })
+        sendJson(res, 500, { error: 'Local UI request failed.' })
       } else if (!res.writableEnded) {
         res.end()
       }
     })
   })
 
+  httpServer.maxConnections = 32
+  httpServer.headersTimeout = 10_000
+  httpServer.requestTimeout = 15_000
   await new Promise<void>((resolve, reject) => {
     httpServer.once('error', reject)
     httpServer.listen({ host: '127.0.0.1', port: boundPort }, () => {
@@ -431,6 +468,7 @@ export async function startUiServer(options: StartUiServerOptions): Promise<Runn
     sseClients.clear()
     await new Promise<void>((resolve) => {
       httpServer.close(() => resolve())
+      httpServer.closeAllConnections()
     })
   }
 

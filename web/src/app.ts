@@ -27,17 +27,6 @@ const NAV_ITEMS: ReadonlyArray<{ route: NavRoute; label: string }> = [
   { route: 'settings', label: 'Settings' },
 ]
 
-function extractHashToken(): string | null {
-  const raw = window.location.hash
-  if (!raw || raw.length <= 1) return null
-  const params = new URLSearchParams(raw.slice(1))
-  const token = params.get('token')
-  if (!token || !token.trim()) return null
-  // Immediately remove the one-time token from the URL bar and history.
-  window.history.replaceState(null, '', window.location.pathname + window.location.search)
-  return token.trim()
-}
-
 function buildPlanRequest(store: AppStore): ConnectionPlanRequest {
   const { wizard } = store.getState()
   const repos = wizard.wildcardMode ? '*' : wizard.repos.trim()
@@ -67,7 +56,8 @@ function pickInitialProvider(providers: ReadonlyArray<{ id: ProviderId; availabi
 export function mountApp(root: HTMLElement): void {
   const api = new ApiClient()
   const store = new AppStore()
-  let eventSource: EventSource | null = null
+  let eventSource: { close: () => void } | null = null
+  let sessionExpiry: ReturnType<typeof setTimeout> | undefined
 
   applyTheme(store.getState().theme)
 
@@ -80,6 +70,7 @@ export function mountApp(root: HTMLElement): void {
   }
 
   const handleUnauthorized = (message?: string) => {
+    clearTimeout(sessionExpiry)
     closeEvents()
     api.clearCsrfToken()
     store.setState({
@@ -174,7 +165,11 @@ export function mountApp(root: HTMLElement): void {
   const unlockWithToken = async (token: string) => {
     store.setState({ auth: 'bootstrapping', authError: null })
     try {
-      await api.bootstrap(token)
+      const session = await api.bootstrap(token)
+      clearTimeout(sessionExpiry)
+      sessionExpiry = setTimeout(() => {
+        handleUnauthorized('Session expired. Restart rcm ui to obtain a new unlock code.')
+      }, Math.max(0, Date.parse(session.expiresAt) - Date.now()))
       store.setState({ auth: 'authenticated', authError: null })
       await loadInitialData()
     } catch (err) {
@@ -185,7 +180,7 @@ export function mountApp(root: HTMLElement): void {
 
   const actions: AppActions = {
     navigate(route: NavRoute) {
-      store.setState({ route, actionError: null, stopConfirmOpen: false })
+      store.setState({ route, actionError: null, stopConfirmOpen: false, revealedSecrets: {} })
       if (route === 'connection') {
         void actions.refreshStatus()
       } else if (route === 'workspaces') {
@@ -484,7 +479,7 @@ export function mountApp(root: HTMLElement): void {
         el(
           'p',
           { className: 'page-subtitle' },
-          'Paste the one-time unlock token printed by "rcm ui" in your terminal. Required for --no-open, root, or SSH port-forwarded sessions.',
+          'Paste the one-time unlock code from your private terminal. It expires after five minutes; if used or expired, restart rcm ui.',
         ),
       ),
       state.authError ? noticeBox('danger', 'Unlock failed', state.authError) : null,
@@ -632,12 +627,7 @@ export function mountApp(root: HTMLElement): void {
   store.subscribe(render)
   render()
 
-  const hashToken = extractHashToken()
-  if (hashToken) {
-    void unlockWithToken(hashToken)
-  } else {
-    store.setState({ auth: 'locked', authError: null })
-  }
+  store.setState({ auth: 'locked', authError: null })
 }
 
 const appRoot = document.getElementById('app')

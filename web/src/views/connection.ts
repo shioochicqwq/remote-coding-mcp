@@ -180,7 +180,7 @@ function renderDiagnostics(state: AppState, actions: AppActions): HTMLElement {
     {
       type: 'button',
       className: 'btn btn-sm',
-      disabled: state.refreshingDiagnostics,
+      disabled: state.refreshingDiagnostics || state.capabilities?.operations.diagnosticsRefresh !== true,
       onClick: () => void actions.refreshDiagnostics(true),
     },
     state.refreshingDiagnostics ? 'Refreshing…' : 'Refresh',

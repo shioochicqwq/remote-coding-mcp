@@ -54,7 +54,7 @@ function rawRequest(
   })
 }
 
-async function bootstrapSession(ui: RunningUiServer): Promise<{ cookie: string; csrfToken: string }> {
+async function bootstrapSession(ui: RunningUiServer): Promise<{ sessionToken: string; csrfToken: string }> {
   const res = await rawRequest(ui.port, {
     method: 'POST',
     path: '/api/v1/auth/bootstrap',
@@ -66,15 +66,11 @@ async function bootstrapSession(ui: RunningUiServer): Promise<{ cookie: string; 
     body: JSON.stringify({ token: ui.bootstrapToken }),
   })
   assert.equal(res.status, 200, `bootstrap failed: ${res.body}`)
-  const setCookie = res.headers['set-cookie']
-  assert.ok(Array.isArray(setCookie) && setCookie.length > 0, 'expected Set-Cookie header')
-  const rawCookie = setCookie[0]!
-  assert.match(rawCookie, /HttpOnly/i)
-  assert.match(rawCookie, /SameSite=Strict/i)
-  const cookie = rawCookie.split(';')[0]!
-  const parsed = JSON.parse(res.body) as { csrfToken: string }
+  assert.equal(res.headers['set-cookie'], undefined)
+  const parsed = JSON.parse(res.body) as { sessionToken: string; csrfToken: string }
+  assert.ok(parsed.sessionToken.length >= 32)
   assert.ok(parsed.csrfToken.length >= 32)
-  return { cookie, csrfToken: parsed.csrfToken }
+  return parsed
 }
 
 async function makeTempLayout(prefix: string) {
@@ -135,7 +131,7 @@ test('unauthenticated requests to /api/v1/* return 401 and bootstrap token is on
     assert.equal(queryToken.status, 400)
 
     // First valid bootstrap succeeds
-    const { cookie } = await bootstrapSession(ui)
+    const { sessionToken } = await bootstrapSession(ui)
 
     // Replay of the same bootstrap token fails
     const replay = await rawRequest(ui.port, {
@@ -153,7 +149,7 @@ test('unauthenticated requests to /api/v1/* return 401 and bootstrap token is on
     // Authenticated GET succeeds
     const ok = await rawRequest(ui.port, {
       path: '/api/v1/status',
-      headers: { Host: `127.0.0.1:${ui.port}`, Cookie: cookie },
+      headers: { Host: `127.0.0.1:${ui.port}`, 'X-RCM-Session': sessionToken },
     })
     assert.equal(ok.status, 200)
   } finally {
@@ -162,16 +158,39 @@ test('unauthenticated requests to /api/v1/* return 401 and bootstrap token is on
   }
 })
 
+test('the bootstrap and event stream honor their separate expiry deadlines', { timeout: 5000 }, async () => {
+  const { root, layout } = await makeTempLayout('rcm-ui-expiry-')
+  const expired = await startUiServer({ layout, mode: 'fixture', bootstrapTtlMs: 0 })
+  const active = await startUiServer({ layout, mode: 'fixture', sessionTtlMs: 1000, sseHeartbeatMs: 25 })
+  try {
+    const boot = await rawRequest(expired.port, {
+      path: '/api/v1/auth/bootstrap', method: 'POST', headers: { Origin: expired.baseUrl, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: expired.bootstrapToken }),
+    })
+    assert.equal(boot.status, 401)
+    const { sessionToken } = await bootstrapSession(active)
+    const headers = { 'X-RCM-Session': sessionToken }
+    const stream = await fetch(active.baseUrl + '/api/v1/events', { headers })
+    assert.equal(stream.status, 200)
+    assert.match(await stream.text(), /event: ready/)
+    const status = await fetch(active.baseUrl + '/api/v1/status', { headers })
+    assert.equal(status.status, 401)
+  } finally {
+    await Promise.all([expired.close(), active.close()])
+    await fs.rm(root, { recursive: true, force: true })
+  }
+})
+
 test('DNS rebinding Host, cross-origin Origin, proxy headers, CSRF, and GET read-only invariants are enforced', async () => {
   const { root, layout } = await makeTempLayout('rcm-ui-sec-guards-')
   const ui = await startUiServer({ layout, mode: 'fixture' })
   try {
-    const { cookie, csrfToken } = await bootstrapSession(ui)
+    const { sessionToken, csrfToken } = await bootstrapSession(ui)
 
     // Wrong Host header (DNS rebinding) -> 403
     const badHost = await rawRequest(ui.port, {
       path: '/api/v1/status',
-      headers: { Host: `evil.attacker.test:${ui.port}`, Cookie: cookie },
+      headers: { Host: `evil.attacker.test:${ui.port}`, 'X-RCM-Session': sessionToken },
     })
     assert.equal(badHost.status, 403)
 
@@ -181,7 +200,7 @@ test('DNS rebinding Host, cross-origin Origin, proxy headers, CSRF, and GET read
       headers: {
         Host: `127.0.0.1:${ui.port}`,
         Origin: 'https://evil.attacker.test',
-        Cookie: cookie,
+        'X-RCM-Session': sessionToken,
       },
     })
     assert.equal(badOrigin.status, 403)
@@ -192,7 +211,7 @@ test('DNS rebinding Host, cross-origin Origin, proxy headers, CSRF, and GET read
       path: '/api/v1/connections/plan',
       headers: {
         Host: `127.0.0.1:${ui.port}`,
-        Cookie: cookie,
+        'X-RCM-Session': sessionToken,
         'X-RCM-CSRF': csrfToken,
         'Content-Type': 'application/json',
       },
@@ -211,7 +230,7 @@ test('DNS rebinding Host, cross-origin Origin, proxy headers, CSRF, and GET read
         path: '/api/v1/status',
         headers: {
           Host: `127.0.0.1:${ui.port}`,
-          Cookie: cookie,
+          'X-RCM-Session': sessionToken,
           [headerName]: headerValue,
         },
       })
@@ -225,7 +244,7 @@ test('DNS rebinding Host, cross-origin Origin, proxy headers, CSRF, and GET read
       headers: {
         Host: `127.0.0.1:${ui.port}`,
         Origin: `http://127.0.0.1:${ui.port}`,
-        Cookie: cookie,
+        'X-RCM-Session': sessionToken,
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({ provider: 'auto', repos: 'octocat/hello-world' }),
@@ -239,7 +258,7 @@ test('DNS rebinding Host, cross-origin Origin, proxy headers, CSRF, and GET read
       headers: {
         Host: `127.0.0.1:${ui.port}`,
         Origin: `http://127.0.0.1:${ui.port}`,
-        Cookie: cookie,
+        'X-RCM-Session': sessionToken,
         'X-RCM-CSRF': 'forged-csrf-token',
         'Content-Type': 'application/json',
       },
@@ -258,7 +277,7 @@ test('DNS rebinding Host, cross-origin Origin, proxy headers, CSRF, and GET read
       const getMut = await rawRequest(ui.port, {
         method: 'GET',
         path: mutatingPath,
-        headers: { Host: `127.0.0.1:${ui.port}`, Cookie: cookie },
+        headers: { Host: `127.0.0.1:${ui.port}`, 'X-RCM-Session': sessionToken },
       })
       assert.equal(getMut.status, 405, `expected 405 on GET ${mutatingPath}`)
     }
@@ -285,7 +304,7 @@ test('DNS rebinding Host, cross-origin Origin, proxy headers, CSRF, and GET read
   }
 })
 
-test('no credentials, secrets, or token hashes leak in status/clients/diagnostics/logs; reveal requires auth+CSRF and sets no-store', async () => {
+test('real mode does not serialize credentials, run diagnostics, forward logs, or reveal secrets', async () => {
   const { root, layout } = await makeTempLayout('rcm-ui-sec-redact-')
   await fs.mkdir(layout.etc, { recursive: true, mode: 0o700 })
   await fs.mkdir(layout.clientsDir, { recursive: true, mode: 0o700 })
@@ -322,32 +341,17 @@ test('no credentials, secrets, or token hashes leak in status/clients/diagnostic
 
   const adapter = createRealUiAdapter(layout, {
     fetchHealthFn: async () => ({ health: null, status: null, error: 'offline', rawBody: '' }),
-    runDoctorFn: async () => ({
-      ok: true,
-      version: '0.5.0',
-      checks: [
-        {
-          id: 'github',
-          title: 'GitHub token',
-          status: 'PASS',
-          detail: `Loaded token ${secretGithubToken} from ${layout.githubTokenFile}`,
-        },
-      ],
-    }),
-    journalTailFn: async () => ({
-      text: `2026-12-03T01:00:00Z rcm[1]: Authorization: Bearer ${clientSecret}\n2026-12-03T01:00:01Z rcm[1]: GITHUB_TOKEN=${secretGithubToken}`,
-      error: null,
-    }),
+
   })
 
   const ui = await startUiServer({ layout, adapter })
   try {
-    const { cookie, csrfToken } = await bootstrapSession(ui)
+    const { sessionToken, csrfToken } = await bootstrapSession(ui)
 
     for (const route of ['/api/v1/status', '/api/v1/clients', '/api/v1/diagnostics', '/api/v1/logs']) {
       const res = await rawRequest(ui.port, {
         path: route,
-        headers: { Host: `127.0.0.1:${ui.port}`, Cookie: cookie },
+        headers: { Host: `127.0.0.1:${ui.port}`, 'X-RCM-Session': sessionToken },
       })
       assert.equal(res.status, 200, `failed GET ${route}: ${res.body}`)
       assert.equal(res.body.includes(secretGithubToken), false, `${route} leaked GitHub token`)
@@ -363,31 +367,28 @@ test('no credentials, secrets, or token hashes leak in status/clients/diagnostic
       headers: {
         Host: `127.0.0.1:${ui.port}`,
         Origin: `http://127.0.0.1:${ui.port}`,
-        Cookie: cookie,
+        'X-RCM-Session': sessionToken,
       },
       body: '{}',
     })
     assert.equal(revealNoCsrf.status, 403)
 
-    // Reveal with auth + CSRF succeeds and sets Cache-Control: no-store
+    // Reveal with auth + CSRF is disabled in real mode
     const revealOk = await rawRequest(ui.port, {
       method: 'POST',
       path: `/api/v1/clients/${clientId}/reveal`,
       headers: {
         Host: `127.0.0.1:${ui.port}`,
         Origin: `http://127.0.0.1:${ui.port}`,
-        Cookie: cookie,
+        'X-RCM-Session': sessionToken,
         'X-RCM-CSRF': csrfToken,
         'Content-Type': 'application/json',
       },
       body: '{}',
     })
-    assert.equal(revealOk.status, 200)
+    assert.equal(revealOk.status, 501)
     assert.equal(revealOk.headers['cache-control'], 'no-store')
-    const revealed = JSON.parse(revealOk.body) as { clientId: string; clientSecret: string; demo: boolean }
-    assert.equal(revealed.clientId, clientId)
-    assert.equal(revealed.clientSecret, clientSecret)
-    assert.equal(revealed.demo, false)
+    assert.equal(revealOk.body.includes(clientSecret), false)
   } finally {
     await ui.close()
     await fs.rm(root, { recursive: true, force: true })
@@ -398,10 +399,10 @@ test('fixture mode reveal returns labeled demo secret only on authenticated CSRF
   const { root, layout } = await makeTempLayout('rcm-ui-sec-fixture-reveal-')
   const ui = await startUiServer({ layout, mode: 'fixture' })
   try {
-    const { cookie, csrfToken } = await bootstrapSession(ui)
+    const { sessionToken, csrfToken } = await bootstrapSession(ui)
     const clientsRes = await rawRequest(ui.port, {
       path: '/api/v1/clients',
-      headers: { Host: `127.0.0.1:${ui.port}`, Cookie: cookie },
+      headers: { Host: `127.0.0.1:${ui.port}`, 'X-RCM-Session': sessionToken },
     })
     assert.equal(clientsRes.status, 200)
     assert.equal(clientsRes.body.includes(FIXTURE_CLIENT_SECRET), false, 'GET /api/v1/clients must never include secret')
@@ -412,7 +413,7 @@ test('fixture mode reveal returns labeled demo secret only on authenticated CSRF
       headers: {
         Host: `127.0.0.1:${ui.port}`,
         Origin: `http://127.0.0.1:${ui.port}`,
-        Cookie: cookie,
+        'X-RCM-Session': sessionToken,
         'X-RCM-CSRF': csrfToken,
         'Content-Type': 'application/json',
       },

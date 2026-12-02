@@ -1,6 +1,6 @@
 /**
  * Typed HTTP + SSE client for the local loopback RCM WebUI control plane.
- * CSRF token is kept strictly in JS memory (never localStorage or sessionStorage).
+ * Session and CSRF tokens are kept strictly in JS memory (never localStorage or sessionStorage).
  */
 
 export type UiMode = 'real' | 'fixture'
@@ -304,6 +304,7 @@ export interface RevealSecretResponse {
 export interface BootstrapResponse {
   ok: boolean
   mode: UiMode
+  sessionToken: string
   csrfToken: string
   expiresAt: string
 }
@@ -324,6 +325,7 @@ export class ApiError extends Error {
 
 export class ApiClient {
   private csrfToken: string | null = null
+  private sessionToken: string | null = null
 
   hasCsrfToken(): boolean {
     return this.csrfToken !== null
@@ -331,12 +333,15 @@ export class ApiClient {
 
   clearCsrfToken(): void {
     this.csrfToken = null
+    this.sessionToken = null
   }
 
   async bootstrap(token: string): Promise<BootstrapResponse> {
     const res = await fetch('/api/v1/auth/bootstrap', {
       method: 'POST',
-      credentials: 'same-origin',
+      credentials: 'omit',
+      mode: 'same-origin',
+      redirect: 'error',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ token: token.trim() }),
     })
@@ -346,13 +351,21 @@ export class ApiClient {
     }
     const payload = data as BootstrapResponse
     this.csrfToken = payload.csrfToken
+    this.sessionToken = payload.sessionToken
     return payload
+  }
+
+  private sessionHeaders(): Record<string, string> {
+    return this.sessionToken ? { 'X-RCM-Session': this.sessionToken } : {}
   }
 
   async get<T>(path: string): Promise<T> {
     const res = await fetch(path, {
       method: 'GET',
-      credentials: 'same-origin',
+      headers: this.sessionHeaders(),
+      credentials: 'omit',
+      mode: 'same-origin',
+      redirect: 'error',
       cache: 'no-store',
     })
     const data = await this.parseBody(res)
@@ -365,13 +378,16 @@ export class ApiClient {
   async post<T>(path: string, body: unknown = {}): Promise<T> {
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
+      ...this.sessionHeaders(),
     }
     if (this.csrfToken) {
       headers['X-RCM-CSRF'] = this.csrfToken
     }
     const res = await fetch(path, {
       method: 'POST',
-      credentials: 'same-origin',
+      credentials: 'omit',
+      mode: 'same-origin',
+      redirect: 'error',
       cache: 'no-store',
       headers,
       body: JSON.stringify(body),
@@ -391,8 +407,8 @@ export class ApiClient {
     return this.get<StatusDto>('/api/v1/status')
   }
 
-  getDiagnostics(refresh = false): Promise<DiagnosticsDto> {
-    return this.get<DiagnosticsDto>(refresh ? '/api/v1/diagnostics?refresh=1' : '/api/v1/diagnostics')
+  getDiagnostics(_refresh = false): Promise<DiagnosticsDto> {
+    return this.get<DiagnosticsDto>('/api/v1/diagnostics')
   }
 
   getWorkspaces(): Promise<WorkspacesDto> {
@@ -435,23 +451,40 @@ export class ApiClient {
     onOpen?: () => void
     onError?: () => void
     onOperation: (payload: OperationDto) => void
-  }): EventSource {
-    const source = new EventSource('/api/v1/events', { withCredentials: true })
-    source.addEventListener('ready', () => {
-      handlers.onOpen?.()
-    })
-    source.addEventListener('operation', (evt) => {
+  }): { close: () => void } {
+    const controller = new AbortController()
+    const consume = async () => {
+      const res = await fetch('/api/v1/events', {
+        headers: this.sessionHeaders(), credentials: 'omit', mode: 'same-origin', redirect: 'error',
+        cache: 'no-store', signal: controller.signal,
+      })
+      if (!res.ok || !res.body || !res.headers.get('content-type')?.startsWith('text/event-stream')) throw new Error('Event stream unavailable')
+      const decoder = new TextDecoder()
+      const reader = res.body.getReader()
+      let pending = ''
       try {
-        const parsed = JSON.parse((evt as MessageEvent<string>).data) as OperationDto
-        handlers.onOperation(parsed)
-      } catch {
-        // Ignore malformed frame
+        for (;;) {
+          const { done, value } = await reader.read()
+          if (done) break
+          pending += decoder.decode(value, { stream: true })
+          let boundary: number
+          while ((boundary = pending.indexOf('\n\n')) >= 0) {
+            const frame = pending.slice(0, boundary)
+            pending = pending.slice(boundary + 2)
+            if (frame.startsWith('event: ready\n')) handlers.onOpen?.()
+            if (frame.startsWith('event: operation\ndata: ')) {
+              handlers.onOperation(JSON.parse(frame.slice('event: operation\ndata: '.length)) as OperationDto)
+            }
+          }
+          if (pending.length > 128 * 1024) throw new Error('Event frame too large')
+        }
+      } finally {
+        await reader.cancel().catch(() => {})
+        reader.releaseLock()
       }
-    })
-    source.onerror = () => {
-      handlers.onError?.()
     }
-    return source
+    void consume().catch(() => {}).finally(() => { if (!controller.signal.aborted) handlers.onError?.() })
+    return { close: () => controller.abort() }
   }
 
   private async parseBody(res: Response): Promise<unknown> {

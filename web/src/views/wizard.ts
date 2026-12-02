@@ -500,8 +500,9 @@ function renderStep4PrepareStart(state: AppState, actions: AppActions): HTMLElem
 
   const needsUnsandboxedConsent = plan?.securityMode === 'full-access'
   const needsRebindConsent = Boolean(plan?.rebind.requiresExplicitRebind)
+  const managesConnection = state.capabilities?.operations.start === true
   const canStart =
-    Boolean(plan?.valid) &&
+    managesConnection && Boolean(plan?.valid) &&
     wiz.consentPublicAccess &&
     (!needsUnsandboxedConsent || wiz.consentUnsandboxed) &&
     (!needsRebindConsent || wiz.confirmRebind) &&
@@ -622,6 +623,7 @@ function renderStep4PrepareStart(state: AppState, actions: AppActions): HTMLElem
             : null,
         )
       : null,
+    !managesConnection ? noticeBox('info', 'Live start is unavailable', 'Use the CLI to manage your connection; the WebUI only previews this plan.') : null,
     wiz.startError ? noticeBox('danger', 'Start failed', wiz.startError) : null,
     el(
       'div',
@@ -683,7 +685,7 @@ function renderStep4PrepareStart(state: AppState, actions: AppActions): HTMLElem
       ? el(
           'div',
           { className: 'form-group' },
-          el('div', { className: 'form-label' }, 'CLI Equivalents'),
+          el('div', { className: 'form-label' }, 'CLI References'),
           ...plan.cliCommands.map((cmd) => codeRow(cmd)),
         )
       : null,
@@ -949,7 +951,7 @@ function renderStep6Done(state: AppState, actions: AppActions): HTMLElement {
       el('dt', null, 'Security Mode'),
       el('dd', null, badge(status?.securityMode === 'full-access' ? 'Full Access' : status?.securityMode === 'sandboxed' ? 'Sandboxed' : 'Unknown', status?.securityMode === 'full-access' ? 'danger' : 'info')),
     ),
-    el('h3', { className: 'section-title' }, 'CLI Equivalents'),
+    el('h3', { className: 'section-title' }, 'CLI References'),
     codeRow('rcm status'),
     codeRow('rcm connect'),
     codeRow('rcm doctor'),

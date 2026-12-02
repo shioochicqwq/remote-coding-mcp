@@ -308,19 +308,19 @@ export function createFixtureUiAdapter(options: FixtureAdapterOptions = {}): UiB
       if (!plan.valid) {
         return { status: 400, body: { error: plan.errors[0] ?? 'Invalid connection plan.', errors: plan.errors, plan } }
       }
-      if (!req.consentPublicAccess) {
+      if (req.consentPublicAccess !== true) {
         return {
           status: 400,
           body: { error: 'Explicit consent for public endpoint access is required (consentPublicAccess: true).', code: 'consent_required' },
         }
       }
-      if (plan.securityMode === 'full-access' && !req.consentUnsandboxed) {
+      if (plan.securityMode === 'full-access' && req.consentUnsandboxed !== true) {
         return {
           status: 400,
           body: { error: 'Explicit consent for unsandboxed full-access execution is required (consentUnsandboxed: true).', code: 'consent_required' },
         }
       }
-      if (plan.rebind.requiresExplicitRebind && !req.confirmRebind) {
+      if (plan.rebind.requiresExplicitRebind && req.confirmRebind !== true) {
         return {
           status: 400,
           body: { error: 'Origin changed; explicit rebind confirmation is required (confirmRebind: true).', code: 'rebind_confirmation_required' },
@@ -335,20 +335,13 @@ export function createFixtureUiAdapter(options: FixtureAdapterOptions = {}): UiB
         message: `[fixture] Validating ${plan.provider.name} configuration`,
       })
 
-      state.localService = 'starting'
-      state.tunnel = 'allocating'
-      state.repos = [...plan.normalizedRepos]
-      state.securityMode = plan.securityMode
-
       // Bounded, cancellable simulated progression — zero host side effects.
       void (async () => {
         if (!(await waitWithAbort(stepDelayMs, handle.signal))) return
         if (!tracker.recordEvent(handle.operation.id, handle.generation, 'local-service', '[fixture] Local MCP service healthy on 127.0.0.1:3101')) return
-        state.localService = 'running'
 
         if (!(await waitWithAbort(stepDelayMs, handle.signal))) return
         if (!tracker.recordEvent(handle.operation.id, handle.generation, 'allocating-tunnel', `[fixture] Allocating ${plan.provider.name} endpoint`)) return
-        state.tunnel = 'verifying'
 
         if (!(await waitWithAbort(stepDelayMs, handle.signal))) return
         const simulatedOrigin =
@@ -359,6 +352,10 @@ export function createFixtureUiAdapter(options: FixtureAdapterOptions = {}): UiB
         if (!tracker.recordEvent(handle.operation.id, handle.generation, 'verifying-endpoint', `[fixture] Verified OAuth discovery at ${simulatedOrigin}`)) return
 
         if (!(await waitWithAbort(stepDelayMs, handle.signal))) return
+        // Commit the fixture snapshot only after the last cancellable stage.
+        state.localService = 'running'
+        state.repos = [...plan.normalizedRepos]
+        state.securityMode = plan.securityMode
         state.tunnel = 'ready'
         state.endpointUrl = simulatedOrigin
         state.provider = plan.provider.id

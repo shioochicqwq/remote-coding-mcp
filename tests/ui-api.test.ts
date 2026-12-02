@@ -54,7 +54,7 @@ function apiRequest(
   })
 }
 
-async function authenticate(ui: RunningUiServer): Promise<{ cookie: string; csrfToken: string }> {
+async function authenticate(ui: RunningUiServer): Promise<{ sessionToken: string; csrfToken: string }> {
   const res = await apiRequest(ui.port, {
     method: 'POST',
     path: '/api/v1/auth/bootstrap',
@@ -62,9 +62,9 @@ async function authenticate(ui: RunningUiServer): Promise<{ cookie: string; csrf
     body: { token: ui.bootstrapToken },
   })
   assert.equal(res.status, 200)
-  const cookie = res.headers['set-cookie']![0]!.split(';')[0]!
-  const { csrfToken } = JSON.parse(res.body) as { csrfToken: string }
-  return { cookie, csrfToken }
+  assert.equal(res.headers['set-cookie'], undefined)
+  const { sessionToken, csrfToken } = JSON.parse(res.body) as { sessionToken: string; csrfToken: string }
+  return { sessionToken, csrfToken }
 }
 
 async function makeTempLayout(prefix: string) {
@@ -181,14 +181,14 @@ test('connections/plan enforces same-origin rebind rule, changed temporary host 
   const { root, layout } = await makeTempLayout('rcm-ui-api-plan-')
   const ui = await startUiServer({ layout, mode: 'fixture' })
   try {
-    const { cookie, csrfToken } = await authenticate(ui)
+    const { sessionToken, csrfToken } = await authenticate(ui)
     const postPlan = async (body: Record<string, unknown>) => {
       const res = await apiRequest(ui.port, {
         method: 'POST',
         path: '/api/v1/connections/plan',
         headers: {
           Origin: `http://127.0.0.1:${ui.port}`,
-          Cookie: cookie,
+          'X-RCM-Session': sessionToken,
           'X-RCM-CSRF': csrfToken,
         },
         body,
@@ -251,11 +251,11 @@ test('platform feature gating blocks Windows native OAuth and requires consent f
   })
   const ui = await startUiServer({ layout, adapter: winAdapter })
   try {
-    const { cookie, csrfToken } = await authenticate(ui)
+    const { sessionToken, csrfToken } = await authenticate(ui)
 
     const capsRes = await apiRequest(ui.port, {
       path: '/api/v1/capabilities',
-      headers: { Cookie: cookie },
+      headers: { 'X-RCM-Session': sessionToken },
     })
     assert.equal(capsRes.status, 200)
     const caps = JSON.parse(capsRes.body) as CapabilitiesDto
@@ -267,7 +267,7 @@ test('platform feature gating blocks Windows native OAuth and requires consent f
       path: '/api/v1/connections/plan',
       headers: {
         Origin: `http://127.0.0.1:${ui.port}`,
-        Cookie: cookie,
+        'X-RCM-Session': sessionToken,
         'X-RCM-CSRF': csrfToken,
       },
       body: { provider: 'custom', customUrl: 'https://win.example.test', repos: 'octocat/hello-world' },
@@ -281,7 +281,7 @@ test('platform feature gating blocks Windows native OAuth and requires consent f
   }
 })
 
-test('real mode returns honest 501 unavailable for pending PR #23 start/stop (never fakes green)', async () => {
+test('real mode reports unavailable status for live start/stop', async () => {
   const { root, layout } = await makeTempLayout('rcm-ui-api-real501-')
   const realAdapter = createRealUiAdapter(layout, {
     platform: 'linux',
@@ -289,7 +289,7 @@ test('real mode returns honest 501 unavailable for pending PR #23 start/stop (ne
   })
   const ui = await startUiServer({ layout, adapter: realAdapter })
   try {
-    const { cookie, csrfToken } = await authenticate(ui)
+    const { sessionToken, csrfToken } = await authenticate(ui)
 
     // Missing unsandboxed consent -> 400
     const noConsent = await apiRequest(ui.port, {
@@ -297,7 +297,7 @@ test('real mode returns honest 501 unavailable for pending PR #23 start/stop (ne
       path: '/api/v1/connections/start',
       headers: {
         Origin: `http://127.0.0.1:${ui.port}`,
-        Cookie: cookie,
+        'X-RCM-Session': sessionToken,
         'X-RCM-CSRF': csrfToken,
       },
       body: {
@@ -316,7 +316,7 @@ test('real mode returns honest 501 unavailable for pending PR #23 start/stop (ne
       path: '/api/v1/connections/start',
       headers: {
         Origin: `http://127.0.0.1:${ui.port}`,
-        Cookie: cookie,
+        'X-RCM-Session': sessionToken,
         'X-RCM-CSRF': csrfToken,
       },
       body: {
@@ -334,7 +334,7 @@ test('real mode returns honest 501 unavailable for pending PR #23 start/stop (ne
       path: '/api/v1/connections/stop',
       headers: {
         Origin: `http://127.0.0.1:${ui.port}`,
-        Cookie: cookie,
+        'X-RCM-Session': sessionToken,
         'X-RCM-CSRF': csrfToken,
       },
       body: { confirm: true },
@@ -351,7 +351,7 @@ test('fixture mode runs cancellable simulated start/stop with SSE events and zer
   const adapter = createFixtureUiAdapter({ platform: 'linux', stepDelayMs: 30 })
   const ui = await startUiServer({ layout, adapter, sseHeartbeatMs: 500 })
   try {
-    const { cookie, csrfToken } = await authenticate(ui)
+    const { sessionToken, csrfToken } = await authenticate(ui)
 
     // Open SSE stream briefly to verify event delivery
     const sseReceived = new Promise<string>((resolve, reject) => {
@@ -360,7 +360,7 @@ test('fixture mode runs cancellable simulated start/stop with SSE events and zer
           host: '127.0.0.1',
           port: ui.port,
           path: '/api/v1/events',
-          headers: { Host: `127.0.0.1:${ui.port}`, Cookie: cookie },
+          headers: { Host: `127.0.0.1:${ui.port}`, 'X-RCM-Session': sessionToken },
         },
         (res) => {
           assert.equal(res.statusCode, 200)
@@ -383,13 +383,22 @@ test('fixture mode runs cancellable simulated start/stop with SSE events and zer
     const sseChunk = await sseReceived
     assert.match(sseChunk, /event: ready/)
 
+    const before = await apiRequest(ui.port, { path: '/api/v1/status', headers: { 'X-RCM-Session': sessionToken } })
+    const invalid = await apiRequest(ui.port, {
+      method: 'POST', path: '/api/v1/connections/start',
+      headers: { Origin: ui.baseUrl, 'X-RCM-Session': sessionToken, 'X-RCM-CSRF': csrfToken },
+      body: { provider: 'auto', repos: 'octocat/hello-world', consentPublicAccess: 'yes', localPort: 70000 },
+    })
+    assert.equal(invalid.status, 400)
+    assert.ok(!ui.tracker.getCurrent())
+
     // Start simulated fixture operation and cancel it
     const startRes = await apiRequest(ui.port, {
       method: 'POST',
       path: '/api/v1/connections/start',
       headers: {
         Origin: `http://127.0.0.1:${ui.port}`,
-        Cookie: cookie,
+        'X-RCM-Session': sessionToken,
         'X-RCM-CSRF': csrfToken,
       },
       body: {
@@ -409,7 +418,7 @@ test('fixture mode runs cancellable simulated start/stop with SSE events and zer
       path: `/api/v1/operations/${started.operation.id}/cancel`,
       headers: {
         Origin: `http://127.0.0.1:${ui.port}`,
-        Cookie: cookie,
+        'X-RCM-Session': sessionToken,
         'X-RCM-CSRF': csrfToken,
       },
       body: {},
@@ -417,6 +426,11 @@ test('fixture mode runs cancellable simulated start/stop with SSE events and zer
     assert.equal(cancelRes.status, 200)
     const cancelled = JSON.parse(cancelRes.body) as OperationDto
     assert.equal(cancelled.operation.status, 'cancelled')
+
+    const after = await apiRequest(ui.port, { path: '/api/v1/status', headers: { 'X-RCM-Session': sessionToken } })
+    const beforeSnapshot = JSON.parse(before.body)
+    const afterSnapshot = JSON.parse(after.body)
+    for (const key of ['localService', 'tunnel', 'repoPolicy', 'securityMode']) assert.deepEqual(afterSnapshot[key], beforeSnapshot[key])
 
     // Zero host side effects: nothing created in layout etc/var
     const entries = await fs.readdir(root)
@@ -433,23 +447,21 @@ test('CLI rcm ui startup plan respects root / --no-open / non-root interactive r
   assert.equal(validateUiPort(8787), 8787)
   assert.throws(() => validateUiPort(80), /1024/)
 
-  // Non-root interactive: opens browser with #token fragment, does NOT print token in URL
+  // Browser launch is tokenless and optional.
   const interactive = planUiStartup({
     port: 4321,
-    bootstrapToken: 'secret-tok',
     mode: 'real',
     noOpen: false,
     runningAsRoot: false,
     isInteractive: true,
   })
-  assert.equal(interactive.shouldOpenBrowser, true)
-  assert.equal(interactive.browserUrl, 'http://127.0.0.1:4321/#token=secret-tok')
+  assert.equal(interactive.shouldOpenBrowser, process.platform !== 'win32')
+  assert.equal(interactive.browserUrl, process.platform === 'win32' ? null : 'http://127.0.0.1:4321/')
   assert.equal(interactive.lines.join('\n').includes('secret-tok'), false)
 
-  // Root mode: NEVER opens browser, prints URL without token and prints token separately + SSH hint
+  // The startup plan never emits a secret; the CLI rejects root.
   const rootPlan = planUiStartup({
     port: 4321,
-    bootstrapToken: 'secret-tok',
     mode: 'real',
     noOpen: false,
     runningAsRoot: true,
@@ -458,13 +470,10 @@ test('CLI rcm ui startup plan respects root / --no-open / non-root interactive r
   assert.equal(rootPlan.shouldOpenBrowser, false)
   assert.equal(rootPlan.browserUrl, null)
   assert.ok(rootPlan.lines.includes('URL: http://127.0.0.1:4321/'))
-  assert.ok(rootPlan.lines.some((l) => l.includes('One-time unlock token: secret-tok')))
-  assert.ok(rootPlan.lines.some((l) => l.includes('ssh -L 4321:127.0.0.1:4321')))
 
   // --no-open mode: NEVER opens browser
   const noOpenPlan = planUiStartup({
     port: 4321,
-    bootstrapToken: 'secret-tok',
     mode: 'fixture',
     noOpen: true,
     runningAsRoot: false,

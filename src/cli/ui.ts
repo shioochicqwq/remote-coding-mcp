@@ -8,11 +8,12 @@ export function uiHelp(): string {
   return [
     'Usage: rcm ui [--port N] [--no-open] [--fixture] [--prefix DIR] [--etc DIR] [--var DIR]',
     '',
-    'Start the local-only management WebUI on 127.0.0.1 (never exposed publicly).',
+    'Start the local-only management WebUI on 127.0.0.1 from a private interactive terminal.',
+    'Enter the one-time terminal code in the page within 5 minutes. Restart to unlock again.',
     '',
     'Options:',
     '  --port N      bind to a specific loopback port (1024-65535; default: random free port)',
-    '  --no-open     do not launch a browser; print URL, one-time unlock token, and SSH hint',
+    '  --no-open     do not launch a browser; open the tokenless URL manually',
     '  --fixture     run in isolated demo fixture mode (zero host side effects)',
     '  --help        show this help message',
   ].join('\n')
@@ -36,81 +37,46 @@ export interface UiStartupPlan {
   lines: string[]
 }
 
-/**
- * Pure presentation and browser-launch decision logic for `rcm ui`.
- * Guarantees:
- * - Never opens a browser when running as root or when `--no-open` is passed.
- * - Never prints the bootstrap token inside the URL on stdout.
- * - Uses URL fragment (`#token=...`) only for direct non-root browser launch, never query strings.
- */
+/** Startup output and browser argv are always tokenless. */
 export function planUiStartup(options: {
   port: number
-  bootstrapToken: string
   mode: 'real' | 'fixture'
   noOpen: boolean
   runningAsRoot: boolean
   isInteractive?: boolean
 }): UiStartupPlan {
   const displayUrl = `http://127.0.0.1:${options.port}/`
-  const interactive = options.isInteractive ?? Boolean(process.stdout.isTTY)
-  const shouldOpenBrowser = !options.noOpen && !options.runningAsRoot && interactive
-  const modeLabel = options.mode === 'fixture' ? ' [FIXTURE DEMO MODE — host side effects disabled]' : ''
-
-  if (shouldOpenBrowser) {
-    return {
-      shouldOpenBrowser: true,
-      browserUrl: `${displayUrl}#token=${encodeURIComponent(options.bootstrapToken)}`,
-      displayUrl,
-      lines: [
-        `Remote Coding MCP — Local Management UI${modeLabel}`,
-        `URL: ${displayUrl}`,
-        'Opening your browser with a one-time unlock fragment (not logged).',
-        'Press Ctrl+C to stop the local UI controller.',
-      ],
-    }
-  }
-
-  const lines = [
-    `Remote Coding MCP — Local Management UI${modeLabel}`,
-    `URL: ${displayUrl}`,
-    `One-time unlock token: ${options.bootstrapToken}`,
-    `SSH port-forwarding hint: ssh -L ${options.port}:127.0.0.1:${options.port} <user>@<host>`,
-  ]
-  if (options.runningAsRoot) {
-    lines.push('Browser auto-open is disabled when running as root; open the URL manually and enter the unlock token.')
-  }
-  lines.push('Press Ctrl+C to stop the local UI controller.')
-
+  const shouldOpenBrowser = !options.noOpen && !options.runningAsRoot &&
+    (options.isInteractive ?? Boolean(process.stdin.isTTY && process.stdout.isTTY && process.stderr.isTTY)) && process.platform !== 'win32'
   return {
-    shouldOpenBrowser: false,
-    browserUrl: null,
+    shouldOpenBrowser,
+    browserUrl: shouldOpenBrowser ? displayUrl : null,
     displayUrl,
-    lines,
+    lines: [
+      `Remote Coding MCP — Local Management UI${options.mode === 'fixture' ? ' [FIXTURE DEMO MODE — host side effects disabled]' : ' [read-only]'}`,
+      `URL: ${displayUrl}`,
+      'Enter the one-time unlock code from this private terminal; it expires in 5 minutes.',
+      'Press Ctrl+C to stop the local UI controller.',
+    ],
   }
 }
 
-export function launchBrowser(url: string, platform: NodeJS.Platform = process.platform): boolean {
+export function launchBrowser(url: string, platform: NodeJS.Platform = process.platform): void {
+  // No shell, no token, no inherited API credentials. On Windows leave the
+  // browser launch to the user rather than going through cmd.exe.
+  if (!/^http:\/\/127\.0\.0\.1:[0-9]{1,5}\/$/.test(url) || platform === 'win32') return
+  const cmd = platform === 'darwin' ? '/usr/bin/open' : '/usr/bin/xdg-open'
+  const env: NodeJS.ProcessEnv = {}
+  for (const key of ['HOME', 'PATH', 'LANG', 'DISPLAY', 'WAYLAND_DISPLAY', 'XDG_RUNTIME_DIR', 'XAUTHORITY', 'DBUS_SESSION_BUS_ADDRESS', 'XDG_CURRENT_DESKTOP']) {
+    if (process.env[key]) env[key] = process.env[key]
+  }
   try {
-    let command: string
-    let args: string[]
-    if (platform === 'darwin') {
-      command = 'open'
-      args = [url]
-    } else if (platform === 'win32') {
-      command = 'cmd'
-      args = ['/c', 'start', '', url]
-    } else {
-      command = 'xdg-open'
-      args = [url]
-    }
-    const child = spawn(command, args, {
-      detached: true,
-      stdio: 'ignore',
-    })
+    const child = spawn(cmd, [url], { env, detached: true, stdio: 'ignore' })
+    child.on('error', () => process.stderr.write('Could not open a browser. Open the displayed URL manually.\n'))
+    child.on('exit', code => { if (code) process.stderr.write('Open the displayed URL manually.\n') })
     child.unref()
-    return true
   } catch {
-    return false
+    process.stderr.write('Open the displayed URL manually.\n')
   }
 }
 
@@ -128,6 +94,8 @@ export async function runUi(argv: readonly string[]): Promise<number> {
   }
   if (parsed.positional.length > 0) unknownPositionals('ui', parsed.positional)
 
+  if (!process.stdin.isTTY || !process.stdout.isTTY || !process.stderr.isTTY) throw new CliError('rcm ui requires a private interactive terminal for the one-time unlock code.')
+  if (isRoot()) throw new CliError('Run rcm ui without sudo as an unprivileged user.')
   const layout = layoutFromFlags(parsed.flags)
   const port = validateUiPort(numberFlag(parsed.flags, 'port'))
   const noOpen = booleanFlag(parsed.flags, 'no-open')
@@ -136,7 +104,6 @@ export async function runUi(argv: readonly string[]): Promise<number> {
   const server = await startUiServer({ layout, port, mode })
   const startup = planUiStartup({
     port: server.port,
-    bootstrapToken: server.bootstrapToken,
     mode: server.mode,
     noOpen,
     runningAsRoot: isRoot(),
@@ -146,13 +113,8 @@ export async function runUi(argv: readonly string[]): Promise<number> {
     console.log(line)
   }
 
-  if (startup.shouldOpenBrowser && startup.browserUrl) {
-    const opened = launchBrowser(startup.browserUrl)
-    if (!opened) {
-      console.log(`Could not launch a browser automatically. Enter this one-time unlock token at ${startup.displayUrl}:`)
-      console.log(`One-time unlock token: ${server.bootstrapToken}`)
-    }
-  }
+  process.stderr.write(`One-time unlock code: ${server.bootstrapToken}\n`)
+  if (startup.browserUrl) launchBrowser(startup.browserUrl)
 
   await new Promise<void>((resolve) => {
     const shutdown = () => {

@@ -15,16 +15,9 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = path.resolve(__dirname, '..', '..')
 const DIST_WEB = path.join(REPO_ROOT, 'dist', 'web')
 
-function extractSessionCookie(setCookieHeader: string | null): string {
-  assert.ok(setCookieHeader, 'Expected Set-Cookie header from bootstrap')
-  const pair = setCookieHeader.split(';')[0]
-  assert.ok(pair && pair.includes('='), 'Expected valid cookie pair')
-  return pair
-}
-
 async function readSseUntil(
   baseUrl: string,
-  cookie: string,
+  sessionToken: string,
   predicate: (raw: string) => boolean,
   timeoutMs = 5000,
 ): Promise<string> {
@@ -33,7 +26,7 @@ async function readSseUntil(
       `${baseUrl}/api/v1/events`,
       {
         method: 'GET',
-        headers: { Cookie: cookie },
+        headers: { 'X-RCM-Session': sessionToken },
       },
       (res) => {
         if (res.statusCode !== 200) {
@@ -206,21 +199,22 @@ describe('UI server static asset serving & end-to-end fixture flow', () => {
       body: JSON.stringify({ token: server.bootstrapToken }),
     })
     assert.equal(bootRes.status, 200)
-    const cookie = extractSessionCookie(bootRes.headers.get('set-cookie'))
-    const bootData = (await bootRes.json()) as { ok: boolean; mode: string; csrfToken: string }
+    assert.equal(bootRes.headers.get('set-cookie'), null)
+    const bootData = (await bootRes.json()) as { ok: boolean; mode: string; csrfToken: string; sessionToken: string }
+    const { sessionToken } = bootData
     assert.equal(bootData.ok, true)
     assert.equal(bootData.mode, 'fixture')
     assert.ok(bootData.csrfToken.length >= 20)
 
     const authHeaders = {
-      Cookie: cookie,
+      'X-RCM-Session': sessionToken,
       Origin: origin,
       'Content-Type': 'application/json',
       'X-RCM-CSRF': bootData.csrfToken,
     }
 
     // 2. Capabilities
-    const capsRes = await fetch(`${origin}/api/v1/capabilities`, { headers: { Cookie: cookie } })
+    const capsRes = await fetch(`${origin}/api/v1/capabilities`, { headers: { 'X-RCM-Session': sessionToken } })
     assert.equal(capsRes.status, 200)
     const caps = (await capsRes.json()) as { mode: string; providers: unknown[]; clientPresets: unknown[] }
     assert.equal(caps.mode, 'fixture')
@@ -244,7 +238,7 @@ describe('UI server static asset serving & end-to-end fixture flow', () => {
     assert.ok(plan.cliCommands.length >= 1)
 
     // 4. Start connection + observe SSE completion
-    const ssePromise = readSseUntil(origin, cookie, (raw) => raw.includes('"status":"succeeded"'))
+    const ssePromise = readSseUntil(origin, sessionToken, (raw) => raw.includes('"status":"succeeded"'))
     const startRes = await fetch(`${origin}/api/v1/connections/start`, {
       method: 'POST',
       headers: authHeaders,
@@ -268,7 +262,7 @@ describe('UI server static asset serving & end-to-end fixture flow', () => {
     assert.match(sseOutput, /"status":"succeeded"/)
 
     // Verify status reflects live non-historical handshake after completion
-    const statusRes = await fetch(`${origin}/api/v1/status`, { headers: { Cookie: cookie } })
+    const statusRes = await fetch(`${origin}/api/v1/status`, { headers: { 'X-RCM-Session': sessionToken } })
     assert.equal(statusRes.status, 200)
     const status = (await statusRes.json()) as { tunnel: string; milestones: { isHistorical: boolean } }
     assert.equal(status.tunnel, 'ready')

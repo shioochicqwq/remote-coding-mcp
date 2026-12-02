@@ -1,4 +1,4 @@
-import { CLIENT_ID, validManualRedirect } from '../auth/client-registry.js'
+import { validManualRedirect } from '../auth/client-registry.js'
 import {
   isHandshakeComplete,
   readConnectionTelemetryFile,
@@ -6,34 +6,14 @@ import {
   type ConnectionTelemetrySnapshot,
 } from '../auth/connection-telemetry.js'
 import { evaluateRuntimeMatrix, type RuntimeProviderId, type RuntimeToolMode } from '../runtime/provider.js'
-import {
-  CLIENT_PRESETS,
-  findClientSecret,
-  listRegisteredClients,
-  readClientSecretValue,
-  type RegisteredClientInfo,
-} from '../cli/client.js'
+import { CLIENT_PRESETS, listRegisteredClients, type RegisteredClientInfo } from '../cli/client.js'
 import { detectDistro, detectPackageManager, formatInstallHint } from '../cli/deps.js'
-import { runDoctor, type DoctorReport } from '../cli/doctor.js'
-import { getLaunchdStatus, LAUNCHD_LABEL, readLaunchdLogs } from '../cli/launchd.js'
 import { installedVersion, type Layout } from '../cli/layout.js'
-import { detectToolchain, nodeVersionOk, REQUIRED_BWRAP, REQUIRED_GIT, type Toolchain } from '../cli/probe.js'
+import { nodeVersionOk } from '../cli/probe.js'
 import { resolveEnabledRuntimeProviders, resolveProviderInstallPath } from '../cli/runtime.js'
-import {
-  fetchHealth,
-  isFullAccess,
-  isLoopbackHostname,
-  isServiceRunning,
-  journalTail,
-  loadServerEnv,
-  repoList,
-  systemctlShow,
-  validateAllowedRepos,
-  validatePublicUrl,
-  type HealthProbe,
-} from '../cli/serverenv.js'
+import { fetchHealth, isFullAccess, isLoopbackHostname, loadServerEnv, validateAllowedRepos, validatePublicUrl, type HealthProbe } from '../cli/serverenv.js'
 import { inspectRuntimeInstallPath } from '../cli/setup-steps.js'
-import { isRoot, statOrNull, versionAtLeast } from '../cli/util.js'
+import { isRoot, statOrNull, which } from '../cli/util.js'
 import { listWorkspaceSummaries } from '../cli/workspace.js'
 import type { OperationTracker } from './operations.js'
 import { redactSensitiveText } from './security.js'
@@ -49,7 +29,6 @@ import type {
   DiagnosticsDto,
   HandshakeState,
   LocalServiceState,
-  LogEntryDto,
   LogsDto,
   ProviderAvailability,
   ProviderCatalogEntry,
@@ -93,29 +72,26 @@ export interface UiBackendAdapter {
   revealClientSecret(clientId: string): Promise<AdapterActionResult<RevealSecretResponse | { error: string }>>
 }
 
-const PR23_PENDING_REASON =
-  'Pending PR #23 multi-provider Quick Connect integration (not merged in this build). Use the CLI fallback or run "rcm ui --fixture" to preview the flow.'
+const LIVE_MANAGEMENT_PENDING =
+  'The WebUI does not manage live tunnels. See rcm quick --help, or use rcm ui --fixture to preview the flow.'
 
 function providerAvailabilityFor(
-  id: ProviderId,
+  _id: ProviderId,
   mode: UiMode,
   platform: NodeJS.Platform,
 ): { availability: ProviderAvailability; unavailableReason?: string } {
-  if (platform === 'win32') {
+  if (mode === 'real' && platform === 'win32') {
     return {
       availability: 'unavailable',
-      unavailableReason: 'Windows native OAuth is blocked until Windows ACL permission checks are implemented.',
+      unavailableReason: 'Live Windows management is not available in this WebUI. Use the experimental native CLI or WSL2.',
     }
   }
   if (mode === 'fixture') {
     return { availability: 'demo_only' }
   }
-  if (id === 'custom') {
-    return { availability: 'available' }
-  }
   return {
     availability: 'unavailable',
-    unavailableReason: PR23_PENDING_REASON,
+    unavailableReason: LIVE_MANAGEMENT_PENDING,
   }
 }
 
@@ -135,7 +111,7 @@ export function buildProviderCatalog(mode: UiMode, platform: NodeJS.Platform = p
         'Best for a quick first trial; choose a stable provider for recurring daily tasks.',
       ],
       supportedPlatforms: ['linux', 'darwin', 'android'],
-      cliFallback: 'rcm setup',
+      cliFallback: 'rcm quick --help',
     },
     {
       id: 'cloudflare-quick',
@@ -147,7 +123,7 @@ export function buildProviderCatalog(mode: UiMode, platform: NodeJS.Platform = p
       prerequisites: ['cloudflared binary installed'],
       tradeoffs: ['URL rotates on every tunnel restart; requires explicit rebind in Gemini.'],
       supportedPlatforms: ['linux', 'darwin', 'android'],
-      cliFallback: 'rcm proxy init cloudflared',
+      cliFallback: 'rcm quick --help',
     },
     {
       id: 'tunnl-temp',
@@ -159,7 +135,7 @@ export function buildProviderCatalog(mode: UiMode, platform: NodeJS.Platform = p
       prerequisites: ['OpenSSH client (ssh) installed'],
       tradeoffs: ['Ephemeral hostname changes when reconnected; requires explicit rebind.'],
       supportedPlatforms: ['linux', 'darwin', 'android'],
-      cliFallback: 'rcm setup',
+      cliFallback: 'rcm quick --help',
     },
     {
       id: 'localhost-run',
@@ -171,7 +147,7 @@ export function buildProviderCatalog(mode: UiMode, platform: NodeJS.Platform = p
       prerequisites: ['OpenSSH client (ssh) installed'],
       tradeoffs: ['Ephemeral hostname rotates across restarts; requires explicit rebind.'],
       supportedPlatforms: ['linux', 'darwin', 'android'],
-      cliFallback: 'rcm setup',
+      cliFallback: 'rcm quick --help',
     },
     {
       id: 'tunnl-stable',
@@ -183,7 +159,7 @@ export function buildProviderCatalog(mode: UiMode, platform: NodeJS.Platform = p
       prerequisites: ['Tunnl.gg account', 'Dedicated SSH key linked to your Tunnl.gg account', 'OpenSSH client'],
       tradeoffs: ['Preserves OAuth client credentials and tokens across restarts when origin stays unchanged.'],
       supportedPlatforms: ['linux', 'darwin', 'android'],
-      cliFallback: 'rcm setup',
+      cliFallback: 'rcm quick --help',
     },
     {
       id: 'ngrok',
@@ -195,7 +171,7 @@ export function buildProviderCatalog(mode: UiMode, platform: NodeJS.Platform = p
       prerequisites: ['ngrok account with static dev domain', 'ngrok agent auth token', 'ngrok CLI installed'],
       tradeoffs: ['Stable URL avoids repeat Gemini rebinding; subject to ngrok plan bandwidth/connection limits.'],
       supportedPlatforms: ['linux', 'darwin'],
-      cliFallback: 'rcm setup',
+      cliFallback: 'rcm quick --help',
     },
     {
       id: 'tailscale-funnel',
@@ -207,7 +183,7 @@ export function buildProviderCatalog(mode: UiMode, platform: NodeJS.Platform = p
       prerequisites: ['Tailscale installed and signed in', 'Tailscale Funnel enabled on your tailnet'],
       tradeoffs: ['Stable ts.net origin; refuses to overwrite an existing Tailscale Serve configuration.'],
       supportedPlatforms: ['linux', 'darwin'],
-      cliFallback: 'rcm proxy init tailscale',
+      cliFallback: 'rcm quick --help',
     },
     {
       id: 'cloudflare-named',
@@ -219,7 +195,7 @@ export function buildProviderCatalog(mode: UiMode, platform: NodeJS.Platform = p
       prerequisites: ['Owned domain on Cloudflare DNS', 'Existing Cloudflare Tunnel credential', 'cloudflared installed'],
       tradeoffs: ['Full domain ownership and stable OAuth origin; automatic tunnel provisioning is a separate future feature.'],
       supportedPlatforms: ['linux', 'darwin', 'android'],
-      cliFallback: 'rcm proxy init cloudflared',
+      cliFallback: 'rcm quick --help',
     },
     {
       id: 'custom',
@@ -231,7 +207,7 @@ export function buildProviderCatalog(mode: UiMode, platform: NodeJS.Platform = p
       prerequisites: ['Existing HTTPS reverse proxy with valid TLS certificate', 'Configured local RCM port'],
       tradeoffs: ['Complete control over TLS and DNS; operator manages proxy configuration and renewals.'],
       supportedPlatforms: ['linux', 'darwin', 'android'],
-      cliFallback: 'rcm proxy init caddy',
+      cliFallback: 'rcm quick --help',
     },
   ]
 
@@ -298,15 +274,15 @@ export function evaluateConnectionPlan(
   }
 
   // Platform gating
-  if (context.platform === 'win32') {
+  if (context.mode === 'real' && context.platform === 'win32') {
     warnings.push({
       code: 'windows-native-oauth-blocked',
       severity: 'block',
-      title: 'Windows native OAuth is currently blocked',
-      detail: 'Native Windows OAuth remains disabled until Windows ACL permission checks are implemented. Use Linux, macOS, or WSL2.',
+      title: 'Windows live management is not available',
+      detail: 'Use the experimental native CLI or WSL2 for actual Windows connections.',
     })
-    errors.push('Native Windows OAuth is blocked on this platform.')
-  } else if (!provider.supportedPlatforms.includes(context.platform as SupportedPlatform)) {
+    errors.push('Live Windows management is not available in the WebUI.')
+  } else if (context.mode === 'real' && !provider.supportedPlatforms.includes(context.platform as SupportedPlatform)) {
     warnings.push({
       code: 'provider-unsupported-platform',
       severity: 'block',
@@ -323,7 +299,7 @@ export function evaluateConnectionPlan(
     normalizedRepos = validateAllowedRepos(req.repos ?? '')
     wildcardRepos = normalizedRepos.length === 1 && normalizedRepos[0] === '*'
   } catch (err) {
-    errors.push(err instanceof Error ? err.message : String(err))
+    errors.push('Enter a comma-separated list of owner/repo names, or a single wildcard.')
   }
   if (wildcardRepos) {
     warnings.push({
@@ -335,7 +311,8 @@ export function evaluateConnectionPlan(
   }
 
   // Security mode & consent
-  const platformSupportsSandbox = context.platform === 'linux'
+  const platformSupportsSandbox = context.mode === 'fixture' || context.platform === 'linux'
+  if (req.securityMode === 'sandboxed' && !platformSupportsSandbox) errors.push('Sandboxed execution is not supported on this platform.')
   const securityMode: 'sandboxed' | 'full-access' =
     req.securityMode === 'full-access' || !platformSupportsSandbox ? 'full-access' : 'sandboxed'
 
@@ -368,13 +345,13 @@ export function evaluateConnectionPlan(
     try {
       targetOrigin = validatePublicUrl(req.customUrl ?? '')
     } catch (err) {
-      errors.push(err instanceof Error ? err.message : String(err))
+      errors.push('Enter a canonical HTTPS origin (HTTP is allowed for loopback only).')
     }
   } else if (req.proposedOrigin) {
     try {
       targetOrigin = validatePublicUrl(req.proposedOrigin)
     } catch (err) {
-      errors.push(err instanceof Error ? err.message : String(err))
+      errors.push('Enter a canonical HTTPS origin (HTTP is allowed for loopback only).')
     }
   }
 
@@ -432,23 +409,13 @@ export function evaluateConnectionPlan(
       code: 'provider-unavailable-in-build',
       severity: 'info',
       title: `${provider.name} is not active in this build`,
-      detail: provider.unavailableReason ?? PR23_PENDING_REASON,
+      detail: provider.unavailableReason ?? LIVE_MANAGEMENT_PENDING,
     })
   }
 
-  // Copyable CLI equivalent commands
-  const reposArg = normalizedRepos.length > 0 ? normalizedRepos.join(',') : 'owner/repo'
-  const port = req.localPort ?? context.defaultPort
-  const cliCommands: string[] = []
-  if (provider.id === 'custom' && targetOrigin) {
-    cliCommands.push(
-      `rcm setup --non-interactive --public-url ${targetOrigin} --repos ${reposArg} --port ${port}${securityMode === 'full-access' ? ' --full-access' : ''}`,
-    )
-  } else if (provider.cliFallback) {
-    cliCommands.push(provider.cliFallback)
-  }
-  cliCommands.push(`rcm connect${req.runtime ? ` --runtime ${req.runtime}` : ''}`)
-  cliCommands.push('rcm doctor')
+  // Browser plans do not generate write-ready shell commands or imply that
+  // an arbitrary layout / provider / OAuth binding can be recreated verbatim.
+  const cliCommands = ['rcm quick --help', 'rcm setup --help', 'rcm connect --help', 'rcm doctor']
 
   return {
     valid: errors.length === 0,
@@ -481,14 +448,9 @@ export interface RealAdapterOptions {
   platform?: NodeJS.Platform
   arch?: string
   isRootFn?: () => boolean
-  detectToolchainFn?: () => Promise<Toolchain>
   fetchHealthFn?: (port: number, timeoutMs?: number) => Promise<HealthProbe>
-  runDoctorFn?: (layout: Layout) => Promise<DoctorReport>
   listClientsFn?: (layout: Layout) => Promise<RegisteredClientInfo[]>
-  findClientSecretFn?: typeof findClientSecret
-  readClientSecretFn?: typeof readClientSecretValue
   readTelemetryFn?: (dataDir: string) => Promise<ConnectionTelemetrySnapshot>
-  journalTailFn?: typeof journalTail
   nowFn?: () => number
 }
 
@@ -496,17 +458,10 @@ export function createRealUiAdapter(layout: Layout, options: RealAdapterOptions 
   const platform = options.platform ?? process.platform
   const arch = options.arch ?? process.arch
   const isRootFn = options.isRootFn ?? isRoot
-  const detectToolchainFn = options.detectToolchainFn ?? detectToolchain
   const fetchHealthFn = options.fetchHealthFn ?? fetchHealth
-  const runDoctorFn = options.runDoctorFn ?? runDoctor
   const listClientsFn = options.listClientsFn ?? listRegisteredClients
-  const findClientSecretFn = options.findClientSecretFn ?? findClientSecret
-  const readClientSecretFn = options.readClientSecretFn ?? readClientSecretValue
   const readTelemetryFn = options.readTelemetryFn ?? readConnectionTelemetryFile
-  const journalTailFn = options.journalTailFn ?? journalTail
   const nowFn = options.nowFn ?? (() => Date.now())
-
-  let cachedDiagnostics: DiagnosticsDto | null = null
 
   return {
     mode: 'real',
@@ -514,63 +469,20 @@ export function createRealUiAdapter(layout: Layout, options: RealAdapterOptions 
     async getCapabilities(): Promise<CapabilitiesDto> {
       const distro = detectDistro({ platform })
       const packageManager = detectPackageManager({ platform })
-      const tools = await detectToolchainFn()
-      const supportsSandbox = platform === 'linux' && Boolean(tools.bwrap.path)
+      const nodeVersion = process.versions.node.split('.').map(Number)
+      const supportsSandbox = platform === 'linux' && Boolean(which('bwrap'))
       const supportsNativeOAuth = platform !== 'win32'
-      const platformNotices: string[] = []
-      if (platform === 'win32') {
-        platformNotices.push('Windows native OAuth is blocked until Windows ACL permission checks are implemented.')
-      }
+      const platformNotices = [LIVE_MANAGEMENT_PENDING]
       if (platform === 'darwin' || platform === 'android') {
         platformNotices.push('No kernel sandbox on this platform; jobs share the current OS account and network.')
       }
-
       const dependencies: DependencyStatusDto[] = [
-        {
-          id: 'node',
-          label: 'Node.js',
-          installed: Boolean(tools.node.path) && nodeVersionOk(tools.node.versionNumbers),
-          version: tools.node.version,
-          required: '>= 20.19.0',
-          installHint: !nodeVersionOk(tools.node.versionNumbers) ? formatInstallHint('node', { platform }) : undefined,
-        },
-        {
-          id: 'git',
-          label: 'Git',
-          installed: Boolean(tools.git.path) && Boolean(tools.git.versionNumbers && versionAtLeast(tools.git.versionNumbers, REQUIRED_GIT)),
-          version: tools.git.version,
-          required: `>= ${REQUIRED_GIT.slice(0, 2).join('.')}`,
-          installHint: !tools.git.path ? formatInstallHint('git', { platform }) : undefined,
-        },
-        {
-          id: 'rg',
-          label: 'ripgrep (rg)',
-          installed: Boolean(tools.rg.path),
-          version: tools.rg.version,
-          installHint: !tools.rg.path ? formatInstallHint('rg', { platform }) : undefined,
-        },
+        { id: 'node', label: 'Node.js', installed: nodeVersionOk(nodeVersion), version: process.versions.node, required: '>= 20.19.0' },
+        ...(['git', 'rg', 'gh', ...(platform === 'linux' ? ['bwrap'] as const : [])] as const).map(id => {
+          const installed = Boolean(which(id))
+          return { id, label: id, installed, version: null, ...(!installed ? { installHint: formatInstallHint(id, { platform }) } : {}) }
+        }),
       ]
-
-      if (platform === 'linux') {
-        dependencies.push({
-          id: 'bwrap',
-          label: 'bubblewrap (bwrap)',
-          installed:
-            Boolean(tools.bwrap.path) &&
-            Boolean(tools.bwrap.versionNumbers && versionAtLeast(tools.bwrap.versionNumbers, REQUIRED_BWRAP)),
-          version: tools.bwrap.version,
-          required: `>= ${REQUIRED_BWRAP.slice(0, 2).join('.')}`,
-          installHint: !tools.bwrap.path ? formatInstallHint('bwrap', { platform }) : undefined,
-        })
-      }
-
-      dependencies.push({
-        id: 'gh',
-        label: 'GitHub CLI (gh)',
-        installed: Boolean(tools.gh),
-        version: null,
-        installHint: !tools.gh ? formatInstallHint('gh', { platform }) : undefined,
-      })
 
       return {
         mode: 'real',
@@ -595,9 +507,9 @@ export function createRealUiAdapter(layout: Layout, options: RealAdapterOptions 
           plan: true,
           start: false,
           stop: false,
-          cancel: true,
-          revealSecret: true,
-          diagnosticsRefresh: true,
+          cancel: false,
+          revealSecret: false,
+          diagnosticsRefresh: false,
         },
       }
     },
@@ -605,43 +517,12 @@ export function createRealUiAdapter(layout: Layout, options: RealAdapterOptions 
     async getStatus(currentOperationId: string | null): Promise<StatusDto> {
       const env = loadServerEnv(layout)
       const health = await fetchHealthFn(env.port, 1_500)
-      const isDarwin = platform === 'darwin'
-      const isLinux = platform === 'linux'
+      const localService: LocalServiceState = health.status === 200 && health.health?.service === 'remote-coding-mcp' ? 'running' : 'unknown'
+      const securityMode: StatusDto['securityMode'] = localService === 'running'
+        ? health.health?.execBackend === 'local' ? 'full-access' : health.health?.raw.isolation === 'sandbox' ? 'sandboxed' : 'unknown'
+        : isFullAccess(env) ? 'full-access' : env.execBackend === 'sandbox' ? 'sandboxed' : 'unknown'
+      const publicUrl = normalizeOriginOrNull(env.publicBaseUrl)
 
-      let localService: LocalServiceState = 'unknown'
-      if (health.status === 200 && health.health?.service === 'remote-coding-mcp') {
-        localService = 'running'
-      } else if (isDarwin) {
-        const ld = await getLaunchdStatus(LAUNCHD_LABEL)
-        localService = ld.running ? 'running' : ld.installed ? 'stopped' : 'stopped'
-      } else if (isLinux) {
-        const show = await systemctlShow(layout.unitName)
-        if (show.ok) {
-          if (isServiceRunning(show.fields)) localService = 'running'
-          else if (show.fields.ActiveState === 'activating') localService = 'starting'
-          else if (show.fields.ActiveState === 'deactivating') localService = 'stopping'
-          else if (show.fields.ActiveState === 'failed') localService = 'error'
-          else localService = 'stopped'
-        } else {
-          localService = 'stopped'
-        }
-      } else {
-        localService = 'stopped'
-      }
-
-      const fullAccess =
-        health.status === 200 && health.health
-          ? health.health.execBackend === 'local'
-          : env.envFileExists
-            ? isFullAccess(env)
-            : false
-      const securityMode: StatusDto['securityMode'] = !env.envFileExists && health.status !== 200
-        ? 'unknown'
-        : fullAccess
-          ? 'full-access'
-          : 'sandboxed'
-
-      const publicUrl = env.publicBaseUrl || null
       let tunnel: TunnelState = 'not-configured'
       let endpointProvider: ProviderId | 'unknown' | null = null
       let temporary: boolean | null = null
@@ -671,7 +552,8 @@ export function createRealUiAdapter(layout: Layout, options: RealAdapterOptions 
         }
       }
 
-      const repos = repoList(env.allowedRepos)
+      let repos: string[] = []
+      try { repos = validateAllowedRepos(env.allowedRepos) } catch { /* unconfigured or invalid */ }
       const githubStored = statOrNull(layout.githubTokenFile) !== null
       const githubEnv = Boolean(process.env.GITHUB_TOKEN?.trim())
       const githubAuth: StatusDto['githubAuth'] = githubStored
@@ -686,8 +568,8 @@ export function createRealUiAdapter(layout: Layout, options: RealAdapterOptions 
 
       return {
         mode: 'real',
-        version: health.health?.version ?? installedVersion(layout) ?? layout.version,
-        profile: health.health?.profile ?? (env.profile || 'unconfigured'),
+        version: layout.version,
+        profile: ['development', 'isolated', 'preview'].includes(env.profile) ? env.profile : 'unconfigured',
         securityMode,
         localService,
         tunnel,
@@ -782,13 +664,6 @@ export function createRealUiAdapter(layout: Layout, options: RealAdapterOptions 
 
       const clients: ClientItemDto[] = []
       for (const client of registered) {
-        let hasRevealableSecret = false
-        try {
-          const secretFile = await findClientSecretFn(layout, client.clientId)
-          hasRevealableSecret = Boolean(secretFile && readClientSecretFn(secretFile, client.clientId))
-        } catch {
-          hasRevealableSecret = false
-        }
         const rec = telemetry.clients[client.clientId]
         const classified = classifyHandshakeState(rec, localService, nowFn())
         clients.push({
@@ -796,7 +671,7 @@ export function createRealUiAdapter(layout: Layout, options: RealAdapterOptions 
           clientName: client.clientName,
           redirectUri: client.redirectUri,
           createdAt: new Date(client.createdAt).toISOString(),
-          hasRevealableSecret,
+          hasRevealableSecret: false,
           handshake: classified.state,
           lastSeenAt: rec?.last_seen_at ?? null,
         })
@@ -809,58 +684,12 @@ export function createRealUiAdapter(layout: Layout, options: RealAdapterOptions 
       }
     },
 
-    async getDiagnostics(diagOptions: { refresh?: boolean } = {}): Promise<DiagnosticsDto> {
-      if (cachedDiagnostics && !diagOptions.refresh) {
-        return cachedDiagnostics
-      }
-      const report = await runDoctorFn(layout)
-      cachedDiagnostics = {
-        mode: 'real',
-        ok: report.ok,
-        checkedAt: new Date(nowFn()).toISOString(),
-        checks: report.checks.map((check) => ({
-          id: check.id,
-          label: check.title,
-          status: check.status,
-          detail: redactSensitiveText(check.detail),
-          ...(check.hint ? { hint: redactSensitiveText(check.hint) } : {}),
-        })),
-      }
-      return cachedDiagnostics
+    async getDiagnostics(): Promise<DiagnosticsDto> {
+      return { mode: 'real', ok: false, checkedAt: new Date(nowFn()).toISOString(), checks: [], notice: 'Active diagnostics are not run by the WebUI. Run rcm doctor in a terminal.' }
     },
 
-    async getLogs(lines = 50): Promise<LogsDto> {
-      const clamped = Math.max(1, Math.min(200, Math.floor(lines)))
-      const env = loadServerEnv(layout)
-      let rawText = ''
-      let source = 'systemd'
-      let notice: string | undefined
-
-      if (platform === 'darwin') {
-        source = 'launchd'
-        rawText = readLaunchdLogs(env.dataDir, clamped) ?? ''
-        if (!rawText) notice = 'No launchd logs found yet.'
-      } else {
-        const tail = await journalTailFn(layout.unitName, clamped)
-        rawText = tail.text
-        if (tail.error) notice = redactSensitiveText(tail.error)
-      }
-
-      const rawLines = rawText
-        .split('\n')
-        .map((line) => line.trimEnd())
-        .filter(Boolean)
-      const entries: LogEntryDto[] = rawLines.slice(-clamped).map((line) => ({
-        message: redactSensitiveText(line),
-      }))
-
-      return {
-        mode: 'real',
-        source,
-        entries,
-        truncated: rawLines.length > clamped,
-        ...(notice ? { notice } : {}),
-      }
+    async getLogs(): Promise<LogsDto> {
+      return { mode: 'real', source: 'unavailable', entries: [], truncated: false, notice: 'Host logs are not sent to the browser. Inspect logs in your terminal.' }
     },
 
     async planConnection(req: ConnectionPlanRequest): Promise<ConnectionPlanResponse> {
@@ -909,7 +738,7 @@ export function createRealUiAdapter(layout: Layout, options: RealAdapterOptions 
         body: {
           error:
             plan.provider.availability === 'unavailable'
-              ? (plan.provider.unavailableReason ?? PR23_PENDING_REASON)
+              ? (plan.provider.unavailableReason ?? LIVE_MANAGEMENT_PENDING)
               : 'Managed live connection start is not yet wired in this build. Use the CLI commands from the plan.',
           code: 'provider_unavailable',
           availability: plan.provider.availability,
@@ -931,38 +760,8 @@ export function createRealUiAdapter(layout: Layout, options: RealAdapterOptions 
       }
     },
 
-    async revealClientSecret(clientId: string): Promise<AdapterActionResult<RevealSecretResponse | { error: string }>> {
-      if (!CLIENT_ID.test(clientId)) {
-        return { status: 400, body: { error: 'Invalid OAuth client ID format.' } }
-      }
-      let secretFile: string | null = null
-      try {
-        secretFile = await findClientSecretFn(layout, clientId)
-      } catch {
-        secretFile = null
-      }
-      if (!secretFile) {
-        return {
-          status: 404,
-          body: { error: 'Client secret is not readable on this host (only the SHA-256 hash is stored in the registry).' },
-        }
-      }
-      const clientSecret = readClientSecretFn(secretFile, clientId)
-      if (!clientSecret) {
-        return {
-          status: 404,
-          body: { error: 'Client secret file could not be read securely (must be owned by you with mode 0600).' },
-        }
-      }
-      return {
-        status: 200,
-        body: {
-          mode: 'real',
-          clientId,
-          clientSecret,
-          demo: false,
-        },
-      }
+    async revealClientSecret(): Promise<AdapterActionResult<RevealSecretResponse | { error: string }>> {
+      return { status: 501, body: { error: 'The WebUI does not reveal real OAuth client secrets. Use rcm connect in a private terminal.' } }
     },
   }
 }
