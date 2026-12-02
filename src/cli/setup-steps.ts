@@ -213,6 +213,7 @@ export async function inspectEnvironment(
           return false
         }
       }
+      if (process.platform === 'android') return false
       const shown = await systemctlShow(layout.unitName)
       return shown.ok && isServiceRunning(shown.fields)
     })(),
@@ -265,7 +266,9 @@ export function formatEnvironmentLines(inspection: EnvironmentInspection): strin
     if (hint) lines.push(`  ${hint}`)
   }
 
-  if (inspection.isDarwin) {
+  if (inspection.distro.family === 'termux') {
+    lines.push('! Termux foreground service (explicit full access; no kernel sandbox)')
+  } else if (inspection.isDarwin) {
     lines.push('! macOS user LaunchAgent mode (no bubblewrap sandbox)')
   } else if (inspection.fullAccess) {
     lines.push('! Full-access mode selected (bubblewrap sandbox disabled)')

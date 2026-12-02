@@ -288,7 +288,7 @@ async function runControlGit(
       } else {
         const askpassFile = path.join(askpassDir, 'askpass.sh')
         const script = [
-          '#!/bin/sh',
+          process.platform === 'android' ? `#!${path.join(path.dirname(process.execPath), 'sh')}` : '#!/bin/sh',
           'case "$1" in',
           '  *Username*|*username*) printf "%s\\n" "x-access-token" ;;',
           '  *) printf "%s\\n" "$RCM_EPHEMERAL_GH_TOKEN" ;;',
@@ -360,9 +360,10 @@ async function runHostWorkerGit(
   return new Promise((resolve, reject) => {
     const isWin32 = process.platform === 'win32'
     const isLinux = process.platform === 'linux'
+    const androidBin = process.platform === 'android' ? path.dirname(process.execPath) : null
     const nullDevice = isWin32 ? 'NUL' : '/dev/null'
     const env: NodeJS.ProcessEnv = {
-      PATH: isLinux ? '/usr/bin:/bin' : (process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin'),
+      PATH: androidBin ?? (isLinux ? '/usr/bin:/bin' : (process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin')),
       HOME: checkoutDir,
       LANG: 'C.UTF-8',
       LC_ALL: 'C',
@@ -372,7 +373,7 @@ async function runHostWorkerGit(
       GIT_ALLOW_PROTOCOL: '',
       XDG_CONFIG_HOME: checkoutDir,
     }
-    const gitBin = isLinux ? '/usr/bin/git' : 'git'
+    const gitBin = androidBin ? path.join(androidBin, 'git') : isLinux ? '/usr/bin/git' : 'git'
     const proc = spawn(gitBin, ['--no-replace-objects', '-c', `core.hooksPath=${nullDevice}`, ...args], {
       cwd: checkoutDir, env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],
     })

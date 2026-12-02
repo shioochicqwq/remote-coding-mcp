@@ -90,7 +90,9 @@ export function resolveLayout(
   { platform = process.platform, homeDir = os.homedir() }: { platform?: NodeJS.Platform; homeDir?: string } = {},
 ): Layout {
   const root = locateRoot(env)
-  const userBase = platform === 'darwin' ? path.posix.join(homeDir, 'Library', 'Application Support', 'remote-coding-mcp') : undefined
+  const userBase = platform === 'darwin'
+    ? path.posix.join(homeDir, 'Library', 'Application Support', 'remote-coding-mcp')
+    : platform === 'android' ? path.posix.join(homeDir, '.local', 'share', 'remote-coding-mcp') : undefined
   const paths = platform === 'win32' ? path.win32 : path.posix
   const prefix = assertSafePath(input.prefix ?? env.RCM_PREFIX ?? (userBase ? paths.join(userBase, 'app') : DEFAULT_PREFIX), '--prefix', platform)
   const etc = assertSafePath(input.etc ?? env.RCM_ETC ?? (userBase ? paths.join(userBase, 'etc') : DEFAULT_ETC), '--etc', platform)

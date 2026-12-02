@@ -186,6 +186,7 @@ export function setupHelp(): string {
     '  --yes                      accept confirmations',
     '  --json                     print one JSON object (progress goes to stderr)',
     '',
+    'Termux: setup requires explicit --full-access, runs as the current user, and prepares a foreground service (rcm serve).',
     'macOS: the LaunchAgent requires --full-access and a loopback --public-url.',
     'It runs as the logged-in, non-root user; credentials and workspace jobs are not isolated.',
     'Defaults are under ~/Library/Application Support/remote-coding-mcp.',
@@ -304,7 +305,7 @@ async function collectInteractive(
       existingEnvValues: priorEnv,
       explicitSandboxedFlag,
       protectHome: values.installService && process.platform === 'linux',
-      useCurrentUser: isDarwin,
+      useCurrentUser: isDarwin || process.platform === 'android',
     })
     values.runtimeSelection = runtimeSelection
     if (runtimeSelection.switchedToFullAccess) {
@@ -412,7 +413,7 @@ function toolchainChecks(
   } else {
     checks.push(makeCheck('ripgrep', 'ripgrep', 'FAIL', 'ripgrep is not installed', `Install ripgrep; the grep tool depends on it. ${formatInstallHint('rg')}`))
   }
-  if (process.platform !== 'darwin' && tools.bwrap.path) {
+  if (process.platform !== 'darwin' && process.platform !== 'android' && tools.bwrap.path) {
     const ok = tools.bwrap.versionNumbers !== null && versionAtLeast(tools.bwrap.versionNumbers, REQUIRED_BWRAP)
     checks.push(
       makeCheck(
@@ -423,7 +424,7 @@ function toolchainChecks(
         ok ? undefined : `Upgrade bubblewrap to >= 0.12; the sandboxed launcher passes --disable-userns. ${formatInstallHint('bwrap')}`,
       ),
     )
-  } else if (process.platform !== 'darwin') {
+  } else if (process.platform !== 'darwin' && process.platform !== 'android') {
     checks.push(
       makeCheck(
         'bubblewrap',
@@ -447,6 +448,8 @@ function toolchainChecks(
         launchctl ? undefined : 'launchctl is required to manage the macOS LaunchAgent.',
       ),
     )
+  } else if (process.platform === 'android') {
+    checks.push(makeCheck('foreground', 'foreground service', 'PASS', 'No systemd; start with rcm serve.'))
   } else {
     const systemd = tools.systemctl
     checks.push(
@@ -750,6 +753,7 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
   if (parsed.positional.length > 0) unknownPositionals('setup', parsed.positional)
   const nonInteractive = booleanFlag(flags, 'non-interactive')
   const isDarwin = process.platform === 'darwin'
+  const isTermux = process.platform === 'android'
   const values: SetupValues = {
     prefix: stringFlag(flags, 'prefix'),
     etc: stringFlag(flags, 'etc'),
@@ -762,11 +766,14 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
     clientName: stringFlag(flags, 'client-name'),
     clientRedirect: stringFlag(flags, 'client-redirect'),
     clientOut: stringFlag(flags, 'client-out'),
-    installService: !booleanFlag(flags, 'no-service'),
+    installService: !isTermux && !booleanFlag(flags, 'no-service'),
     fullAccess: booleanFlag(flags, 'full-access') ? true : booleanFlag(flags, 'sandboxed') ? false : undefined,
   }
   if (booleanFlag(flags, 'full-access') && booleanFlag(flags, 'sandboxed')) {
     throw new CliError('--full-access and --sandboxed are mutually exclusive.')
+  }
+  if (isTermux && (values.fullAccess !== true || isRoot())) {
+    throw new CliError('Native Termux setup must run without root and with explicit --full-access.', 'No kernel sandbox is available; use only trusted clients and repositories. Run rcm setup --full-access to accept this mode.')
   }
   if (isDarwin && values.installService) {
     validateLaunchAgentSetup(values.fullAccess)
@@ -841,15 +848,15 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
   }
   const tools = interactiveInspection ? interactiveInspection.toolchain : await detectToolchain()
   const checks = toolchainChecks(tools, installService, fullAccess)
-  const existingUser = isDarwin ? null : lookupUser(SERVICE_USER)
-  if (isDarwin || fullAccess) {
+  const existingUser = isDarwin || isTermux ? null : lookupUser(SERVICE_USER)
+  if (isDarwin || isTermux || fullAccess) {
     checks.push(
       makeCheck(
         'sandbox',
         'execution isolation',
         'WARN',
-        isDarwin
-          ? 'No macOS sandbox: jobs run as the logged-in user and can access that account’s files, credentials and network.'
+        isDarwin || isTermux
+          ? 'No supported kernel sandbox: jobs run as the logged-in user and can access that account’s files, credentials and network.'
           : 'full access: the bubblewrap sandbox is disabled, commands run as the service user on the host network',
         'Use only on a trusted, single-operator host.',
       ),
@@ -878,7 +885,7 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
       makeCheck(
         'github',
         'GitHub credential',
-        installService ? 'FAIL' : 'WARN',
+        installService || isTermux ? 'FAIL' : 'WARN',
         'no GitHub credential found',
         `Provide --github-token-file, place a token in ${layout.githubTokenFile}, set GITHUB_TOKEN, or run "gh auth login".`,
       ),
@@ -915,7 +922,7 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
     )
   }
   const failed = checks.filter((check) => check.status === 'FAIL')
-  if (installService && failed.length > 0) {
+  if ((installService || isTermux) && failed.length > 0) {
     renderChecks(checks, output)
     const missingDeps: DependencyKey[] = []
     for (const check of failed) {
@@ -937,8 +944,8 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
   }
   if (fullAccess) {
     output.warn('FULL ACCESS: there is no sandbox for workspace commands.')
-    if (isDarwin) {
-      output.warn('Jobs run as the logged-in user and can access its files, credentials, OAuth registry and network. Do not publish this service or give untrusted clients access.')
+    if (isDarwin || isTermux) {
+      output.warn('Jobs run as the logged-in user and can access its files, credentials, OAuth registry and network. Only connect trusted clients; do not use this as a multi-tenant service.')
     } else {
       output.warn(
         `Commands run as the service user "${SERVICE_USER}" on the host network with the workspace volume writable; ` +
@@ -949,7 +956,7 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
       if (!process.stdin.isTTY) {
         throw new CliError(
           'Enabling --full-access requires explicit confirmation.',
-          isDarwin
+          isDarwin || isTermux
             ? 'Re-run with --yes only if you accept that jobs have the logged-in user’s permissions.'
             : 'Re-run with --yes to accept the loss of sandbox isolation (or pass --sandboxed to stay sandboxed).',
         )
@@ -970,7 +977,7 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
     output.line(`  repositories:  ${repos.join(',')}`)
     output.line(`  isolation:     ${fullAccess ? 'NONE (full access)' : 'bubblewrap sandbox'}`)
     output.line(`  GitHub token:  ${credential.token ? 'available (not printed)' : 'MISSING'}`)
-    output.line(`  ${isDarwin ? 'LaunchAgent:  ' : 'systemd unit: '} ${installService ? 'install and start' : 'skip (--no-service)'}`)
+    output.line(isTermux ? '  service:       foreground (rcm serve)' : `  ${isDarwin ? 'LaunchAgent:  ' : 'systemd unit: '} ${installService ? 'install and start' : 'skip (--no-service)'}`)
     output.line(`  OAuth client:  ${values.clientName ? values.clientName : values.connectGeminiNow ? 'Gemini (reuse or register)' : 'not created'}`)
     if (!(await confirmAction('Proceed with these settings?', false))) {
       output.line('Aborted.')
@@ -984,7 +991,7 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
   const serviceUser = installService && !isDarwin
     ? await ensureServiceUser(SERVICE_USER)
     : (() => {
-        const found = !isDarwin ? lookupUser(SERVICE_USER) : null
+        const found = !isDarwin && !isTermux ? lookupUser(SERVICE_USER) : null
         return found ? { ...found, created: false } : { name: SERVICE_USER, uid: currentUid(), gid: currentGid(), created: false }
       })()
   const rootOwner = ownerForRoot()
@@ -997,7 +1004,7 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
   record('prefix', await ensureDir(layout.prefix, { mode: 0o755, ...rootOwner }))
   record('releases', await ensureDir(layout.releasesDir, { mode: 0o755, ...rootOwner }))
   record('etc', await ensureDir(layout.etc, { mode: 0o700, ...rootOwner }))
-  record('clients', await ensureDir(layout.clientsDir, { mode: isDarwin ? 0o700 : 0o2750, ...registryOwner }))
+  record('clients', await ensureDir(layout.clientsDir, { mode: isDarwin || isTermux ? 0o700 : 0o2750, ...registryOwner }))
   record('client-secrets', await ensureDir(layout.clientSecretsDir, { mode: 0o700, ...rootOwner }))
   record('var', await ensureDir(layout.varRoot, { mode: 0o700, ...serviceOwner }))
   record('data', await ensureDir(layout.dataDir, { mode: 0o700, ...serviceOwner }))
@@ -1318,7 +1325,9 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
       output.line('  rcm connect              (view or rotate Gemini App connection details)')
       output.line('  rcm doctor               (read-only full diagnostic check)')
     } else {
-      if (isDarwin) {
+      if (isTermux) {
+        output.line('Run rcm serve to start the configured OAuth service in the foreground.')
+      } else if (isDarwin) {
         output.line('The LaunchAgent was not installed. Re-run without --no-service and with --full-access to install it.')
       } else {
         output.line('The systemd unit, service user and release runtime were not installed.')

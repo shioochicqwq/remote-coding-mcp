@@ -20,6 +20,46 @@ Target: a single Debian/Ubuntu host with an unprivileged service user, `bubblewr
 
 Python is not required, and pip is not validated inside the sandbox.
 
+## Native Termux (experimental)
+
+Use the current Termux packages and a checkout under the app's private HOME, not
+shared Android storage. Linux release tarballs bundle a different platform runtime
+and are not supported. This path does not need root or systemd.
+
+```bash
+pkg install git bash
+git clone https://github.com/shioochicqwq/remote-coding-mcp.git
+cd remote-coding-mcp
+bash scripts/install-termux.sh
+rcm setup --full-access
+rcm serve
+```
+
+The source installer installs missing Node.js, npm and ripgrep packages with
+`pkg`, builds the checkout and writes a managed launcher in `$PREFIX/bin`.
+Keep the checkout in place. To update, stop the foreground server, review and
+pull the desired source revision, then rerun the installer. Linux release
+`rcm update`, systemd service commands and automatic proxy provisioning are not
+supported for this platform.
+
+Setup keeps config, OAuth credentials and workspaces under
+`~/.local/share/remote-coding-mcp`, supports the usual GitHub token/gh flow
+(`pkg install gh` if desired), and asks for an endpoint and OAuth callback.
+For a remote client, configure an HTTPS reverse proxy or tunnel yourself to
+`127.0.0.1:3101` (or the selected port). Run `rcm doctor` after starting the
+server, and `rcm connect --verify` to check the client connection details.
+Do not expose the HTTP listener directly.
+
+**Security:** native Android does not provide the supported bubblewrap
+isolation. Jobs can read or modify Termux files, credentials and registry
+and use the host network, even when their environment is scrubbed. Only use
+trusted clients and repositories with a minimally scoped GitHub credential.
+PRoot is not a security sandbox. The `network=dependencies` mode and model
+broker service provisioning are not supported here. Android may suspend or
+kill the foreground process; this installer does not configure boot or
+background service management. The Native runtime is the initial target;
+Pi, Codex and DSH integrations require separate on-device validation.
+
 ## 1. Automated install
 
 ```bash

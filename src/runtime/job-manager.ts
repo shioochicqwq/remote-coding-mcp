@@ -131,6 +131,12 @@ export class JobManager {
       HOME: checkoutDir,
       GIT_TERMINAL_PROMPT: '0',
     }
+    if (process.platform === 'android') {
+      const prefix = path.dirname(path.dirname(process.execPath))
+      clean.PREFIX = prefix
+      clean.PATH = path.join(prefix, 'bin') + ':' + clean.PATH
+      clean.TMPDIR = path.join(prefix, 'tmp')
+    }
     if (process.platform === 'win32') {
       if (process.env.SystemRoot) clean.SystemRoot = process.env.SystemRoot
       // Windows tools otherwise see the operator's home in USERPROFILE or fail to start.

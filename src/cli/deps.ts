@@ -1,6 +1,6 @@
 import fs from 'node:fs'
 
-export type DistroFamily = 'debian' | 'fedora' | 'arch' | 'alpine' | 'macos' | 'windows' | 'unknown'
+export type DistroFamily = 'debian' | 'fedora' | 'arch' | 'alpine' | 'macos' | 'windows' | 'termux' | 'unknown'
 
 export type DependencyKey =
   | 'git'
@@ -17,7 +17,7 @@ export type DependencyKey =
 
 type CanonicalDep = 'git' | 'rg' | 'bwrap' | 'node' | 'curl' | 'tar' | 'caddy' | 'cloudflared' | 'gh'
 
-export type PackageManagerId = 'apt' | 'dnf' | 'pacman' | 'apk' | 'brew' | 'winget' | 'unknown'
+export type PackageManagerId = 'apt' | 'dnf' | 'pacman' | 'apk' | 'brew' | 'winget' | 'pkg' | 'unknown'
 
 export interface DistroDetectOptions {
   /** Override /etc/os-release content (for deterministic unit testing). */
@@ -77,6 +77,7 @@ function readOsRelease(): string | null {
 
 export function detectDistro(options: DistroDetectOptions = {}): DistroInfo {
   const platform = options.platform ?? process.platform
+  if (platform === 'android') return { family: 'termux', id: 'termux', label: 'Termux' }
   if (platform === 'darwin') {
     return { family: 'macos', id: 'macos', label: 'macOS' }
   }
@@ -122,6 +123,7 @@ export function detectPackageManager(options: DistroDetectOptions = {}): Package
     case 'fedora': return 'dnf'
     case 'arch': return 'pacman'
     case 'alpine': return 'apk'
+    case 'termux': return 'pkg'
     case 'macos': return 'brew'
     case 'windows': return 'winget'
     default: return 'unknown'
@@ -267,6 +269,14 @@ export function installCommandFor(
   if (distro.family === 'alpine') {
     const pkgs = normalized.map((d) => ALPINE_APK_PKG[d])
     return `sudo apk add ${pkgs.join(' ')}`
+  }
+
+  if (distro.family === 'termux') {
+    const packages = normalized.filter((dep) => dep !== 'bwrap').flatMap((dep) =>
+      dep === 'node' ? ['nodejs-lts', 'npm'] : dep === 'rg' ? ['ripgrep'] : [dep])
+    if (packages.length) commands.push(`pkg install ${packages.join(' ')}`)
+    if (normalized.includes('bwrap')) commands.push('Native Termux has no supported bubblewrap isolation; do not substitute PRoot for a security sandbox.')
+    return commands.join(' ; ')
   }
 
   if (distro.family === 'macos') {

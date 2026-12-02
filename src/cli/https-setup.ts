@@ -786,6 +786,13 @@ export async function runConfigureHttpsStep(options: ConfigureHttpsStepOptions):
   } catch {
     // An invalid previous value is not a suitable default for the prompt.
   }
+  if (process.platform === 'android') {
+    const publicUrl = await askOrigin('HTTPS origin (configure your own reverse proxy or tunnel)', existingOrigin ?? `http://127.0.0.1:${port}`)
+    return {
+      method: 'existing', publicUrl, domain: null, notes: ['Termux uses a manually managed HTTPS proxy or tunnel.'],
+      action: { kind: 'instructions', lines: [`Forward to http://127.0.0.1:${port}; do not expose the HTTP listener directly.`] },
+    }
+  }
   if (isDarwin) {
     const defaultOrigin = existingOrigin && isLoopbackHostname(new URL(existingOrigin).hostname)
       ? existingOrigin

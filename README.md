@@ -73,6 +73,7 @@ curl -fsSL https://raw.githubusercontent.com/shioochicqwq/remote-coding-mcp/main
 | **Windows（WSL2）** | WSL2 内运行 Linux 一键发布包 | `systemd` + `bubblewrap`（需开启用户命名空间） | 推荐在 Debian / Ubuntu WSL2 发行版中部署 |
 | **macOS** | 从源码构建（无官方 tarball） | `launchd` 用户代理 + `--full-access`（实验性） | 仅限本地环回与可信单人主机，无 `bubblewrap` 沙箱 |
 | **Docker Compose** | 从源码构建（`deploy/compose.yaml`） | 容器内本地开发模式（Bearer Token 认证） | 面向本地开发验证，不含 `bubblewrap` 隔离 |
+| **Android（Termux）** | 从源码安装（`bash scripts/install-termux.sh`） | `rcm serve` 前台运行 + 显式 `--full-access`（实验性） | 无内核沙箱，仅限可信单用户；尚需真机验证 |
 | **Windows（原生）** | 从源码构建（无官方 tarball） | Git Bash 本地开发（`node bin/rcm.mjs dev`） | 仅用于本地开发，无 `systemd` / `bubblewrap` 沙箱 |
 
 ## 进阶文档

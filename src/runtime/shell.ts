@@ -122,6 +122,14 @@ export function resolveShell(options: ResolveShellOptions = {}): ResolvedShell {
     return isPosixShBinary(override) ? shShell(override) : bashShell(override)
   }
 
+  if (platform === 'android') {
+    const bash = findExecutableInPath(['bash'], env, platform, exists)
+    if (bash) return bashShell(bash)
+    const sh = findExecutableInPath(['sh'], env, platform, exists)
+    if (sh) return shShell(sh)
+    throw new Error('Termux requires bash or sh on PATH (pkg install bash).')
+  }
+
   if (exists('/bin/bash')) return bashShell('/bin/bash')
 
   const pathBash = findExecutableInPath(['bash'], env, platform, exists)
