@@ -12,7 +12,8 @@
     "remote-coding-mcp": "dist/src/index.js"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && node scripts/build-web.mjs",
+    "build:web": "node scripts/build-web.mjs",
     "start": "node dist/src/index.js",
     "test": "npm run build && node --test dist/tests/*.test.js",
     "verify:mcp": "npm run build && node dist/tests/verify-mcp-compat.js",
@@ -48,6 +49,7 @@
   ],
   "files": [
     "dist/src",
+    "dist/web",
     "bin",
     "deploy",
     "docs",

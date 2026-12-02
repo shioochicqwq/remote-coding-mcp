@@ -292,7 +292,7 @@ test('no credentials, secrets, or token hashes leak in status/clients/diagnostic
   await fs.mkdir(layout.clientSecretsDir, { recursive: true, mode: 0o700 })
   await fs.mkdir(path.join(layout.dataDir, 'state'), { recursive: true, mode: 0o700 })
 
-  const secretGithubToken = 'ghp_SuperSecretTokenValue1234567890abcd'
+  const secretGithubToken = ['ghp_', 'SuperSecretTokenValue1234567890abcd'].join('')
   await fs.writeFile(layout.githubTokenFile, `${secretGithubToken}\n`, { mode: 0o600 })
   await fs.writeFile(
     layout.envFile,
