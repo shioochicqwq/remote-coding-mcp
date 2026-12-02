@@ -11,7 +11,6 @@ import {
   type RuntimeProviderId,
   type RuntimeToolMode,
 } from '../runtime/provider.js'
-import { detectInstalledRuntimes, probeRuntimeProvider } from '../runtime/registry.js'
 
 const RUNTIME_USAGE = [
   'Usage: rcm runtime <detect|status|use|enable|disable> [options]',
@@ -318,7 +317,7 @@ export async function runRuntime(argv: readonly string[]): Promise<number> {
     }
     if (parsed.positional.length > 0) unknownPositionals('runtime detect', parsed.positional)
     const output = createOutput(booleanFlag(parsed.flags, 'json'))
-    const probes = await detectInstalledRuntimes({
+    const probes = await (await import('../runtime/registry.js')).detectInstalledRuntimes({
       piPath: stringFlag(parsed.flags, 'pi-path'),
       dshPath: stringFlag(parsed.flags, 'dsh-path'),
       codexPath: stringFlag(parsed.flags, 'codex-path'),
@@ -366,7 +365,7 @@ export async function runRuntime(argv: readonly string[]): Promise<number> {
           execBackend,
           allowUnsandboxedExec: fullAccess,
         })
-        const probe = await probeRuntimeProvider(id, {
+        const probe = await (await import('../runtime/registry.js')).probeRuntimeProvider(id, {
           installPath: installPath || undefined,
           config: { execBackend, deploymentProfile, maxJobTimeoutMs: 120_000 },
           runtimePreset: preset,
@@ -483,7 +482,7 @@ export async function runRuntime(argv: readonly string[]): Promise<number> {
     }
 
     const probeInputPath = explicitPath || resolveProviderInstallPath(provider, env.values) || undefined
-    const probe = await probeRuntimeProvider(provider, {
+    const probe = await (await import('../runtime/registry.js')).probeRuntimeProvider(provider, {
       installPath: probeInputPath,
       config: { execBackend, deploymentProfile, maxJobTimeoutMs: 120_000 },
       runtimePreset: env.values.RUNTIME_PRESET,
@@ -700,7 +699,7 @@ export async function runRuntime(argv: readonly string[]): Promise<number> {
 
     const execBackend = (env.execBackend || 'local') as 'local' | 'podman' | 'sandbox'
     const deploymentProfile = (env.profile || 'isolated') as 'development' | 'preview' | 'isolated'
-    const probe = await probeRuntimeProvider(provider, {
+    const probe = await (await import('../runtime/registry.js')).probeRuntimeProvider(provider, {
       installPath: (provider === 'dsh' && env.values.DSH_INSTALL_PATH) || explicitPath || undefined,
       config: { execBackend, deploymentProfile, maxJobTimeoutMs: 120_000 },
       runtimePreset: preset,
