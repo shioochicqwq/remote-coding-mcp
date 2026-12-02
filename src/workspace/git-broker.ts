@@ -102,9 +102,10 @@ function trustedGit(
   const maxOutputBytes = opts.maxOutputBytes ?? MAX_METADATA_BYTES
   const isWin32 = process.platform === 'win32'
   const isLinux = process.platform === 'linux'
+  const androidBin = process.platform === 'android' ? path.dirname(process.execPath) : null
   const nullDevice = isWin32 ? 'NUL' : '/dev/null'
   const env: NodeJS.ProcessEnv = {
-    PATH: isLinux ? '/usr/bin:/bin' : (process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin'),
+    PATH: androidBin ?? (isLinux ? '/usr/bin:/bin' : (process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin')),
     HOME: root, XDG_CONFIG_HOME: root, LC_ALL: 'C',
     GIT_CONFIG_GLOBAL: nullDevice, GIT_CONFIG_SYSTEM: nullDevice, GIT_CONFIG_NOSYSTEM: '1',
     GIT_CEILING_DIRECTORIES: path.dirname(root), GIT_TERMINAL_PROMPT: '0',
@@ -123,7 +124,7 @@ function trustedGit(
   }
   // Preserve the existing Linux resource and executable boundary. Other
   // platforms do not supply prlimit and are restricted to local usage.
-  const gitBin = isLinux ? '/usr/bin/git' : 'git'
+  const gitBin = androidBin ? path.join(androidBin, 'git') : isLinux ? '/usr/bin/git' : 'git'
   const usePrlimit = isLinux
   const spawnFile = usePrlimit ? '/usr/bin/prlimit' : gitBin
   const spawnArgs = usePrlimit

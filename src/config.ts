@@ -1,3 +1,4 @@
+import os from 'node:os'
 import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import { parseDependencyAllowHosts } from './net/host-policy.js'
@@ -89,12 +90,15 @@ export function isLoopbackHost(host: string): boolean {
   return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]'
 }
 
-export function assertSafeStartup(config: ServerConfig): void {
-  if (process.platform === 'win32' && (config.deploymentProfile !== 'development' || config.authMode === 'oauth21')) {
+export function assertSafeStartup(config: ServerConfig, platform: NodeJS.Platform = process.platform): void {
+  if (platform === 'android' && (config.execBackend !== 'local' || !config.allowUnsandboxedExec)) {
+    throw new Error('Native Termux requires EXEC_BACKEND=local and explicit ALLOW_UNSANDBOXED_EXEC=1; no supported kernel sandbox is available.')
+  }
+  if (platform === 'win32' && (config.deploymentProfile !== 'development' || config.authMode === 'oauth21')) {
     throw new Error('Native Windows is an experimental development target with bearer or no authentication. Use WSL2 for OAuth and service profiles.')
   }
   if (config.modelBrokerSocket) assertModelBrokerSocketPath(config.modelBrokerSocket)
-  const containerBindAllowed = process.platform === 'linux' && parseBoolEnv('ALLOW_CONTAINER_BIND', false) &&
+  const containerBindAllowed = platform === 'linux' && parseBoolEnv('ALLOW_CONTAINER_BIND', false) &&
     (config.host === '0.0.0.0' || config.host === '::')
   if (!isLoopbackHost(config.host) && !containerBindAllowed) throw new Error('The service must listen on loopback.')
   if (containerBindAllowed && (config.deploymentProfile !== 'development' || config.authMode !== 'bearer' ||
@@ -106,7 +110,7 @@ export function assertSafeStartup(config: ServerConfig): void {
       !(publicUrl.protocol === 'https:' || (publicUrl.protocol === 'http:' && isLoopbackHost(publicUrl.hostname)))) {
     throw new Error('PUBLIC_BASE_URL must be a canonical HTTPS origin (or HTTP loopback for local use).')
   }
-  if (process.platform === 'darwin' && !isLoopbackHost(publicUrl.hostname)) {
+  if (platform === 'darwin' && !isLoopbackHost(publicUrl.hostname)) {
     throw new Error('Native macOS is local only; PUBLIC_BASE_URL must use loopback.')
   }
   if (config.deploymentProfile === 'development') {
@@ -148,7 +152,7 @@ export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig 
   const port = parseIntEnv('PORT', 3100, 1)
   const authority = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host
   const publicBaseUrl = (process.env.PUBLIC_BASE_URL ?? `http://${authority}:${port}`).replace(/\/+$/, '')
-  const dataDir = path.resolve(process.env.DATA_DIR ?? '/var/lib/remote-coding-mcp')
+  const dataDir = path.resolve(process.env.DATA_DIR ?? (process.platform === 'android' ? path.join(os.homedir(), '.local', 'share', 'remote-coding-mcp', 'var', 'control') : '/var/lib/remote-coding-mcp'))
   const allowedRepos = (process.env.ALLOWED_REPOS ?? '')
     .split(',')
     .map((s) => s.trim())

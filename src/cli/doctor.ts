@@ -74,24 +74,26 @@ export async function runDoctor(layout: Layout, options: DoctorOptions = {}): Pr
   const checks: Check[] = []
   const tools = await detectToolchain()
   const isDarwin = process.platform === 'darwin'
-  const serviceUser = isDarwin ? 'the current user' : (options.serviceUser ?? 'remote-coding-mcp')
-  const passwd = isDarwin ? { name: serviceUser, uid: currentUid(), gid: currentGid() } : lookupUser(serviceUser)
+  const isTermux = process.platform === 'android'
+  const userOwned = isDarwin || isTermux
+  const serviceUser = userOwned ? 'the current user' : (options.serviceUser ?? 'remote-coding-mcp')
+  const passwd = userOwned ? { name: serviceUser, uid: currentUid(), gid: currentGid() } : lookupUser(serviceUser)
   const fullAccess = isFullAccess(env)
   const localHealth = await fetchHealth(env.port)
 
-  checks.push(checkRuntime(layout, tools, isDarwin))
+  checks.push(checkRuntime(layout, tools, userOwned))
   checks.push(await checkRuntimeProvider(env, fullAccess, { localHealth }))
   checks.push(await checkModelBroker(layout, env))
-  checks.push(isDarwin
-    ? makeCheck('sandbox', 'execution isolation', 'WARN', 'No macOS sandbox: jobs and the server share the logged-in account, including its credentials and network.')
+  checks.push(userOwned
+    ? makeCheck('sandbox', 'execution isolation', 'WARN', 'No supported kernel sandbox: jobs and the server share the current account, including its credentials and network.')
     : await checkSandbox(serviceUser, passwd !== null && isRoot(), fullAccess))
   checks.push(checkConfiguration(layout, env, isDarwin))
-  checks.push(checkPermissions(layout, env, serviceUser, passwd, isDarwin))
-  checks.push(isDarwin ? await checkLaunchd() : await checkSystemd(layout))
+  checks.push(checkPermissions(layout, env, serviceUser, passwd, userOwned))
+  checks.push(isTermux ? makeCheck('foreground', 'foreground service', localHealth.health?.ok ? 'PASS' : 'WARN', localHealth.health?.ok ? 'Local HTTP service responds' : 'Start with rcm serve; systemd is not used.') : isDarwin ? await checkLaunchd() : await checkSystemd(layout))
   checks.push(await checkPort(env, localHealth))
-  checks.push(checkStorage(layout, env, serviceUser, passwd, isDarwin))
-  checks.push(await checkGithub(layout, isDarwin))
-  checks.push(checkOauthRegistry(env, serviceUser, isDarwin))
+  checks.push(checkStorage(layout, env, serviceUser, passwd, userOwned))
+  checks.push(await checkGithub(layout, userOwned))
+  checks.push(checkOauthRegistry(env, serviceUser, userOwned))
   checks.push(await checkOauthEndpoints(env))
   checks.push(await checkPublicUrl(env, layout))
 
@@ -374,8 +376,8 @@ function checkConfiguration(layout: Layout, env: ReturnType<typeof loadServerEnv
   else if (!env.envFileReadable) problems.push(`${layout.envFile} is not readable (run as root)`)
   if (env.profile !== 'isolated') problems.push(`DEPLOYMENT_PROFILE=${env.profile || '(unset)'} (expected isolated)`)
   const fullAccess = isFullAccess(env)
-  if (isDarwin && !fullAccess) {
-    problems.push('The LaunchAgent requires EXEC_BACKEND=local and explicit ALLOW_UNSANDBOXED_EXEC=1')
+  if ((isDarwin || process.platform === 'android') && !fullAccess) {
+    problems.push('The user-owned service requires EXEC_BACKEND=local and explicit ALLOW_UNSANDBOXED_EXEC=1')
   } else if (env.execBackend === 'sandbox') {
     details.push('execution isolation: bubblewrap sandbox')
   } else if (fullAccess) {

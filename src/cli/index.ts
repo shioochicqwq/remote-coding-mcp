@@ -5,6 +5,7 @@ import { renderDoctorReport, runDoctor } from './doctor.js'
 import { runConfig } from './config-cmd.js'
 import { runConnect } from './connect.js'
 import { runDev } from './dev.js'
+import { runServe } from './serve.js'
 import { runSetup } from './setup.js'
 import { isServiceAction, runLogs, runServiceAction, runStatus } from './service.js'
 import { runClient } from './client.js'
@@ -39,6 +40,7 @@ export const MAIN_USAGE = [
   '  workspace list|clean|share|unshare        inspect, clean, or share workspace checkouts',
   '  model setup|status|test                   configure, inspect and probe the model broker',
   '  proxy init <caddy|cloudflared|tailscale>  generate HTTPS reverse-proxy config snippets',
+  '  serve                                    start configured OAuth service in foreground (Termux)',
   '  dev [--init]                              start local dev server with .env loading',
   '  start|stop|restart                        control the systemd / launchd service directly',
   '  version                                   print CLI, Node and release information',
@@ -128,6 +130,7 @@ export async function main(argv: readonly string[]): Promise<number> {
     if (command === 'setup') return await runSetup(rest)
     if (command === 'connect') return await runConnect(rest)
     if (command === 'config') return await runConfig(rest)
+    if (command === 'serve') return await runServe(rest)
     if (command === 'dev') return await runDev(rest)
     if (isServiceAction(command)) return await runServiceAction(command, rest)
     if (command === 'status') return await runStatus(rest)

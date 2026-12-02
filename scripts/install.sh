@@ -489,6 +489,9 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
+if [ "$(id -u)" -ne 0 ] && [ -n "${PREFIX:-}" ] && command -v node >/dev/null 2>&1 && [ "$(node -p 'process.platform' 2>/dev/null || true)" = android ]; then
+  die "native Termux uses scripts/install-termux.sh from a source checkout; see docs/DEPLOYMENT.md (no sudo)"
+fi
 [ "$(id -u)" -eq 0 ] || die "installing a system service requires root; re-run with sudo"
 
 OS_NAME="$(uname -s)"
