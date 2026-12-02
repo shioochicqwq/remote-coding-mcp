@@ -57,6 +57,7 @@
           - id: tool-fs
             name: '@deepseek-ai/dsh-tool-fs'
             config:
+              edit: false
               readImage: false
               applyPatch: false
           - id: pareto-batch-edit

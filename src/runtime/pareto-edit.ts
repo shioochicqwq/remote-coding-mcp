@@ -1,5 +1,6 @@
 /**
- * Reused and adapted from `shioochicqwq/dsh-preset-pareto` v0.2.1 (commit 3f5e21d6, MIT):
+ * Reused and adapted from `shioochicqwq/dsh-preset-pareto` (commit 35f03cc, MIT):
+ * - Unified `normalizeEditArgs` supporting primary `edits[]` array + silent single-edit fallback
  * - Atomic ordered `batch_edit` engine (`applyAtomicEdits`)
  * - UTF-8 BOM preservation (`splitBom`), exact literal occurrence counting
  * - Per-file serialization queue (`withFileMutationQueue`) and temp-file atomic write (`atomicWriteText`)
@@ -14,6 +15,59 @@ export interface EditOperation {
   old_string: string
   new_string: string
   replace_all?: boolean
+}
+
+export interface FlexibleEditArgs {
+  edits?: EditOperation[]
+  old_string?: string
+  new_string?: string
+  replace_all?: boolean
+}
+
+export interface NormalizedEditArgs {
+  edits: EditOperation[]
+  isBatch: boolean
+}
+
+/**
+ * Normalizes primary `edits[]` batch arguments or silent single-edit fallback
+ * (`{ old_string, new_string, replace_all? }`) while rejecting conflicting or empty payloads.
+ */
+export function normalizeEditArgs(args: FlexibleEditArgs = {}): NormalizedEditArgs {
+  const hasEdits = args?.edits !== undefined
+  const hasSingle =
+    args?.old_string !== undefined ||
+    args?.new_string !== undefined ||
+    args?.replace_all !== undefined
+
+  if (hasEdits && hasSingle) {
+    throw new EditError(
+      'batch_edit accepts either edits[] or (old_string, new_string), not both.',
+      'EDIT_ARGS_CONFLICT',
+    )
+  }
+
+  if (hasEdits) {
+    return { edits: args.edits as EditOperation[], isBatch: true }
+  }
+
+  if (hasSingle) {
+    return {
+      edits: [
+        {
+          old_string: args.old_string as string,
+          new_string: args.new_string as string,
+          replace_all: Boolean(args.replace_all),
+        },
+      ],
+      isBatch: false,
+    }
+  }
+
+  throw new EditError(
+    'batch_edit requires a non-empty edits[] array (or old_string and new_string).',
+    'EDIT_ARGS_EMPTY',
+  )
 }
 
 export interface AtomicEditResult {
@@ -110,6 +164,9 @@ export function applyAtomicEdits(
 
   for (let i = 0; i < edits.length; i++) {
     const op = edits[i]
+    if (!op || typeof op !== 'object') {
+      throw new EditError(`Edit #${i + 1} must be an object with old_string and new_string.`, 'INVALID_EDIT_ITEM', i)
+    }
     const { old_string: oldStr, new_string: newStr, replace_all: replaceAll = false } = op
     if (typeof oldStr !== 'string' || oldStr.length === 0) {
       throw new EditError(`Edit #${i + 1} has an empty or non-string old_string.`, 'INVALID_OLD_STRING', i)

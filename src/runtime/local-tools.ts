@@ -7,6 +7,7 @@ import {
   atomicWriteText,
   EditError,
   type EditOperation,
+  normalizeEditArgs,
   resolveJailedPath,
   withFileMutationQueue,
 } from './pareto-edit.js'
@@ -445,9 +446,18 @@ export async function grepWorkspace(opts: GrepOptions): Promise<string> {
 export async function batchEditWorkspaceFile(opts: {
   workspaceRoot: string
   filePath: string
-  edits: EditOperation[]
+  edits?: EditOperation[]
+  old_string?: string
+  new_string?: string
+  replace_all?: boolean
   maxBatchSize?: number
 }): Promise<string> {
+  const { edits: normalizedEdits, isBatch } = normalizeEditArgs({
+    edits: opts.edits,
+    old_string: opts.old_string,
+    new_string: opts.new_string,
+    replace_all: opts.replace_all,
+  })
   const { absPath, relPath } = await resolveJailedPath(opts.workspaceRoot, opts.filePath)
   return withFileMutationQueue(absPath, async () => {
     const file = await fs.open(absPath, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0))
@@ -478,9 +488,12 @@ export async function batchEditWorkspaceFile(opts: {
     } finally {
       await file.close()
     }
-    const result = applyAtomicEdits(original, opts.edits, opts.maxBatchSize ?? 32, 4 * 1024 * 1024)
+    const result = applyAtomicEdits(original, normalizedEdits, opts.maxBatchSize ?? 32, 4 * 1024 * 1024)
     await atomicWriteText(absPath, result.content, { mode })
-    return `Applied ${result.operationsApplied} atomic edit(s) (${result.totalReplacements} replacement(s)) to ${relPath}.`
+    if (isBatch) {
+      return `Applied ${result.operationsApplied} atomic edit(s) (${result.totalReplacements} replacement(s)) to ${relPath}.`
+    }
+    return `Applied ${result.totalReplacements} replacement(s) to ${relPath}.`
   })
 }
 

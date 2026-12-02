@@ -15,6 +15,10 @@ const TOOL_HINTS = {
   batch_edit: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
   bash: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
 }
+const OPTIONAL_TOOLS = new Set(['batch_edit'])
+// Unified Pareto `edit` advertises `edits[]` as its primary schema while accepting
+// silent single-edit fallback keys (`old_string`, `new_string`, `replace_all`) at runtime.
+const EDIT_FALLBACK_KEYS = new Set(['old_string', 'new_string', 'replace_all'])
 const FORBIDDEN = ['sandbox_permissions', 'justification', 'run_in_background']
 const MAX_PENDING_CALLS = 8
 const MAX_FRAME_BYTES = 2 * 1024 * 1024
@@ -86,11 +90,15 @@ async function start(ctx, workspace, lifetime) {
   const { agent } = handle
   try {
     lifetime.throwIfAborted()
-    const catalog = new Map(Object.entries(TOOL_HINTS).map(([toolName, annotations]) => {
+    const catalog = new Map()
+    for (const [toolName, annotations] of Object.entries(TOOL_HINTS)) {
       const definition = ctx.tools.executable(toolName, agent)
-      if (!definition) throw new Error(`Pareto did not mount the reviewed tool ${toolName}`)
-      return [toolName, projectTool(definition, annotations, specTypeSchemas)]
-    }))
+      if (!definition) {
+        if (OPTIONAL_TOOLS.has(toolName)) continue
+        throw new Error(`Pareto did not mount the reviewed tool ${toolName}`)
+      }
+      catalog.set(toolName, projectTool(definition, annotations, specTypeSchemas))
+    }
     const server = new Server({ name, version }, {
       capabilities: { tools: { listChanged: false } },
       instructions: 'One local DSH Pareto Agent serves these coding tools. Bash runs in the foreground and is not a sandbox.',
@@ -105,7 +113,9 @@ async function start(ctx, workspace, lifetime) {
       if (!tool) return failure(`Unknown coding tool: ${JSON.stringify(toolName)}`)
       const forbidden = FORBIDDEN.filter((key) => Object.hasOwn(args, key))
       if (forbidden.length) return failure(`Unsupported arguments: ${forbidden.join(', ')}. Escalation and background execution are not available.`)
-      const unknown = Object.keys(args).filter((key) => !Object.hasOwn(tool.inputSchema.properties, key))
+      const unknown = Object.keys(args).filter(
+        (key) => !Object.hasOwn(tool.inputSchema.properties, key) && !(toolName === 'edit' && EDIT_FALLBACK_KEYS.has(key)),
+      )
       if (unknown.length) return failure(`Unexpected arguments: ${unknown.join(', ')}`)
       if (pending >= MAX_PENDING_CALLS) return failure('Too many pending coding calls; retry after earlier calls finish.')
       const signal = AbortSignal.any([lifetime, extra.mcpReq.signal])
