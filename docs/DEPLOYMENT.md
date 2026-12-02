@@ -38,9 +38,9 @@ Offline / local tarball install (e.g., preview builds built from source):
 
 ```bash
 npm ci && npm run build
-npm run build:release -- --version 0.3.0 --with-node
+npm run build:release -- --version 0.4.0 --with-node
 sudo bash scripts/install.sh \
-  --tarball release-artifacts/remote-coding-mcp-0.3.0-linux-x64.tar.gz \
+  --tarball release-artifacts/remote-coding-mcp-0.4.0-linux-x64.tar.gz \
   --sha256sums release-artifacts/SHA256SUMS
 ```
 
@@ -103,7 +103,7 @@ Build on a trusted machine or on the host:
 ```bash
 npm ci --ignore-scripts
 npm run build
-scripts/build-release.sh --version 0.3.0   # optional: verified tarball + SHA256SUMS
+scripts/build-release.sh --version 0.4.0   # optional: verified tarball + SHA256SUMS
 ```
 
 Install into a root-owned, versioned directory. The service never writes to it:
@@ -367,6 +367,9 @@ Remove the mount unit and the ext4 image only after you have decided not to keep
 ## 14. Workspace maintenance
 
 - `sudo rcm workspace list` lists the control-plane workspaces and their checkouts.
+- `WORKSPACE_SHARING` controls cross-client access. The default `all` lets every registered client (for example Gemini and ChatGPT) list and use every workspace; ownership, job-log visibility, and the single-writer lease are unchanged. Set `WORKSPACE_SHARING=explicit` in `isolated.env` to require per-workspace grants instead, then find the workspace ID with `sudo rcm workspace list` and the recipient's ID with `sudo rcm client list` and run `sudo rcm workspace share <workspace-id> <oauth-client-id>`; use `sudo rcm workspace unshare <workspace-id> <oauth-client-id>` to revoke access. These commands use the manual OAuth registry configured for the isolated service. The registry administrator confirms each change, or passes `--yes` explicitly. No service restart, new client token, or workspace copy is needed.
+- The recipient finds the original workspace with `list_workspaces` and should use its bound runtime's MCP endpoint if it differs from their current endpoint. `mcp:write` is still required for writes. An active job holds the checkout's exclusive write lease; competing operations may return “active operation” and should be retried after it finishes. Job output and controls remain private to their initiator. Revocation blocks further access but does not cancel a call or job already running; finish or cancel the job before revoking if it must stop immediately.
+- Only share with clients you trust to edit the checkout, run code from it, and publish its assigned branch. A write lease prevents overlapping RCM operations, not conflicting edits from stale reads, direct filesystem writes by a host process, or unsandboxed commands that keep running outside their managed job lifetime.
 - `sudo rcm workspace clean --yes` previews, then deletes checkouts; `--force` allows a dirty tree, `--all` also drops records whose checkout is already gone. Workspaces with running jobs are refused.
 - The control-plane lifecycle command is `workspace list|clean|purge|sync|prune-logs`. It excludes running jobs and unpublished or dirty trees from cleanup, prunes old job logs, and can fast-forward a workspace to its published assigned branch. Destructive subcommands preview unless `--yes` is passed. It reads `DATA_DIR` and `WORKSPACE_DIR` from the process environment (not from `isolated.env`), so run it as the service user with those two paths; running it as root would rewrite `state/*.json` as root and break the service's own writes:
 

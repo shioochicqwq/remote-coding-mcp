@@ -185,21 +185,22 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
     ;(server.registerTool as Function)(name, meta, handler)
   }
   async function fileOperationResult(workspaceId: string, input: WorkspaceFileOperation): Promise<WorkspaceFileResult> {
-    const ws = await deps.workspaces.requireWorkspace(workspaceId, access.principal)
-    const bound = ws.runtimeProvider ?? 'native'
-    if (bound !== activeProvider) {
-      throw new Error(`Workspace "${ws.id}" is bound to runtime_provider="${bound}", not "${activeProvider}". Connect to /mcp/${bound} to use its tool catalog.`)
-    }
-    if (deps.config.deploymentProfile === 'isolated' && deps.config.execBackend === 'sandbox') {
-      return deps.workspaces.withWorkspaceLock(ws.id, () => runWorkspaceFileOperationResult(ws.checkoutDir, input))
-    }
-    const operation = { ...input, workspaceRoot: ws.checkoutDir }
-    switch (operation.kind) {
-      case 'read': return readWorkspaceFileContent(operation)
-      case 'grep': return { text: await grepWorkspace(operation) }
-      case 'edit': return { text: await batchEditWorkspaceFile(operation) }
-      case 'write': return { text: await writeWorkspaceFile(operation) }
-    }
+    return deps.workspaces.withAuthorizedWorkspace(workspaceId, access.principal, async (ws) => {
+      const bound = ws.runtimeProvider ?? 'native'
+      if (bound !== activeProvider) {
+        throw new Error(`Workspace "${ws.id}" is bound to runtime_provider="${bound}", not "${activeProvider}". Connect to /mcp/${bound} to use its tool catalog.`)
+      }
+      if (deps.config.deploymentProfile === 'isolated' && deps.config.execBackend === 'sandbox') {
+        return runWorkspaceFileOperationResult(ws.checkoutDir, input)
+      }
+      const operation = { ...input, workspaceRoot: ws.checkoutDir }
+      switch (operation.kind) {
+        case 'read': return readWorkspaceFileContent(operation)
+        case 'grep': return { text: await grepWorkspace(operation) }
+        case 'edit': return { text: await batchEditWorkspaceFile(operation) }
+        case 'write': return { text: await writeWorkspaceFile(operation) }
+      }
+    })
   }
   async function fileOperation(workspaceId: string, input: WorkspaceFileOperation): Promise<string> {
     return (await fileOperationResult(workspaceId, input)).text
@@ -211,7 +212,7 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
     const handler: ToolHandler = async (args: z.infer<typeof callModelInput>, { signal }) => {
       try {
         const ws = await deps.workspaces.requireWorkspace(args.workspace_id, principal)
-        // Development's workspace lookup is not owner-scoped. Never treat ownerless records as owned.
+        // Model credentials stay tied to the workspace owner even when the checkout is shared.
         if (ws.principal !== principal) throw new Error('Workspace owner mismatch.')
       } catch {
         return textErr('Workspace not found or not accessible.')
@@ -472,12 +473,11 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
         },
         async (args, extra) => {
           try {
-            const ws = await deps.workspaces.requireWorkspace(args.workspace_id, access.principal)
-            const bound = ws.runtimeProvider ?? 'native'
-            if (bound !== activeExternal.id) {
-              throw new Error(`Workspace "${ws.id}" is bound to runtime_provider="${bound}", not "${activeExternal.id}". Connect to /mcp/${bound}.`)
-            }
-            return await deps.workspaces.withWorkspaceLock(ws.id, async () => {
+            return await deps.workspaces.withAuthorizedWorkspace(args.workspace_id, access.principal, async (ws) => {
+              const bound = ws.runtimeProvider ?? 'native'
+              if (bound !== activeExternal.id) {
+                throw new Error(`Workspace "${ws.id}" is bound to runtime_provider="${bound}", not "${activeExternal.id}". Connect to /mcp/${bound}.`)
+              }
               const handle = await activeExternal.provider.openWorkspace({
                 principal: access.principal,
                 workspaceId: ws.id,

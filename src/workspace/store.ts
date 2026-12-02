@@ -30,6 +30,8 @@ export type JobStatus =
 export interface JobRecord {
   id: string
   workspaceId: string
+  /** Initiating OAuth client; legacy isolated jobs belong to the workspace owner. */
+  principal?: string
   command: string
   status: JobStatus
   exitCode: number | null

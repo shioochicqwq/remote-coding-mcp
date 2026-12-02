@@ -36,7 +36,7 @@ export const MAIN_USAGE = [
   '',
   'Advanced & low-level commands:',
   '  client create|export|list|revoke          manage OAuth clients directly',
-  '  workspace list|clean                      inspect and clean workspace checkouts',
+  '  workspace list|clean|share|unshare        inspect, clean, or share workspace checkouts',
   '  model setup|status|test                   configure, inspect and probe the model broker',
   '  proxy init <caddy|cloudflared|tailscale>  generate HTTPS reverse-proxy config snippets',
   '  dev [--init]                              start local dev server with .env loading',

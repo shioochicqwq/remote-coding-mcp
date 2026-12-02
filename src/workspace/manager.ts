@@ -7,7 +7,9 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { isRepoAllowed, type ServerConfig } from '../config.js'
-import { StateStore, type WorkspaceRecord } from './store.js'
+import { StateStore, type JobRecord, type WorkspaceRecord } from './store.js'
+import { hasWorkspaceGrant, WORKSPACE_ID } from './grants.js'
+import { listManualClients } from '../auth/client-registry.js'
 import { GitBroker, type WorkerGit } from './git-broker.js'
 import { runSandbox } from '../runtime/sandbox-runner.js'
 
@@ -402,7 +404,8 @@ async function runHostWorkerGit(
   })
 }
 
-export class WorkspaceManager {  private readonly broker?: GitBroker
+export class WorkspaceManager {
+  private readonly broker?: GitBroker
   private readonly leases = new WorkspaceLeaseRegistry()
   private readonly leaseContext = new AsyncLocalStorage<ReadonlySet<string>>()
   /** Worker Git injection is for local tests only and replaces the sandbox launcher. */
@@ -637,21 +640,64 @@ export class WorkspaceManager {  private readonly broker?: GitBroker
     return record
   }
 
+  private async workspaceAccess(ws: WorkspaceRecord, principal?: string): Promise<'owner' | 'shared' | null> {
+    if (!principal || !ws.principal || !WORKSPACE_ID.test(ws.id) ||
+        ws.checkoutDir !== path.join(this.config.workspaceDir, ws.id, 'checkout')) return null
+    if (ws.principal === principal) return 'owner'
+    if (!isRepoAllowed(ws.repository, this.config.allowedRepos) || !this.config.oauthClientRegistry) return null
+    try {
+      if (this.config.workspaceSharing === 'all') {
+        // Any registered client may use any workspace; unregistered principals stay isolated.
+        const clients = await listManualClients(this.config.oauthClientRegistry)
+        return clients.some((client) => client.clientId === principal) ? 'shared' : null
+      }
+      return await hasWorkspaceGrant(this.config.oauthClientRegistry, ws, principal) ? 'shared' : null
+    } catch {
+      // Bad registry entries never widen access or disclose another client's workspaces.
+      return null
+    }
+  }
+
   async listWorkspaces(principal?: string): Promise<WorkspaceRecord[]> {
     const workspaces = await this.store.listWorkspaces()
-    return !this.broker ? workspaces : workspaces.filter(ws => Boolean(principal && ws.principal === principal))
+    if (!this.broker) return workspaces
+    const visible: WorkspaceRecord[] = []
+    for (const ws of workspaces) {
+      if (await this.workspaceAccess(ws, principal)) visible.push(ws)
+    }
+    return visible
   }
 
   async requireWorkspace(workspaceId: string, principal?: string): Promise<WorkspaceRecord> {
     const ws = await this.store.getWorkspace(workspaceId)
-    if (!ws || (this.broker && (!principal || ws.principal !== principal ||
-        !/^ws_[a-f0-9]{24}$/.test(workspaceId) || ws.checkoutDir !== path.join(this.config.workspaceDir, workspaceId, 'checkout')))) {
+    if (!ws || (this.broker && (ws.id !== workspaceId || !await this.workspaceAccess(ws, principal)))) {
       throw new Error(
         `Workspace "${workspaceId}" not found. Call list_workspaces to inspect available workspaces or open_workspace to create one.`,
       )
     }
     this.assertRepoAllowed(ws.repository)
     return ws
+  }
+
+  /** Authorize after acquiring the lease, so queued work sees any intervening revocation. */
+  async withAuthorizedWorkspace<T>(
+    id: string, principal: string | undefined, fn: (workspace: WorkspaceRecord) => Promise<T>,
+  ): Promise<T> {
+    if (!this.broker) return this.withWorkspaceLock(id, async () => fn(await this.requireWorkspace(id, principal)))
+    await this.requireWorkspace(id, principal)
+    return this.withWorkspaceLock(id, async () => fn(await this.requireWorkspace(id, principal)))
+  }
+
+  /** Job data and control stay private to the initiating client. Old jobs belong to the workspace owner. */
+  async canAccessJob(job: JobRecord, principal?: string): Promise<boolean> {
+    if (!this.broker) return true
+    if (!principal || (job.principal !== undefined && job.principal !== principal)) return false
+    try {
+      const ws = await this.requireWorkspace(job.workspaceId, principal)
+      return (job.principal ?? ws.principal) === principal
+    } catch {
+      return false
+    }
   }
 
   /**
@@ -858,10 +904,9 @@ export class WorkspaceManager {  private readonly broker?: GitBroker
     shortStatus: string
     recentCommits: string
   }> {
-    const ws = await this.requireWorkspace(workspaceId, principal)
-    const git = (args: string[]): Promise<GitResult> =>
-      this.runWorkspaceGit(ws, args, { maxOutputBytes: 64 * 1024, timeoutMs: 10_000 })
-    return this.withWorkspaceLock(ws.id, async () => {
+    return this.withAuthorizedWorkspace(workspaceId, principal, async (ws) => {
+      const git = (args: string[]): Promise<GitResult> =>
+        this.runWorkspaceGit(ws, args, { maxOutputBytes: 64 * 1024, timeoutMs: 10_000 })
       const branchRes = await git(['rev-parse', '--abbrev-ref', 'HEAD'])
       const headRes = await git(['rev-parse', '--short', 'HEAD'])
       const statusRes = await git(['status', '--porcelain=v1'])
@@ -890,8 +935,7 @@ export class WorkspaceManager {  private readonly broker?: GitBroker
     workspaceId: string,
     opts: { branch?: string; setUpstream?: boolean; principal?: string } = {},
   ): Promise<{ branch: string; headCommit: string; output: string }> {
-    const ws = await this.requireWorkspace(workspaceId, opts.principal)
-    return this.withWorkspaceLock(ws.id, async () => {
+    return this.withAuthorizedWorkspace(workspaceId, opts.principal, async (ws) => {
       if (this.broker) {
         if (!ws.assignedBranch) throw new Error('Workspace has no trusted branch assignment')
         if (opts.branch && opts.branch !== ws.assignedBranch) throw new Error('Only the assigned task branch can be pushed')

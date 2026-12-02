@@ -163,8 +163,7 @@ export class JobManager {
     /** Keep stdin pipe open so subsequent job_status calls can write stdin or close EOF. */
     stdinOpen?: boolean
   }): Promise<ExecResult> {
-    const ws = await this.workspaces.requireWorkspace(input.workspaceId, input.principal)
-    const workingDir = await this.resolveWorkingDir(ws.checkoutDir, input.cwd)
+    await this.workspaces.requireWorkspace(input.workspaceId, input.principal)
     const network = input.network ?? 'off'
     if (network !== 'off' && network !== 'dependencies') {
       throw new Error(`Unsupported network mode "${String(input.network)}". Use "off" or "dependencies".`)
@@ -190,11 +189,13 @@ export class JobManager {
 
     const jobId = `job_${crypto.randomBytes(12).toString('hex')}`
     const logPath = path.join(this.logsDir, `${jobId}.log`)
-    const releaseWorkspace = this.workspaces.reserveWorkspace(ws.id)
+    const releaseWorkspace = this.workspaces.reserveWorkspace(input.workspaceId)
     this.pendingJobs++
     let pending = true
     let egress: DependencyProxyHandle | null = null
     try {
+      const ws = await this.workspaces.requireWorkspace(input.workspaceId, input.principal)
+      const workingDir = await this.resolveWorkingDir(ws.checkoutDir, input.cwd)
       await fs.writeFile(logPath, '', { mode: 0o600, flag: 'wx' })
 
       const timeoutMs = Math.min(
@@ -219,6 +220,7 @@ export class JobManager {
       const record: JobRecord = {
         id: jobId,
         workspaceId: ws.id,
+        principal: input.principal,
         command: input.command,
         status: 'running',
         exitCode: null,
@@ -457,11 +459,8 @@ export class JobManager {
   private async requireJob(jobId: string, principal?: string): Promise<JobRecord> {
     const notFound = () => new Error(`Job "${jobId}" not found.`)
     const job = await this.store.getJob(jobId)
-    if (!job) throw notFound()
-    if (this.config.deploymentProfile === 'isolated') {
-      // Do not disclose a foreign workspace ID or distinguish its jobs from missing jobs.
-      await this.workspaces.requireWorkspace(job.workspaceId, principal).catch(() => { throw notFound() })
-    }
+    // Do not disclose jobs started by another client, even in a shared checkout.
+    if (!job || !await this.workspaces.canAccessJob(job, principal)) throw notFound()
     return job
   }
 

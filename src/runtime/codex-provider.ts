@@ -44,7 +44,6 @@ interface ActiveCodexJob {
   cancelRequested: boolean
   releaseWorkspace: () => void
   finished: Promise<JobRecord>
-  resolveFinished: (record: JobRecord) => void
 }
 
 interface PendingRpc {
@@ -247,7 +246,7 @@ export class CodexAppServerProvider implements RuntimeProvider {
 
     const initResult = (await this.sendRequest(
       'initialize',
-      { clientInfo: { name: 'remote-coding-mcp', version: '0.3.0' }, capabilities: {} },
+      { clientInfo: { name: 'remote-coding-mcp', version: '0.4.0' }, capabilities: {} },
       CONTROL_RPC_TIMEOUT_MS,
     )) as { userAgent?: string }
     if (typeof initResult?.userAgent === 'string') {
@@ -408,10 +407,7 @@ export class CodexAppServerProvider implements RuntimeProvider {
     const notFound = () => new Error(`Job "${jobId}" not found.`)
     if (!this.store || !this.workspaces) throw new Error('Codex provider is not attached to RCM state store.')
     const job = await this.store.getJob(jobId)
-    if (!job || job.runtimeProvider !== 'codex') throw notFound()
-    if (this.config.deploymentProfile === 'isolated') {
-      await this.workspaces.requireWorkspace(job.workspaceId, principal).catch(() => { throw notFound() })
-    }
+    if (!job || job.runtimeProvider !== 'codex' || !await this.workspaces.canAccessJob(job, principal)) throw notFound()
     return job
   }
 
@@ -426,10 +422,7 @@ export class CodexAppServerProvider implements RuntimeProvider {
     principal?: string
   }): Promise<ExecResult> {
     if (!this.store || !this.workspaces) throw new Error('Codex provider is not attached to RCM state store.')
-    const ws = await this.workspaces.requireWorkspace(input.workspaceId, input.principal)
-    const resolvedCwd = input.cwd
-      ? (await resolveJailedPath(ws.checkoutDir, input.cwd)).absPath
-      : await fsPromises.realpath(ws.checkoutDir)
+    await this.workspaces.requireWorkspace(input.workspaceId, input.principal)
     if (this.active.size + this.pendingJobs >= this.config.maxConcurrentJobs) {
       throw new Error(
         `Concurrent job limit reached (${this.config.maxConcurrentJobs} running). Check job_status or cancel a running job first.`,
@@ -441,7 +434,7 @@ export class CodexAppServerProvider implements RuntimeProvider {
     const jobId = `job_${crypto.randomBytes(12).toString('hex')}`
     const processId = `proc_${crypto.randomBytes(10).toString('hex')}`
     const logPath = path.join(this.logsDir, `${jobId}.log`)
-    const lease = await this.workspaces.acquireWorkspaceLease(ws.id, 'write', { timeoutMs: 0 }).catch(() => {
+    const lease = await this.workspaces.acquireWorkspaceLease(input.workspaceId, 'write', { timeoutMs: 0 }).catch(() => {
       throw new Error('Workspace has an active operation; retry after it completes.')
     })
     const releaseWorkspace = () => lease.release()
@@ -449,6 +442,10 @@ export class CodexAppServerProvider implements RuntimeProvider {
     let pending = true
 
     try {
+      const ws = await this.workspaces.requireWorkspace(input.workspaceId, input.principal)
+      const resolvedCwd = input.cwd
+        ? (await resolveJailedPath(ws.checkoutDir, input.cwd)).absPath
+        : await fsPromises.realpath(ws.checkoutDir)
       await fsPromises.writeFile(logPath, '', { mode: 0o600, flag: 'wx' })
       const timeoutMs = Math.min(
         this.config.maxJobTimeoutMs,
@@ -460,6 +457,7 @@ export class CodexAppServerProvider implements RuntimeProvider {
       const record: JobRecord = {
         id: jobId,
         workspaceId: ws.id,
+        principal: input.principal,
         command: input.command,
         status: 'running',
         exitCode: null,
@@ -475,7 +473,9 @@ export class CodexAppServerProvider implements RuntimeProvider {
 
       const logStream = createWriteStream(logPath, { flags: 'a' })
       let resolveFinished!: (rec: JobRecord) => void
-      const finished = new Promise<JobRecord>((r) => { resolveFinished = r })
+      let rejectFinished!: (err: unknown) => void
+      const finished = new Promise<JobRecord>((resolve, reject) => { resolveFinished = resolve; rejectFinished = reject })
+      void finished.catch(() => {})
       const activeJob: ActiveCodexJob = {
         id: jobId,
         processId,
@@ -487,7 +487,6 @@ export class CodexAppServerProvider implements RuntimeProvider {
         cancelRequested: false,
         releaseWorkspace,
         finished,
-        resolveFinished,
       }
       this.active.set(jobId, activeJob)
       this.byProcessId.set(processId, activeJob)
@@ -515,13 +514,12 @@ export class CodexAppServerProvider implements RuntimeProvider {
         await this.store!.saveJob(current)
         ws.updatedAt = Date.now()
         await this.store!.saveWorkspace(ws)
-        this.active.delete(jobId)
-        this.byProcessId.delete(processId)
-        releaseWorkspace()
-        resolveFinished(current)
+        return current
       }
 
       const shell = resolveShell()
+      // Let the app-server enforce the execution deadline. An RPC-side timeout would
+      // release the checkout while the process might still be writing to it.
       void this.sendRequest(
         'command/exec',
         {
@@ -534,7 +532,6 @@ export class CodexAppServerProvider implements RuntimeProvider {
           outputBytesCap: LOG_LIMIT_BYTES,
           sandboxPolicy: { type: 'dangerFullAccess' },
         },
-        timeoutMs + 30_000,
       ).then(
         (res) => {
           const out = res as { exitCode?: number; stdout?: string; stderr?: string }
@@ -542,7 +539,11 @@ export class CodexAppServerProvider implements RuntimeProvider {
           return finalize({ exitCode: typeof out.exitCode === 'number' ? out.exitCode : 0, fallbackOut })
         },
         () => finalize({ exitCode: null, interrupted: true }),
-      )
+      ).finally(() => {
+        this.active.delete(jobId)
+        this.byProcessId.delete(processId)
+        releaseWorkspace()
+      }).then(resolveFinished, rejectFinished)
 
       this.pendingJobs--
       pending = false

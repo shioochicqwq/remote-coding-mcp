@@ -4,7 +4,7 @@ import { parseDependencyAllowHosts } from './net/host-policy.js'
 import { assertModelBrokerSocketPath } from './net/model-broker.js'
 import { evaluateRuntimeMatrix, type RuntimeProviderId, type RuntimeToolMode } from './runtime/provider.js'
 
-export const SERVICE_VERSION = '0.3.0'
+export const SERVICE_VERSION = '0.4.0'
 
 export type AuthMode = 'oauth21' | 'bearer' | 'none'
 export type ExecBackend = 'local' | 'podman' | 'sandbox'
@@ -57,7 +57,14 @@ export interface ServerConfig {
   allowImageContent: boolean
   /** Administrator-selected absolute Unix socket path. Empty disables the model tool. */
   modelBrokerSocket: string
+  /**
+   * Cross-client workspace access: `all` shares every workspace with every registered
+   * client by default, `explicit` requires an administrator grant per workspace.
+   */
+  workspaceSharing: WorkspaceSharingMode
 }
+
+export type WorkspaceSharingMode = 'all' | 'explicit'
 
 function parseIntEnv(name: string, fallback: number, min = 1): number {
   const raw = process.env[name]
@@ -239,6 +246,7 @@ export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig 
     },
     allowImageContent,
     modelBrokerSocket: process.env.MODEL_BROKER_SOCKET ?? '',
+    workspaceSharing: (process.env.WORKSPACE_SHARING ?? '').trim().toLowerCase() === 'explicit' ? 'explicit' : 'all',
     ...overrides,
     runtimeInstallPaths: {
       ...runtimeInstallPaths,
