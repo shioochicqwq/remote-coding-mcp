@@ -5,21 +5,44 @@ import path from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { createManualClient, listManualClients, rotateManualClient, validManualRedirect } from '../auth/client-registry.js'
 import { booleanFlag, numberFlag, parseFlags, stringFlag, unknownPositionals } from './args.js'
-import { CLIENT_PRESETS } from './client.js'
+import { assertWindowsPrivateFile, assertWindowsPrivatePaths, ensureWindowsPrivateDirectory } from '../platform/windows-acl.js'
+import { resolveClientPreset } from './client.js'
 import { formatInstallHint } from './deps.js'
 import { verifyPublicEndpoint, renderEndpointVerification } from './https-setup.js'
 import { resolveLayout } from './layout.js'
 import { resolveGithubToken, validateAllowedRepos } from './serverenv.js'
 import { startQuickGate, type QuickTunnel } from './quick-tunnel.js'
-import { AUTO_TUNNEL_ORDER, TUNNEL_PROVIDERS, parseTunnelProvider, stableProvider, startProvider, fixedHttpsOrigin, type TunnelProviderId } from './tunnel-provider.js'
+import { automaticTunnelOrder, availableTunnelProviders, tunnelProviderAvailability, tunnelInstallHint, parseTunnelProvider, stableProvider, startProvider, fixedHttpsOrigin, type TunnelProviderId } from './tunnel-provider.js'
 import { CliError, createOutput, httpRequest, isRoot, Prompter, which } from './util.js'
 
 export async function ensurePrivateDirectory(dir: string): Promise<void> {
+  if (process.platform === 'win32') { ensureWindowsPrivateDirectory(dir); return }
   await fs.mkdir(dir, { recursive: true, mode: 0o700 })
   const info = await fs.lstat(dir)
   if (!info.isDirectory() || info.uid !== process.getuid?.() || (info.mode & 0o077) !== 0) {
     throw new CliError(`Quick Connect requires a private, user-owned directory: ${dir}`)
   }
+}
+
+export function quickBaseDirectory(platform: NodeJS.Platform = process.platform, home = os.homedir(), env: NodeJS.ProcessEnv = process.env): string {
+  if (platform === 'win32') return path.win32.join(env.LOCALAPPDATA || path.win32.join(home, 'AppData', 'Local'), 'remote-coding-mcp', 'quick')
+  if (platform === 'darwin') return path.posix.join(home, 'Library', 'Application Support', 'remote-coding-mcp', 'quick')
+  return path.posix.join(home, '.local', 'share', 'remote-coding-mcp', 'quick')
+}
+
+export function quickPlatformPolicy(platform: NodeJS.Platform, fullAccess: boolean, experimentalWindows: boolean): { allowPublicMacos: boolean; allowWindowsOAuth: boolean } {
+  if (!['linux', 'android', 'darwin', 'win32'].includes(platform)) throw new CliError('Quick Connect is not supported on this platform.')
+  if (platform !== 'linux' && !fullAccess) throw new CliError('This platform requires explicit --full-access; no supported kernel sandbox is available.')
+  if (platform === 'win32' && !experimentalWindows) throw new CliError('Native Windows Quick Connect requires --experimental-windows --full-access.', 'Use WSL2 for sandboxed mode.')
+  if (experimentalWindows && platform !== 'win32') throw new CliError('--experimental-windows is only for native Windows.')
+  // Running the public tunnel command with explicit full-access consent is the macOS opt-in.
+  return { allowPublicMacos: platform === 'darwin', allowWindowsOAuth: platform === 'win32' }
+}
+
+async function checkPrivateFile(filename: string): Promise<void> {
+  if (process.platform === 'win32') { assertWindowsPrivateFile(filename); return }
+  const info = await fs.lstat(filename)
+  if (!info.isFile() || info.nlink !== 1 || info.uid !== process.getuid?.() || (info.mode & 0o077) !== 0) throw new CliError('Expected a private, user-owned regular file: ' + filename)
 }
 
 export async function takeQuickLock(root: string): Promise<() => Promise<void>> {
@@ -46,10 +69,11 @@ export async function issueQuickClient(registry: string, secretFile: string, red
   return id
 }
 
-export async function issueStableClient(root: string, registry: string, origin: string, redirect: string, rebind: boolean) {
+export async function issueStableClient(root: string, registry: string, origin: string, redirect: string, rebind: boolean, label = 'Gemini') {
   const metadata = path.join(root, 'binding.json')
   let prior: { origin: string; redirect: string; file: string; id: string } | undefined
   try {
+    await checkPrivateFile(metadata)
     prior = JSON.parse(await fs.readFile(metadata, 'utf8'))
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
@@ -62,8 +86,7 @@ export async function issueStableClient(root: string, registry: string, origin: 
   if (prior && !rebind) {
     if (!/^client-[a-f0-9]{24}\.json$/.test(prior.file)) throw new CliError('Invalid stable credential reference.')
     const secretFile = path.join(root, prior.file)
-    const info = await fs.lstat(secretFile)
-    if (!info.isFile() || info.uid !== process.getuid?.() || (info.mode & 0o077) !== 0) throw new CliError('Unsafe stable credential file.')
+    await checkPrivateFile(secretFile)
     const secret = JSON.parse(await fs.readFile(secretFile, 'utf8')) as { client_id: string; client_secret: string; redirect_uri: string }
     if (clients.length !== 1 || clients[0].clientId !== prior.id || secret.client_id !== prior.id ||
         secret.redirect_uri !== redirect || clients[0].redirectUris[0] !== redirect ||
@@ -75,7 +98,7 @@ export async function issueStableClient(root: string, registry: string, origin: 
   if (!prior && clients.length && !rebind) throw new CliError('Stable binding metadata is missing. Use --rebind to recover explicitly.')
   const file = 'client-' + randomBytes(12).toString('hex') + '.json'
   const secretFile = path.join(root, file)
-  const clientId = await issueQuickClient(registry, secretFile, redirect)
+  const clientId = await issueQuickClient(registry, secretFile, redirect, label)
   const stage = path.join(root, '.binding-' + randomBytes(12).toString('hex'))
   await fs.writeFile(stage, JSON.stringify({ origin, redirect, file, id: clientId }) + '\n', { mode: 0o600, flag: 'wx' })
   await fs.rename(stage, metadata)
@@ -84,11 +107,13 @@ export async function issueStableClient(root: string, registry: string, origin: 
 }
 
 export async function runQuick(argv: readonly string[]): Promise<number> {
-  const parsed = parseFlags(argv, { provider: 'string', origin: 'string', port: 'number', 'ssh-key': 'string', 'ngrok-token-file': 'string', 'credentials-file': 'string', rebind: 'boolean', repos: 'string', 'github-token-file': 'string', 'redirect-uri': 'string', 'full-access': 'boolean', yes: 'boolean', help: 'boolean' })
+  const parsed = parseFlags(argv, { provider: 'string', client: 'string', 'experimental-windows': 'boolean', 'list-providers': 'boolean', json: 'boolean', origin: 'string', port: 'number', 'ssh-key': 'string', 'ngrok-token-file': 'string', 'credentials-file': 'string', rebind: 'boolean', repos: 'string', 'github-token-file': 'string', 'redirect-uri': 'string', 'full-access': 'boolean', yes: 'boolean', help: 'boolean' })
   if (booleanFlag(parsed.flags, 'help')) {
     console.log([
       'Usage: rcm quick [--repos owner/repo] [--github-token-file FILE] [--redirect-uri URI] [--full-access --yes]',
-      'Choose a temporary or stable tunnel provider; Gemini OAuth in the foreground.',
+      'Choose a temporary or stable tunnel provider; client OAuth in the foreground.',
+      '  --client gemini|chatgpt|claude|cursor|codex (default: gemini)',
+      '  --list-providers [--json]  read-only provider capabilities and dependencies',
       '  --provider auto|cloudflare-quick|tunnl|localhost-run|tunnl-stable|ngrok|tailscale|cloudflare-named|custom',
       '  --ssh-key ABS_PATH    linked dedicated key for tunnl-stable',
       '  --ngrok-token-file FILE    private ngrok agent token file (or NGROK_AUTHTOKEN)',
@@ -96,24 +121,30 @@ export async function runQuick(argv: readonly string[]): Promise<number> {
       '  --origin HTTPS_URL --port PORT    custom proxy forwarding to the RCM gate',
       '  --rebind    rotate stable client credentials and accept a changed origin/callback',
       'Install your chosen provider CLI first. Separate private profiles preserve credentials for fixed addresses.',
-      'Linux defaults to bubblewrap. Termux needs explicit --full-access. Windows and macOS pending native OAuth/public-origin validation.',
+      'Linux defaults to bubblewrap. Termux and macOS require --full-access; Windows also requires --experimental-windows. Desktop support is experimental.',
       'Ctrl+C stops the session. Temporary addresses require rebinding; stable addresses preserve OAuth.',
     ].join('\n'))
     return 0
   }
   if (parsed.positional.length) unknownPositionals('quick', parsed.positional)
-  if (isRoot()) throw new CliError('Quick Connect must run as a regular user, never as root.')
-  if (process.platform !== 'linux' && process.platform !== 'android') {
-    throw new CliError('Quick Connect currently supports Linux and native Termux.', 'macOS and Windows native service support is being validated separately.')
+  if (booleanFlag(parsed.flags, 'list-providers')) {
+    const entries = tunnelProviderAvailability()
+    if (booleanFlag(parsed.flags, 'json')) console.log(JSON.stringify(entries, null, 2))
+    else for (const item of entries) console.log(`${item.id}: ${!item.supported ? 'not supported' : item.installed === false ? 'dependency missing' : 'available'} (${item.stable ? 'stable' : 'temporary'})`)
+    return 0
   }
+  if (booleanFlag(parsed.flags, 'json')) throw new CliError('--json is only supported with --list-providers.')
+  if (isRoot()) throw new CliError('Quick Connect must run as a regular user, never as root.')
   const fullAccess = booleanFlag(parsed.flags, 'full-access')
-  if (process.platform === 'android' && !fullAccess) throw new CliError('Termux Quick Connect requires explicit --full-access.')
+  const platformPolicy = quickPlatformPolicy(process.platform, fullAccess, booleanFlag(parsed.flags, 'experimental-windows'))
   if (!fullAccess && !which('bwrap')) throw new CliError('The default sandbox requires bubblewrap.', formatInstallHint('bwrap'))
+  const client = resolveClientPreset(stringFlag(parsed.flags, 'client') ?? 'gemini')
   const output = createOutput(false)
   const prompt = new Prompter()
   const provider = parseTunnelProvider(stringFlag(parsed.flags, 'provider') ?? (process.stdin.isTTY
-    ? await prompt.choose('Connection provider', TUNNEL_PROVIDERS.map(p => ({ value: p.id, label: p.label })), 'auto')
+    ? await prompt.choose('Connection provider', availableTunnelProviders().map(p => ({ value: p.id, label: p.label })), 'auto')
     : 'auto'))
+  if (!availableTunnelProviders().some(p => p.id === provider)) throw new CliError('Provider not supported on this platform yet.', 'Choose a supported provider or a custom endpoint.')
   const stable = stableProvider(provider)
   let explicitOrigin = stringFlag(parsed.flags, 'origin')
   let credentialsFile = stringFlag(parsed.flags, 'credentials-file')
@@ -132,10 +163,22 @@ export async function runQuick(argv: readonly string[]): Promise<number> {
   if (!Number.isInteger(port) || (port !== 0 && (port < 1024 || port > 65535))) throw new CliError('Gate port must be 1024–65535.')
   if (provider === 'custom' && (!port || !explicitOrigin)) throw new CliError('Custom endpoint needs --origin and --port.')
   if (booleanFlag(parsed.flags, 'rebind') && !stable) throw new CliError('--rebind is only used with stable tunnel profiles.')
-  const baseRoot = path.join(os.homedir(), '.local', 'share', 'remote-coding-mcp', 'quick')
+  const baseRoot = quickBaseDirectory()
+  if (process.platform === 'win32') await ensurePrivateDirectory(path.dirname(baseRoot))
   await ensurePrivateDirectory(baseRoot)
-  const root = provider === 'auto' || provider === 'cloudflare-quick' ? baseRoot : path.join(baseRoot, 'providers', provider)
-  await ensurePrivateDirectory(root)
+  let root = baseRoot
+  if (client.id !== 'gemini') {
+    const clients = path.join(root, 'client-profiles')
+    await ensurePrivateDirectory(clients)
+    root = path.join(clients, client.id)
+    await ensurePrivateDirectory(root)
+  }
+  if (provider !== 'auto' && provider !== 'cloudflare-quick') {
+    const providers = path.join(root, 'providers')
+    await ensurePrivateDirectory(providers)
+    root = path.join(providers, provider)
+    await ensurePrivateDirectory(root)
+  }
   const layout = resolveLayout({ prefix: path.join(root, 'app'), etc: path.join(root, 'etc'), varRoot: path.join(root, 'var') }, {})
   let sshKey = stringFlag(parsed.flags, 'ssh-key')
   let ngrokToken: string | undefined
@@ -149,8 +192,7 @@ export async function runQuick(argv: readonly string[]): Promise<number> {
     if (provider === 'ngrok') {
       const tokenFile = stringFlag(parsed.flags, 'ngrok-token-file')
       if (tokenFile) {
-        const info = await fs.lstat(tokenFile)
-        if (!info.isFile() || info.uid !== process.getuid?.() || (info.mode & 0o077) !== 0) throw new CliError('ngrok token file must be private and user-owned.')
+        await checkPrivateFile(path.resolve(tokenFile))
         ngrokToken = (await fs.readFile(tokenFile, 'utf8')).trim()
       } else ngrokToken = process.env.NGROK_AUTHTOKEN
       if (!ngrokToken && process.stdin.isTTY) ngrokToken = await prompt.askSecret('ngrok agent authtoken (dashboard.ngrok.com)')
@@ -161,14 +203,17 @@ export async function runQuick(argv: readonly string[]): Promise<number> {
       if (!booleanFlag(parsed.flags, 'yes') && !await prompt.askYesNo('Accept unsandboxed remote execution?', false)) throw new CliError('Quick Connect cancelled.')
     }
     let previousRepos = ''
-    try { previousRepos = (await fs.readFile(path.join(root, 'repos.txt'), 'utf8')).trim() } catch (err) {
+    try { await checkPrivateFile(path.join(root, 'repos.txt')); previousRepos = (await fs.readFile(path.join(root, 'repos.txt'), 'utf8')).trim() } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err
     }
     repos = validateAllowedRepos(stringFlag(parsed.flags, 'repos') ?? (process.stdin.isTTY ? await prompt.ask('Allowed GitHub repositories (comma separated)', previousRepos || undefined) : previousRepos))
+    if (process.platform === 'win32') {
+      try { await checkPrivateFile(layout.githubTokenFile) } catch (err) { if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err }
+    }
     token = (await resolveGithubToken(layout, stringFlag(parsed.flags, 'github-token-file'))).token
     if (!token && process.stdin.isTTY) token = await prompt.askSecret('GitHub token (input hidden), or use gh auth login')
     if (!token || /\s/.test(token)) throw new CliError('GitHub credential required.', 'Run gh auth login or pass --github-token-file.')
-    redirect = stringFlag(parsed.flags, 'redirect-uri') ?? CLIENT_PRESETS.gemini.redirectUri
+    redirect = stringFlag(parsed.flags, 'redirect-uri') ?? client.redirectUri
     if (!validManualRedirect(redirect)) throw new CliError('Invalid OAuth callback URI.')
   } finally { prompt.close() }
 
@@ -183,15 +228,18 @@ export async function runQuick(argv: readonly string[]): Promise<number> {
   let sessionDir: string | undefined
   try {
     for (const dir of [layout.etc, layout.varRoot, layout.dataDir, layout.workspaceDir, layout.clientsDir]) await ensurePrivateDirectory(dir)
+    // Never follow a stale credential/policy symlink on restart.
+    try { await checkPrivateFile(path.join(root, 'repos.txt')) } catch (err) { if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err }
     // Persist only non-secret repository policy; use gh or an explicit token file next time.
     await fs.writeFile(path.join(root, 'repos.txt'), repos.join(',') + '\n', { mode: 0o600 })
     sessionDir = await fs.mkdtemp(path.join(root, 'session-'))
+    if (process.platform === 'win32') assertWindowsPrivatePaths([sessionDir])
     let secretFile = path.join(sessionDir, 'client.json')
     const { loadConfig, assertSafeStartup } = await import('../config.js')
     const config = loadConfig({
       host: '127.0.0.1', port: 0, publicBaseUrl: 'https://pending.trycloudflare.com',
       deploymentProfile: 'isolated', authMode: 'oauth21',
-      execBackend: fullAccess ? 'local' : 'sandbox', allowUnsandboxedExec: fullAccess,
+      execBackend: fullAccess ? 'local' : 'sandbox', allowUnsandboxedExec: fullAccess, ...platformPolicy,
       dataDir: layout.dataDir, workspaceDir: layout.workspaceDir,
       oauthClientRegistry: layout.clientsDir, oauthAdminPassword: '', oauthRedirectUri: '', bearerToken: '',
       allowedRepos: repos, githubToken: token, githubApiBaseUrl: 'https://api.github.com',
@@ -207,7 +255,7 @@ export async function runQuick(argv: readonly string[]): Promise<number> {
     })
     let activeProvider: TunnelProviderId = provider
     let origin = ''
-    const candidates = provider === 'auto' ? AUTO_TUNNEL_ORDER : [provider]
+    const candidates = provider === 'auto' ? automaticTunnelOrder() : [provider]
     for (const candidate of candidates) {
       if (abort.signal.aborted) return 0
       output.line(`Starting ${candidate}...`)
@@ -223,7 +271,7 @@ export async function runQuick(argv: readonly string[]): Promise<number> {
         output.warn(`${candidate} unavailable; trying next temporary provider.`)
       }
     }
-    if (!tunnel || !origin) throw new CliError('No temporary tunnel could be allocated.', 'Install cloudflared, or verify SSH host keys before trying the SSH providers.')
+    if (!tunnel || !origin) throw new CliError('No temporary tunnel could be allocated.', tunnelInstallHint('auto'))
     if (abort.signal.aborted) return 0
     if (explicitOrigin && explicitOrigin !== origin) throw new CliError('Provider did not return the expected --origin; refusing to bind credentials.')
     let tunnelExited = false
@@ -233,8 +281,8 @@ export async function runQuick(argv: readonly string[]): Promise<number> {
     observe(tunnel)
     const sessionStarted = Date.now()
     const binding = stable
-      ? await issueStableClient(root, layout.clientsDir, origin, redirect, booleanFlag(parsed.flags, 'rebind'))
-      : { clientId: await issueQuickClient(layout.clientsDir, secretFile, redirect), secretFile, reused: false }
+      ? await issueStableClient(root, layout.clientsDir, origin, redirect, booleanFlag(parsed.flags, 'rebind'), client.label)
+      : { clientId: await issueQuickClient(layout.clientsDir, secretFile, redirect, client.label), secretFile, reused: false }
     const { clientId } = binding
     secretFile = binding.secretFile
     const { startRemoteCodingServer } = await import('../server.js')
@@ -262,10 +310,11 @@ export async function runQuick(argv: readonly string[]): Promise<number> {
     output.line(`Client ID:     ${clientId}`)
     output.line(`Redirect URI:  ${redirect}`)
     if (process.stdout.isTTY && process.stdin.isTTY) {
+      await checkPrivateFile(secretFile)
       const credentials = JSON.parse(await fs.readFile(secretFile, 'utf8')) as { client_secret: string }
       output.line(`Client Secret: ${credentials.client_secret}`)
-    } else output.line(`Private credentials: ${secretFile} (0600; ${stable ? 'retained for stable binding' : 'removed on exit'})`)
-    output.line(binding.reused ? 'Existing OAuth binding retained; the client can reconnect at the same URL.' : 'Add these details in Gemini App. Preflight passed; actual OAuth handshake is not yet confirmed.')
+    } else output.line(`Private credentials: ${secretFile} (${process.platform === 'win32' ? 'private ACL' : '0600'}; ${stable ? 'retained for stable binding' : 'removed on exit'})`)
+    output.line(binding.reused ? 'Existing OAuth binding retained; the client can reconnect at the same URL.' : `Add these details in ${client.label}. Preflight passed; actual OAuth handshake is not yet confirmed.`)
     if (binding.reused) output.line('Waiting for new MCP activity (previous OAuth authorization may remain valid).')
     output.warn(stable ? 'Stable hostname: credentials retained; same-origin reconnect only. Ctrl+C stops this foreground session.' : 'Temporary hostname: restarting requires reconnecting. Ctrl+C stops both service and tunnel; workspaces persist.')
     const cancelled = new Promise<'cancelled'>(resolve => {

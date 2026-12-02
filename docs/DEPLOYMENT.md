@@ -35,11 +35,16 @@ rcm quick --provider tunnl-stable --ssh-key "$HOME/.ssh/rcm_tunnl"
 rcm quick --provider ngrok
 # signed-in Tailscale device; Funnel must be enabled
 rcm quick --provider tailscale
-# Termux requires explicitly accepting full access
+# Termux and macOS require explicitly accepting full access
 rcm quick --full-access
+# Windows native (experimental; non-elevated user)
+rcm quick --experimental-windows --full-access
+# Other client presets and read-only provider detection
+rcm quick --client chatgpt --provider ngrok
+rcm quick --list-providers --json
 ```
 
-The wizard defaults to Automatic (temporary) and lets you choose other providers.
+The wizard defaults to Automatic (temporary) and lists providers supported on the current OS. Windows currently offers Cloudflare Quick/Named, ngrok and custom HTTPS; its Automatic mode uses Cloudflare Quick only. macOS also offers SSH providers; managed Tailscale Funnel is gated until desktop lifecycle validation. Use a custom HTTPS endpoint for other tunnels. All native desktop Quick Connect paths are experimental. Windows checks private native ACLs before using any credentials or starting OAuth. macOS Quick Connect's explicit full-access consent is the public HTTPS opt-in. Linux retains its sandbox default.
 Missing executables get provider-specific official installation guidance; RCM
 does not download or execute unverified binaries or elevate privileges.
 SSH providers use strict host-key verification. Before using them, verify and
@@ -70,9 +75,7 @@ and require live end-to-end verification.
 
 Use `gh auth login`, an explicit `--github-token-file`, or enter the token
 through the hidden prompt. Quick Connect does not save the GitHub token.
-Its private state lives under `~/.local/share/remote-coding-mcp/quick`;
-each explicitly selected provider has its own profile (auto and CF Quick
-share one). Workspaces persist within that profile. Temporary profiles
+Its private state lives under `~/.local/share/remote-coding-mcp/quick` on Linux/Termux, `~/Library/Application Support/remote-coding-mcp/quick` on macOS, and `%LOCALAPPDATA%/remote-coding-mcp/quick` on Windows. Each explicitly selected provider has its own profile (auto and CF Quick share one); non-Gemini client presets have their own profiles as well. Changing a preset/provider does not migrate existing workspaces. Workspaces persist within that profile. Temporary profiles
 rotate OAuth credentials every launch. Stable profiles retain their
 client ID, secret and issuer when origin and callback are unchanged.
 If the stable origin or callback changes, use `--rebind` explicitly to
@@ -89,8 +92,7 @@ actual local instance. Ctrl+C stops the foreground server and managed tunnel.
 If a crash leaves active.lock, verify the previous process stopped before
 removing it. Cloudflare Quick Tunnels have no uptime guarantee, cap in-flight
 requests at 200 and do not support SSE. Other free providers also have
-limits; a stable URL does not guarantee uptime. Native macOS and Windows
-require follow-up platform validation.
+limits; a stable URL does not guarantee uptime. Native macOS and Windows require live tunnel and logged-in desktop validation.
 
 Provider documentation: [Cloudflare](https://developers.cloudflare.com/tunnel/),
 [Tunnl.gg](https://tunnl.gg/docs), [localhost.run](https://localhost.run/docs/),
@@ -195,7 +197,7 @@ Native macOS / Windows CI builds a portable tar.gz / ZIP using `npm run build:de
   do not publish the raw listener. Keep the same origin for OAuth. This is
   explicit remote access to an unsandboxed login account, not Linux isolation.
   Use a dedicated account/host and a narrowly scoped GitHub token. Re-pass the
-  flag when regenerating the LaunchAgent for a public endpoint. Windows native OAuth has an explicit experimental opt-in; Windows ACL checks run before serving and native validation is pending.
+  flag when regenerating the LaunchAgent for a public endpoint.
 
 - **Windows / WSL2**: for isolated production mode, run inside **WSL2** (Debian/Ubuntu) using the Linux installer above. For native Windows, use Git Bash, install Node.js >=20.19, Git and ripgrep, then build from source or extract the experimental desktop ZIP to a stable local folder. From the package use `./rcm` (Git Bash) or `rcm.cmd` (cmd); from source use `node bin/rcm.mjs`:
 

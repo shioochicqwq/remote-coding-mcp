@@ -2,6 +2,8 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { startQuickTunnel, startTunnelProcess, tunnelEnvironment, type QuickTunnel } from './quick-tunnel.js'
+import { assertWindowsPrivateFile } from '../platform/windows-acl.js'
+import { formatInstallHint } from './deps.js'
 import { validatePublicUrl } from './serverenv.js'
 import { CliError, which, run } from './util.js'
 
@@ -17,6 +19,32 @@ export const TUNNEL_PROVIDERS = [
   { id: 'custom', label: 'Custom HTTPS endpoint (existing proxy)', stable: true },
 ] as const
 export type TunnelProviderId = typeof TUNNEL_PROVIDERS[number]['id']
+/** Native desktop adapters remain experimental. Do not offer unreviewed SSH/Funnel
+ * process and key-store behavior on Windows; use a custom endpoint instead. */
+export function availableTunnelProviders(platform: NodeJS.Platform = process.platform) {
+  if (platform === 'win32') return TUNNEL_PROVIDERS.filter(p => ['auto', 'cloudflare-quick', 'ngrok', 'cloudflare-named', 'custom'].includes(p.id))
+  if (platform === 'darwin') return TUNNEL_PROVIDERS.filter(p => p.id !== 'tailscale')
+  if (platform === 'linux' || platform === 'android') return [...TUNNEL_PROVIDERS]
+  return []
+}
+export function automaticTunnelOrder(platform: NodeJS.Platform = process.platform): readonly TunnelProviderId[] {
+  return AUTO_TUNNEL_ORDER.filter(id => availableTunnelProviders(platform).some(p => p.id === id))
+}
+export function tunnelInstallHint(id: TunnelProviderId): string {
+  if (id === 'auto' || id === 'cloudflare-quick' || id === 'cloudflare-named') return formatInstallHint('cloudflared') + '; official downloads: https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/'
+  if (id === 'ngrok') return 'Install ngrok: https://ngrok.com/download'
+  if (id === 'tailscale') return 'Install Tailscale: https://tailscale.com/download; sign in and enable Funnel.'
+  if (id === 'custom') return 'Configure an existing HTTPS proxy to forward to the selected loopback port.'
+  return 'Install OpenSSH; verify and trust the provider SSH host key using its official documentation.'
+}
+export function tunnelProviderAvailability(platform: NodeJS.Platform = process.platform) {
+  return TUNNEL_PROVIDERS.map(p => {
+    const supported = availableTunnelProviders(platform).some(item => item.id === p.id)
+    const executable = p.id === 'custom' || p.id === 'auto' ? null : p.id.startsWith('cloudflare') ? 'cloudflared' : p.id === 'ngrok' ? 'ngrok' : p.id === 'tailscale' ? 'tailscale' : 'ssh'
+    return { ...p, supported, dependency: executable, alternatives: p.id === 'auto' ? [...new Set(automaticTunnelOrder(platform).map(id => id === 'cloudflare-quick' ? 'cloudflared' : 'ssh'))] : [], installed: p.id === 'auto' ? automaticTunnelOrder(platform).some(id => Boolean(which(id === 'cloudflare-quick' ? 'cloudflared' : 'ssh'))) : executable ? Boolean(which(executable)) : null, installHint: tunnelInstallHint(p.id) }
+  })
+}
+
 export function parseTunnelProvider(value: string): TunnelProviderId {
   const match = TUNNEL_PROVIDERS.find(p => p.id === value)
   if (!match) throw new CliError('Unknown tunnel provider.', TUNNEL_PROVIDERS.map(p => p.id).join(', '))
@@ -70,8 +98,9 @@ export function sshTunnelArgs(id: 'tunnl' | 'tunnl-stable' | 'localhost-run', po
 
 export async function startProvider(opts: ProviderOptions): Promise<QuickTunnel> {
   const { id, port, sessionDir, signal } = opts
+  if (!availableTunnelProviders().some(p => p.id === id)) throw new CliError('Tunnel provider is not supported on this platform yet.', 'Choose another provider or use a custom HTTPS endpoint.')
   const base = { home: sessionDir, signal, env: tunnelEnvironment(sessionDir) }
-  if (id === 'cloudflare-quick') return startQuickTunnel(binary('cloudflared', 'Install cloudflared: https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/'), port, sessionDir, signal)
+  if (id === 'cloudflare-quick') return startQuickTunnel(binary('cloudflared', tunnelInstallHint(id)), port, sessionDir, signal)
   if (id === 'tunnl' || id === 'tunnl-stable' || id === 'localhost-run') {
     const ssh = binary('ssh', 'Install OpenSSH and verify the provider host key on first connection.')
     const args = sshTunnelArgs(id, port, opts.sshKey)
@@ -103,14 +132,16 @@ export async function startProvider(opts: ProviderOptions): Promise<QuickTunnel>
     const cloudflared = binary('cloudflared', 'Install cloudflared and run cloudflared tunnel login/create/route dns.')
     if (!opts.origin || !opts.credentialsFile || !path.isAbsolute(opts.credentialsFile)) throw new CliError('Named Tunnel requires --origin HTTPS_URL --credentials-file ABS_PATH.')
     const origin = fixedHttpsOrigin(opts.origin)
-    const info = await fs.lstat(opts.credentialsFile)
-    if (!info.isFile() || info.uid !== process.getuid?.() || (info.mode & 0o077) !== 0) throw new CliError('Named Tunnel credentials must be a private, user-owned regular file.')
-    const creds = JSON.parse(await fs.readFile(opts.credentialsFile, 'utf8')) as { TunnelID?: string }
+    const credentialsFile = path.resolve(opts.credentialsFile)
+    const info = await fs.lstat(credentialsFile)
+    if (process.platform === 'win32') assertWindowsPrivateFile(credentialsFile)
+    if (!info.isFile() || (process.platform !== 'win32' && (info.uid !== process.getuid?.() || (info.mode & 0o077) !== 0))) throw new CliError('Named Tunnel credentials must be a private, user-owned regular file.')
+    const creds = JSON.parse(await fs.readFile(credentialsFile, 'utf8')) as { TunnelID?: string }
     const tunnelId = creds.TunnelID
     if (!tunnelId || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(tunnelId)) throw new CliError('Invalid Cloudflare tunnel credential file.')
     const cfg = path.join(sessionDir, 'named.yml')
     // JSON is valid YAML; use exact hostname and a deny-by-default ingress.
-    await fs.writeFile(cfg, JSON.stringify({ tunnel: tunnelId, 'credentials-file': opts.credentialsFile, ingress: [
+    await fs.writeFile(cfg, JSON.stringify({ tunnel: tunnelId, 'credentials-file': credentialsFile, ingress: [
       { hostname: new URL(origin).hostname, service: `http://127.0.0.1:${port}` }, { service: 'http_status:404' },
     ] }), { mode: 0o600 })
     return startTunnelProcess({ ...base, binary: cloudflared, args: ['tunnel', '--config', cfg, '--no-autoupdate', 'run', tunnelId],

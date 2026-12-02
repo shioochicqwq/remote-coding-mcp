@@ -9,10 +9,17 @@ export function findQuickOrigin(text: string): string | null {
   return host ? `https://${host.toLowerCase()}` : null
 }
 
-export function tunnelEnvironment(home: string, env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+export function tunnelEnvironment(home: string, env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): NodeJS.ProcessEnv {
   const clean: NodeJS.ProcessEnv = { HOME: home, XDG_CONFIG_HOME: home, XDG_DATA_HOME: home, XDG_CACHE_HOME: home }
   for (const key of ['PATH', 'Path', 'SystemRoot', 'WINDIR', 'TMPDIR', 'TMP', 'TEMP', 'LANG', 'LC_ALL', 'PREFIX', 'SSL_CERT_FILE', 'SSL_CERT_DIR']) {
     if (env[key]) clean[key] = env[key]
+  }
+  if (platform === 'win32') {
+    clean.USERPROFILE = home
+    clean.APPDATA = home
+    clean.LOCALAPPDATA = home
+    clean.TEMP = home
+    clean.TMP = home
   }
   return clean
 }

@@ -1,12 +1,16 @@
 import assert from 'node:assert/strict'
+import { createHash, randomBytes } from 'node:crypto'
 import fs from 'node:fs/promises'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { findQuickOrigin, isQuickPublicPath, startQuickGate, tunnelEnvironment } from '../src/cli/quick-tunnel.js'
-import { ensurePrivateDirectory, issueQuickClient, issueStableClient, takeQuickLock } from '../src/cli/quick.js'
-import { parseProviderOrigin, parseTunnelProvider, stableProvider, sshTunnelArgs } from '../src/cli/tunnel-provider.js'
+import { ensurePrivateDirectory, issueQuickClient, issueStableClient, takeQuickLock, quickBaseDirectory, quickPlatformPolicy } from '../src/cli/quick.js'
+import { parseProviderOrigin, parseTunnelProvider, stableProvider, sshTunnelArgs, availableTunnelProviders, automaticTunnelOrder } from '../src/cli/tunnel-provider.js'
+import { loadConfig } from '../src/config.js'
+import { startRemoteCodingServer } from '../src/server.js'
+import { verifyPublicEndpoint } from '../src/cli/https-setup.js'
 import { listManualClients } from '../src/auth/client-registry.js'
 
 test('Quick Tunnel parser accepts only provider-issued HTTPS hostnames; child environment contains no credentials', () => {
@@ -108,4 +112,80 @@ test('provider parsers only accept provider-owned HTTPS origins and SSH never di
   assert.ok(args.includes('IdentityAgent=none'))
   assert.ok(args.includes('80:127.0.0.1:12345'))
   assert.throws(() => sshTunnelArgs('tunnl-stable', 12345, 'relative'))
+})
+
+
+test('desktop Quick Connect platform gates, profile paths and provider environment', () => {
+  assert.deepEqual(quickPlatformPolicy('linux', false, false), { allowPublicMacos: false, allowWindowsOAuth: false })
+  assert.throws(() => quickPlatformPolicy('darwin', false, false), /full-access/)
+  assert.equal(quickPlatformPolicy('darwin', true, false).allowPublicMacos, true)
+  assert.throws(() => quickPlatformPolicy('win32', true, false), /experimental-windows/)
+  assert.equal(quickPlatformPolicy('win32', true, true).allowWindowsOAuth, true)
+  assert.equal(quickBaseDirectory('win32', String.raw`C:\Users\Test`, { LOCALAPPDATA: String.raw`C:\Users\Test\AppData\Local` }), String.raw`C:\Users\Test\AppData\Local\remote-coding-mcp\quick`)
+  assert.equal(quickBaseDirectory('darwin', '/Users/test', {}), '/Users/test/Library/Application Support/remote-coding-mcp/quick')
+  assert.deepEqual(automaticTunnelOrder('win32'), ['cloudflare-quick'])
+  assert.ok(availableTunnelProviders('win32').some(p => p.id === 'ngrok'))
+  assert.ok(!availableTunnelProviders('win32').some(p => p.id === 'tunnl-stable'))
+  assert.ok(!availableTunnelProviders('darwin').some(p => p.id === 'tailscale'))
+  const env = tunnelEnvironment('private-home', { USERPROFILE: 'real-home', APPDATA: 'real-appdata', GITHUB_TOKEN: 'private' }, 'win32')
+  assert.equal(env.USERPROFILE, 'private-home')
+  assert.equal(env.APPDATA, 'private-home')
+  assert.equal(env.LOCALAPPDATA, 'private-home')
+  assert.equal(env.GITHUB_TOKEN, undefined)
+})
+
+test('Quick gate end-to-end OAuth preflight, PKCE token exchange and authenticated MCP handshake', { skip: process.platform === 'win32', timeout: 30_000 }, async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'rcm-quick-e2e-'))
+  const registry = path.join(root, 'clients')
+  await ensurePrivateDirectory(registry)
+  const callback = 'https://client.example.test/callback'
+  const secretFile = path.join(root, 'credentials.json')
+  const id = await issueQuickClient(registry, secretFile, callback, 'ChatGPT fixture')
+  const { client_secret: secret } = JSON.parse(await fs.readFile(secretFile, 'utf8'))
+  const gate = await startQuickGate()
+  let server: Awaited<ReturnType<typeof startRemoteCodingServer>> | undefined
+  t.after(async () => {
+    try { await gate.close(); await server?.close() }
+    finally { await fs.rm(root, { recursive: true, force: true }) }
+  })
+  const origin = `http://127.0.0.1:${gate.port}`
+  server = await startRemoteCodingServer(loadConfig({
+    host: '127.0.0.1', port: 0, publicBaseUrl: origin, deploymentProfile: 'isolated',
+    authMode: 'oauth21', execBackend: 'local', allowUnsandboxedExec: true,
+    oauthClientRegistry: registry, oauthAdminPassword: '', oauthRedirectUri: '',
+    dataDir: path.join(root, 'data'), workspaceDir: path.join(root, 'workspaces'),
+    allowedRepos: ['demo/repo'], githubToken: 'fixture-only', githubApiBaseUrl: 'https://api.github.com',
+    runtimeProvider: 'native', runtimeToolMode: 'compatible', enabledRuntimeProviders: ['native'],
+    modelBrokerSocket: '', allowProtectedBranchPush: false,
+  }))
+  gate.setTarget(server.port)
+  const preflight = await verifyPublicEndpoint(origin, { timeoutMs: 3000 })
+  assert.equal(preflight.ok, true, JSON.stringify(preflight.checks))
+  assert.equal((await fetch(origin + '/healthz')).headers.get('x-rcm-quick-session'), gate.sessionId)
+  assert.equal((await fetch(origin + '/internal/connection-status')).status, 404)
+  const verifier = randomBytes(32).toString('base64url')
+  const auth = await fetch(origin + '/oauth/authorize?' + new URLSearchParams({
+    client_id: id, redirect_uri: callback, response_type: 'code',
+    code_challenge: createHash('sha256').update(verifier).digest('base64url'),
+    code_challenge_method: 'S256', state: 'fixture',
+  }), { redirect: 'manual' })
+  assert.equal(auth.status, 302)
+  const code = new URL(auth.headers.get('location')!).searchParams.get('code')!
+  const tokenResponse = await fetch(origin + '/oauth/token', { method: 'POST', body: new URLSearchParams({
+    grant_type: 'authorization_code', code, client_id: id, client_secret: secret, redirect_uri: callback, code_verifier: verifier,
+  }) })
+  assert.equal(tokenResponse.status, 200)
+  const { access_token } = await tokenResponse.json() as { access_token: string }
+  const headers: Record<string,string> = { Authorization: 'Bearer ' + access_token, 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' }
+  const rpc = (method: string, params: Record<string,unknown>) => fetch(origin + '/mcp', {
+    method: 'POST', headers, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+  })
+  const init = await rpc('initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'quick-e2e', version: '1.0' } })
+  assert.equal(init.status, 200)
+  assert.equal((await init.json() as any).result.serverInfo.name, 'remote-coding-mcp')
+  const sid = init.headers.get('mcp-session-id')
+  if (sid) headers['mcp-session-id'] = sid
+  const tools = await rpc('tools/list', {})
+  assert.equal(tools.status, 200)
+  assert.ok((await tools.json() as any).result.tools.some((tool: {name: string}) => tool.name === 'exec'))
 })
