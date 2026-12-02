@@ -34,7 +34,7 @@ The installer verifies the release archive's SHA-256 checksum and runs the wizar
 5. **Gemini OAuth credentials & service** — Registers or reuses the Gemini OAuth client, writes `0600` secret files, and starts the `systemd` service.
 6. **Live connection confirmation** — Watches server handshake telemetry and confirms the moment Gemini connects and authorizes (pass `--no-wait` to skip).
 
-> To view, verify, or rotate your Gemini connection details later, run `sudo rcm connect` at any time (add `--verify` to probe the public endpoint).
+> Run `sudo rcm connect` to view or rotate connection details. Select another client with `--client chatgpt` (or `claude`, `cursor`, `codex`). Use `rcm connect --check --runtime native` for a read-only endpoint and route preflight without creating credentials.
 
 ## Key Capabilities & Security Model
 

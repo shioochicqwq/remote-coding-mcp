@@ -74,7 +74,7 @@ const VALID_EXPORT_FORMATS: readonly ClientExportFormat[] = ['json', 'gemini', '
 
 export function resolveClientPreset(raw: string): ClientPreset {
   const key = raw.trim().toLowerCase() as ClientPresetId
-  const preset = CLIENT_PRESETS[key]
+  const preset = Object.hasOwn(CLIENT_PRESETS, key) ? CLIENT_PRESETS[key] : undefined
   if (!preset) {
     throw new CliError(
       `Unknown client preset "${raw}".`,

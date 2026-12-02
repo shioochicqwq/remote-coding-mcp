@@ -34,7 +34,7 @@ curl -fsSL https://raw.githubusercontent.com/shioochicqwq/remote-coding-mcp/main
 5. **Gemini OAuth 凭证与服务启动** — 注册或复用 Gemini OAuth 客户端、写入 `0600` 受保护机密文件并启动 `systemd` 服务。
 6. **实时连接确认** — 轮询服务端握手遥测，当你在 Gemini App 中完成添加与授权后立即确认连通（可用 `--no-wait` 跳过）。
 
-> 如需跳过或稍后查看/轮换 Gemini 接入信息，随时运行 `sudo rcm connect`（加 `--verify` 可同时检测公网端点）。
+> 随时运行 `sudo rcm connect` 查看或轮换接入信息。使用 `--client chatgpt`（或 `claude`、`cursor`、`codex`）选择其他客户端；`rcm connect --check --runtime native` 仅检查公网端点和目标路由，不创建凭据。
 
 ## 核心能力与安全模型
 

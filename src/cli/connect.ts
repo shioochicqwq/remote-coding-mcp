@@ -6,6 +6,8 @@ import type { RuntimeProviderId } from '../runtime/provider.js'
 import { booleanFlag, parseFlags, stringFlag, unknownPositionals } from './args.js'
 import {
   CLIENT_PRESETS,
+  resolveClientPreset,
+  type ClientPresetId,
   createClient,
   findClientSecret,
   listRegisteredClients,
@@ -14,11 +16,11 @@ import {
   type RegisteredClientInfo,
 } from './client.js'
 import { LAYOUT_FLAGS, layoutFromFlags } from './flags.js'
-import { verifyPublicEndpoint, type PublicEndpointVerification } from './https-setup.js'
+import { renderEndpointVerification, verifyPublicEndpoint, type PublicEndpointVerification } from './https-setup.js'
 import type { Layout } from './layout.js'
 import { isInteractiveTerminal, type PromptReadable } from './prompts.js'
 import { resolveEnabledRuntimeProviders } from './runtime.js'
-import { fetchHealth, isLoopbackHostname, loadServerEnv } from './serverenv.js'
+import { fetchHealth, isLoopbackHostname, loadServerEnv, validatePublicUrl } from './serverenv.js'
 import {
   CliError,
   Prompter,
@@ -33,16 +35,18 @@ export function connectHelp(): string {
   return [
     'Usage: rcm connect [options]',
     '',
-    'Register or reuse the Gemini OAuth client and display Gemini App connection details.',
+    'Register or reuse an OAuth client and display connection details.',
     'Defaults to Gemini App; idempotent when a Gemini client is already registered.',
     '',
     'Options:',
+    '  --client <preset>    gemini (default), chatgpt, claude, cursor, codex',
+    '  --check              read-only endpoint check; never registers or rotates credentials',
     '  --runtime <provider>  target a specific enabled runtime endpoint (native|pi|codex|dsh)',
-    '  --rotate              rotate the selected Gemini secret in place (requires reconnecting)',
-    '  --client-id ID        select a specific registered Gemini client',
-    '  --redirect-uri URI    override the default Gemini OAuth callback URI',
+    '  --rotate              rotate the selected client secret in place (requires reconnecting)',
+    '  --client-id ID        select a specific registered client',
+    '  --redirect-uri URI    override the selected OAuth callback URI',
     '  --out FILE            absolute path for the 0600 private credential file',
-    '  --verify              run live public endpoint verification (/healthz, OAuth, /mcp 401)',
+    '  --verify              verify the configured origin and selected MCP route before waiting',
     '  --no-wait             skip live connection confirmation polling after printing details',
     '  --yes                 confirm credential rotation without prompting',
     '  --json                machine-readable output (never includes client_secret)',
@@ -53,6 +57,7 @@ export type ConnectGeminiStatus = 'created' | 'reused' | 'rotated' | 'existing-s
 
 export interface ConnectGeminiResult {
   status: ConnectGeminiStatus
+  clientPreset?: ClientPresetId
   clientId: string
   clientName: string
   redirectUri: string
@@ -71,6 +76,7 @@ export interface ConnectGeminiOptions {
   layout: Layout
   output: Output
   runtime?: string
+  clientPreset?: string
   rotate?: boolean
   clientId?: string
   redirectUri?: string
@@ -103,8 +109,8 @@ function parseRuntimeOption(raw: string | undefined): RuntimeProviderId | null {
   )
 }
 
-function newSecretPath(layout: Layout, preferred?: string): string {
-  return preferred ?? path.join(layout.clientSecretsDir, `gemini-${crypto.randomBytes(12).toString('hex')}.json`)
+function newSecretPath(layout: Layout, preferred?: string, preset = 'gemini'): string {
+  return preferred ?? path.join(layout.clientSecretsDir, `${preset}-${crypto.randomBytes(12).toString('hex')}.json`)
 }
 
 /**
@@ -115,6 +121,7 @@ function newSecretPath(layout: Layout, preferred?: string): string {
  */
 export async function connectGemini(options: ConnectGeminiOptions): Promise<ConnectGeminiResult> {
   const { layout, output } = options
+  const preset = resolveClientPreset(options.clientPreset ?? 'gemini')
   const env = loadServerEnv(layout)
   const enabledRuntimes = resolveEnabledRuntimeProviders(env.values)
   const requestedRuntime = parseRuntimeOption(options.runtime)
@@ -129,15 +136,17 @@ export async function connectGemini(options: ConnectGeminiOptions): Promise<Conn
   if (options.outFile !== undefined && !path.isAbsolute(options.outFile)) {
     throw new CliError('--out must be an absolute path.')
   }
-  const candidates = (await listRegisteredClients(layout)).filter(isGeminiClient)
+  const candidates = (await listRegisteredClients(layout)).filter(client => preset.id === 'gemini'
+    ? isGeminiClient(client)
+    : client.clientName.trim().toLowerCase() === preset.label.toLowerCase() || client.redirectUri === preset.redirectUri)
   if (!options.clientId && candidates.length > 1) {
-    throw new CliError('Multiple Gemini OAuth clients are registered.', 'Pass the intended --client-id from "rcm client list".')
+    throw new CliError(`Multiple ${preset.label} OAuth clients are registered.`, 'Pass the intended --client-id from "rcm client list".')
   }
   const existing = options.clientId ? candidates.find(client => client.clientId === options.clientId) : candidates[0]
   if (!existing && (options.clientId || options.rotate)) {
-    throw new CliError('No matching Gemini OAuth client to reuse or rotate.', 'Run "rcm client list", or "rcm connect" to register a fresh client.')
+    throw new CliError(`No matching ${preset.label} OAuth client to reuse or rotate.`, `Run "rcm client list", or "rcm connect --client ${preset.id}" to register a fresh client.`)
   }
-  const redirectUri = options.redirectUri ?? existing?.redirectUri ?? CLIENT_PRESETS.gemini.redirectUri
+  const redirectUri = options.redirectUri ?? existing?.redirectUri ?? preset.redirectUri
   if (!validManualRedirect(redirectUri)) {
     throw new CliError('Invalid redirect URI.', 'Use an exact HTTPS or explicit-port HTTP loopback callback.')
   }
@@ -146,23 +155,15 @@ export async function connectGemini(options: ConnectGeminiOptions): Promise<Conn
   }
 
   const endpointConfigured = Boolean(env.publicBaseUrl)
-  const base = (env.publicBaseUrl || `http://127.0.0.1:${env.port}`).replace(/\/+$/, '')
+  const base = validatePublicUrl(env.publicBaseUrl || `http://127.0.0.1:${env.port}`)
   const mcpUrl = requestedRuntime ? `${base}/mcp/${requestedRuntime}` : `${base}/mcp`
 
   const healthCheck = await (options.fetchHealthFn ?? fetchHealth)(env.port, 2_000)
-  const serviceHealthy = healthCheck.status === 200 && healthCheck.health?.service === 'remote-coding-mcp'
+  const serviceHealthy = healthCheck.status === 200 && healthCheck.health?.ok === true && healthCheck.health?.service === 'remote-coding-mcp'
 
   let endpointVerification: PublicEndpointVerification | undefined
   if (options.verifyEndpoint && endpointConfigured) {
-    let isLoopback = false
-    try {
-      isLoopback = isLoopbackHostname(new URL(base).hostname)
-    } catch {
-      isLoopback = false
-    }
-    if (!isLoopback) {
-      endpointVerification = await (options.verifyPublicEndpointFn ?? verifyPublicEndpoint)(base)
-    }
+    endpointVerification = await (options.verifyPublicEndpointFn ?? verifyPublicEndpoint)(base, { runtime: requestedRuntime })
   }
 
   let status: ConnectGeminiStatus
@@ -180,7 +181,7 @@ export async function connectGemini(options: ConnectGeminiOptions): Promise<Conn
         false,
       ))
       if (!confirmed) throw new CliError('Credential rotation was not confirmed.', 'Use --rotate --yes only if you are ready to reconnect.')
-      secretFile = newSecretPath(layout, options.outFile)
+      secretFile = newSecretPath(layout, options.outFile, preset.id)
       await rotateRegisteredClient(layout, clientId, redirectUri, secretFile)
       clientSecret = readClientSecretValue(secretFile, clientId)
       status = 'rotated'
@@ -191,8 +192,8 @@ export async function connectGemini(options: ConnectGeminiOptions): Promise<Conn
     }
   } else {
     const created = await createClient({
-      layout, name: CLIENT_PRESETS.gemini.label, redirectUri,
-      outFile: newSecretPath(layout, options.outFile), output,
+      layout, name: preset.label, redirectUri,
+      outFile: newSecretPath(layout, options.outFile, preset.id), output,
     })
     status = 'created'
     clientId = created.clientId
@@ -203,6 +204,7 @@ export async function connectGemini(options: ConnectGeminiOptions): Promise<Conn
 
   return {
     status,
+    clientPreset: preset.id,
     clientId,
     clientName,
     redirectUri,
@@ -222,14 +224,16 @@ export function renderConnectSummary(
   output: Output,
   options: { interactive?: boolean } = {},
 ): void {
+  const label = CLIENT_PRESETS[result.clientPreset ?? 'gemini'].label
+  const clientFlag = result.clientPreset && result.clientPreset !== 'gemini' ? ` --client ${result.clientPreset}` : ''
   const showSecretDirectly = (options.interactive ?? isInteractiveTerminal()) && !output.json && Boolean(result.clientSecret)
 
   if (result.status === 'created') {
-    output.line(`✓ Registered Gemini OAuth client (${result.clientId})`)
+    output.line(`✓ Registered ${label} OAuth client (${result.clientId})`)
   } else if (result.status === 'rotated') {
-    output.line(`✓ Rotated the secret for Gemini OAuth client (${result.clientId}); reconnect with the new secret.`)
+    output.line(`✓ Rotated the secret for ${label} OAuth client (${result.clientId}); reconnect with the new secret.`)
   } else if (result.status === 'reused') {
-    output.line(`✓ Reusing existing Gemini OAuth client (${result.clientId})`)
+    output.line(`✓ Reusing existing ${label} OAuth client (${result.clientId})`)
   } else {
     output.line(`! Existing Gemini OAuth client found (${result.clientId}), but its private secret file is missing`)
   }
@@ -240,7 +244,7 @@ export function renderConnectSummary(
     output.line(`Client ID:     ${result.clientId}`)
     output.line(`Client Secret: ${result.clientSecret}`)
     output.line('')
-    output.line('Enter these details in Gemini to connect.')
+    output.line(`Enter these details in ${label} to connect.`)
     if (result.secretFile) {
       output.line(`  (Saved in ${result.secretFile}, mode 0600)`)
     }
@@ -248,7 +252,7 @@ export function renderConnectSummary(
       output.line(`  Runtime target: ${result.runtime} (enabled: ${result.enabledRuntimes.join(', ')})`)
     }
   } else {
-    output.line('Gemini App connection details:')
+    output.line(`${label}${label === 'Gemini' ? ' App' : ''} connection details:`)
     output.line(`  MCP URL:          ${result.mcpUrl}`)
     if (result.runtime) {
       output.line(`  Runtime target:   ${result.runtime} (enabled: ${result.enabledRuntimes.join(', ')})`)
@@ -260,15 +264,17 @@ export function renderConnectSummary(
     if (result.status === 'existing-secret-missing') {
       output.line('  Client secret:    not recoverable (the server only stores a SHA-256 hash)')
       output.line('')
-      output.line('To issue fresh credentials, rotate the Gemini client:')
-      output.line('  rcm connect --rotate')
+      output.line(`To issue fresh credentials, rotate the ${label} client:`)
+      output.line(`  rcm connect${clientFlag} --rotate`)
     } else {
       if (result.secretFile) {
         output.line(`  Secret file:      ${result.secretFile} (mode 0600)`)
       }
       output.line('')
-      output.line('Connect in Gemini App:')
-      output.line('  1. Open Gemini App -> Apps / Connected MCP servers -> Add custom MCP server')
+      output.line(`Connect in ${label}${label === 'Gemini' ? ' App' : ''}:`)
+      output.line(label === 'Gemini'
+        ? '  1. Open Gemini App -> Apps / Connected MCP servers -> Add custom MCP server'
+        : '  1. Open your client settings and add a remote MCP server with OAuth')
       output.line(`  2. Enter MCP URL: ${result.mcpUrl}`)
       output.line(`  3. Enter OAuth Client ID and Client Secret from ${result.secretFile ?? 'your private 0600 file'}`)
       output.line('  4. Complete the browser OAuth approval flow')
@@ -277,19 +283,23 @@ export function renderConnectSummary(
 
   if (!result.endpointConfigured) {
     output.line('')
-    output.warn('PUBLIC_BASE_URL is not configured yet. Run "rcm config" -> Network endpoint before connecting from Gemini App.')
+    output.warn('PUBLIC_BASE_URL is not configured yet. Run "rcm config" -> Network endpoint before connecting from a remote client.')
   } else if (!result.serviceHealthy) {
     output.line('')
-    output.warn('The local service is not responding. Start it with "sudo rcm start" and check "rcm doctor".')
+    output.warn('The local service is not responding. Start the configured service (rcm start or rcm serve on Termux) and check rcm doctor.')
   }
 
+  if (isLoopbackHostname(new URL(result.mcpUrl).hostname)) {
+    output.warn('Loopback URL: cloud-hosted clients need a reachable HTTPS origin, not this local address.')
+  }
   if (result.endpointVerification) {
     output.line('')
     output.line(
       result.endpointVerification.ok
-        ? `✓ Public endpoint verified: ${result.endpointVerification.origin}`
+        ? `✓ Endpoint preflight passed (not an authenticated MCP session): ${result.endpointVerification.origin}`
         : `! Public endpoint check incomplete: ${result.endpointVerification.summary}`,
     )
+    renderEndpointVerification(result.endpointVerification, output)
   }
 }
 
@@ -313,12 +323,15 @@ export async function fetchLocalConnectionStatus(
     httpRequestFn?: typeof httpRequest
     readTelemetryFn?: typeof readConnectionTelemetryFile
     timeoutMs?: number
+    notBefore?: number
   },
 ): Promise<ConnectionMilestones> {
   const req = options.httpRequestFn ?? httpRequest
   const readTelemetry = options.readTelemetryFn ?? readConnectionTelemetryFile
   const timeoutMs = options.timeoutMs ?? 2_000
 
+  const observed = (value: string | null | undefined): boolean =>
+    Boolean(value && (options.notBefore === undefined || Date.parse(value) >= options.notBefore))
   try {
     const res = await req(
       `http://127.0.0.1:${port}/internal/connection-status?client_id=${encodeURIComponent(clientId)}`,
@@ -330,14 +343,14 @@ export async function fetchLocalConnectionStatus(
         handshake_complete?: boolean
       }
       const rec = parsed.client ?? null
-      const oauthAuthorized = Boolean(rec?.oauth_authorized_at)
-      const mcpInitialized = Boolean(rec?.mcp_initialized_at)
-      const toolsListed = Boolean(rec?.tools_listed_at)
+      const oauthAuthorized = observed(rec?.oauth_authorized_at)
+      const mcpInitialized = observed(rec?.mcp_initialized_at)
+      const toolsListed = observed(rec?.tools_listed_at)
       return {
         oauthAuthorized,
         mcpInitialized,
         toolsListed,
-        complete: Boolean(parsed.handshake_complete) || isHandshakeComplete(rec),
+        complete: options.notBefore === undefined ? Boolean(parsed.handshake_complete) || isHandshakeComplete(rec) : oauthAuthorized && mcpInitialized && toolsListed,
         source: 'http',
       }
     }
@@ -348,14 +361,14 @@ export async function fetchLocalConnectionStatus(
   try {
     const snapshot = await readTelemetry(options.dataDir)
     const rec = snapshot.clients[clientId] ?? null
-    const oauthAuthorized = Boolean(rec?.oauth_authorized_at)
-    const mcpInitialized = Boolean(rec?.mcp_initialized_at)
-    const toolsListed = Boolean(rec?.tools_listed_at)
+    const oauthAuthorized = observed(rec?.oauth_authorized_at)
+    const mcpInitialized = observed(rec?.mcp_initialized_at)
+    const toolsListed = observed(rec?.tools_listed_at)
     return {
       oauthAuthorized,
       mcpInitialized,
       toolsListed,
-      complete: isHandshakeComplete(rec),
+      complete: oauthAuthorized && mcpInitialized && toolsListed,
       source: 'file',
     }
   } catch {
@@ -379,6 +392,9 @@ export interface WaitForGeminiConnectionOptions {
   input?: PromptReadable
   interactive?: boolean
   fetchStatusFn?: typeof fetchLocalConnectionStatus
+  clientLabel?: string
+  notBefore?: number
+  historical?: boolean
 }
 
 export interface WaitForGeminiConnectionResult {
@@ -404,7 +420,8 @@ export async function waitForGeminiConnection(
   const input = options.input ?? (process.stdin as PromptReadable)
 
   output.line('')
-  output.line(interactive ? "Waiting for Gemini to connect... (press 's', 'q', or Ctrl+C to skip)" : 'Waiting for Gemini to connect...')
+  const label = options.clientLabel ?? 'Gemini'
+  output.line(`Waiting for ${label} to connect...${interactive ? " (press 's', 'q', or Ctrl+C to skip)" : ''}`)
   output.line('')
 
   let shownOAuth = false
@@ -438,7 +455,7 @@ export async function waitForGeminiConnection(
   const deadline = Date.now() + timeoutMs
   try {
     while (!skipped) {
-      latest = await fetchStatus(port, clientId, { dataDir })
+      latest = await fetchStatus(port, clientId, { dataDir, notBefore: options.notBefore })
       if (latest.oauthAuthorized && !shownOAuth) {
         shownOAuth = true
         output.line('✓ OAuth authorization completed')
@@ -453,12 +470,12 @@ export async function waitForGeminiConnection(
       }
       if (latest.complete) {
         output.line('')
-        output.line("You're connected!")
+        output.line(options.historical ? "A completed handshake is recorded; this does not prove the client is currently online." : "You're connected!")
         return { connected: true, skipped: false, timedOut: false, milestones: latest }
       }
       if (Date.now() >= deadline) {
         output.line('')
-        output.line('Timed out waiting for Gemini to connect.')
+        output.line(`Timed out waiting for ${label} to connect.`)
         output.line('You can check or complete the connection anytime with: rcm connect')
         return { connected: false, skipped: false, timedOut: true, milestones: latest }
       }
@@ -476,7 +493,7 @@ export async function waitForGeminiConnection(
     }
 
     output.line('')
-    output.line('Skipped waiting for Gemini connection.')
+    output.line(`Skipped waiting for ${label} connection.`)
     output.line('You can check or complete the connection anytime with: rcm connect')
     return { connected: false, skipped: true, timedOut: false, milestones: latest }
   } finally {
@@ -492,6 +509,8 @@ export async function runConnect(argv: readonly string[]): Promise<number> {
   const parsed = parseFlags(argv, {
     ...LAYOUT_FLAGS,
     runtime: 'string',
+    client: 'string',
+    check: 'boolean',
     rotate: 'boolean',
     'client-id': 'string',
     'redirect-uri': 'string',
@@ -514,16 +533,35 @@ export async function runConnect(argv: readonly string[]): Promise<number> {
   const rotate = booleanFlag(parsed.flags, 'rotate')
   const assumeYes = booleanFlag(parsed.flags, 'yes')
 
+  if (booleanFlag(parsed.flags, 'check')) {
+    if (rotate || parsed.flags['client-id'] || parsed.flags['redirect-uri'] || parsed.flags.out) {
+      throw new CliError('--check is read-only; do not combine with credential registration or rotation flags.')
+    }
+    const env = loadServerEnv(layout)
+    if (!env.publicBaseUrl) throw new CliError('PUBLIC_BASE_URL is not configured.', 'Run rcm setup or rcm config first.')
+    const runtime = parseRuntimeOption(stringFlag(parsed.flags, 'runtime'))
+    const verification = await verifyPublicEndpoint(env.publicBaseUrl, { runtime })
+    if (json) output.jsonOut({ ok: verification.ok, endpoint_verification: verification, authenticated: false })
+    else {
+      output.line('Connection preflight (read-only; no OAuth credentials used)')
+      renderEndpointVerification(verification, output)
+      output.line(verification.ok ? 'Endpoint ready for OAuth; authenticated MCP handshake not tested.' : verification.summary)
+    }
+    return verification.ok ? 0 : 1
+  }
+
   let prompter: Prompter | undefined
   if (!json && !assumeYes && rotate && process.stdin.isTTY) {
     prompter = new Prompter()
   }
 
   try {
+    const startedAt = Date.now()
     const result = await connectGemini({
       layout,
       output,
       runtime: stringFlag(parsed.flags, 'runtime'),
+      clientPreset: stringFlag(parsed.flags, 'client'),
       rotate,
       clientId: stringFlag(parsed.flags, 'client-id'),
       redirectUri: stringFlag(parsed.flags, 'redirect-uri'),
@@ -533,12 +571,14 @@ export async function runConnect(argv: readonly string[]): Promise<number> {
       prompter,
     })
 
-    const ok = result.status !== 'existing-secret-missing' && result.endpointVerification?.ok !== false
+    const ok = result.status !== 'existing-secret-missing' && result.endpointVerification?.ok !== false &&
+      (!booleanFlag(parsed.flags, 'verify') || result.endpointConfigured)
     if (json) {
       output.jsonOut({
         ok,
         status: result.status,
         client_id: result.clientId,
+        client_preset: result.clientPreset,
         client_name: result.clientName,
         redirect_uri: result.redirectUri,
         mcp_url: result.mcpUrl,
@@ -552,11 +592,14 @@ export async function runConnect(argv: readonly string[]): Promise<number> {
     } else {
       renderConnectSummary(result, output)
       const noWait = booleanFlag(parsed.flags, 'no-wait')
-      if (!noWait && isInteractiveTerminal() && result.serviceHealthy && result.status !== 'existing-secret-missing') {
+      if (!noWait && isInteractiveTerminal() && result.serviceHealthy && result.endpointVerification?.ok !== false && result.status !== 'existing-secret-missing') {
         const env = loadServerEnv(layout)
         await waitForGeminiConnection({
           port: env.port,
           clientId: result.clientId,
+          clientLabel: CLIENT_PRESETS[result.clientPreset ?? 'gemini'].label,
+          notBefore: result.status === 'rotated' || result.status === 'created' ? startedAt : undefined,
+          historical: result.status === 'reused',
           dataDir: env.dataDir,
           output,
         })
