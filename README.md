@@ -19,7 +19,7 @@ Gemini App / MCP Client
 
 ## 快速体验（无需域名）
 
-安装 Git、ripgrep、Node.js 和 cloudflared 后，在 Linux 普通用户下运行 `rcm quick`（或源码构建后运行 `node bin/rcm.mjs quick`）。首次配置仓库与 GitHub 凭据，自动获取临时 HTTPS 域名并显示 Gemini OAuth 接入参数，无需 Cloudflare 账号。默认使用 bubblewrap；Termux 需显式 `--full-access`。这是实验性前台体验，关闭后需重新接入，工作区保留。
+安装 Git、ripgrep、Node.js 和 cloudflared 后，在 Linux 普通用户下运行 `rcm quick`（或源码构建后运行 `node bin/rcm.mjs quick`）。首次配置仓库与 GitHub 凭据，选择免注册的临时隧道，或 Tunnl.gg Stable / ngrok / Tailscale Funnel 等固定地址方案；也支持已有 Cloudflare 命名隧道及自定义反代。固定地址重启时保留 OAuth 绑定，临时地址则需重新接入。Linux 默认使用 bubblewrap；Termux 需显式 `--full-access`。实验性前台体验，详见 [部署指南](docs/DEPLOYMENT.md#quick-connect-experimental)。
 
 ## 一键安装
 

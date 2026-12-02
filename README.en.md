@@ -19,7 +19,7 @@ Gemini App / MCP Client
 
 ## Quick tryout (no domain required)
 
-With Git, ripgrep, Node.js and cloudflared installed, run `rcm quick` as a regular Linux user (or `node bin/rcm.mjs quick` after a source build). Choose repositories and GitHub credentials; get a temporary HTTPS hostname and Gemini OAuth settings without a Cloudflare account. Linux uses bubblewrap by default; Termux requires explicit `--full-access`. Experimental foreground session; reconnect after restart, with persistent workspaces.
+With Git, ripgrep, Node.js and cloudflared installed, run `rcm quick` as a regular Linux user (or `node bin/rcm.mjs quick` after a source build). Choose repositories, GitHub credentials, and a temporary tunnel without an account or a stable provider (Tunnl.gg Stable, ngrok, Tailscale Funnel, an existing Cloudflare Named Tunnel, or custom proxy). Stable addresses retain OAuth across restarts; temporary addresses require reconnecting. Linux uses bubblewrap by default; Termux requires explicit `--full-access`. Experimental foreground session; see the [deployment guide](docs/DEPLOYMENT.md#quick-connect-experimental).
 
 ## One-Command Setup
 

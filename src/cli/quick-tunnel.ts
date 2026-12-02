@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto'
 import { spawn } from 'node:child_process'
 import http, { type IncomingHttpHeaders } from 'node:http'
 import type { AddressInfo } from 'node:net'
@@ -24,8 +25,23 @@ export interface QuickTunnel {
 
 /** No shell or inherited account credentials; use a private home for cloudflared. */
 export function startQuickTunnel(binary: string, port: number, home: string, signal: AbortSignal, timeoutMs = 35_000): QuickTunnel {
-  const child = spawn(binary, ['tunnel', '--no-autoupdate', '--url', `http://127.0.0.1:${port}`], {
-    cwd: home, env: tunnelEnvironment(home), stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
+  return startTunnelProcess({ binary, args: ['tunnel', '--no-autoupdate', '--url', `http://127.0.0.1:${port}`], home, env: tunnelEnvironment(home), parseOrigin: findQuickOrigin, signal, timeoutMs })
+}
+
+export interface TunnelProcessOptions {
+  binary: string
+  args: string[]
+  home: string
+  env: NodeJS.ProcessEnv
+  parseOrigin: (text: string) => string | null
+  signal: AbortSignal
+  timeoutMs?: number
+}
+
+export function startTunnelProcess(options: TunnelProcessOptions): QuickTunnel {
+  const { binary, args, home, env, parseOrigin, signal, timeoutMs = 35_000 } = options
+  const child = spawn(binary, args, {
+    cwd: home, env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
   })
   let finishExit: (value: { code: number | null; signal: string | null }) => void
   const exited = new Promise<{ code: number | null; signal: string | null }>(resolve => { finishExit = resolve })
@@ -50,7 +66,7 @@ export function startQuickTunnel(binary: string, port: number, home: string, sig
       if (error) { reject(error); void close() } else resolve(url!)
     }
     const abort = () => finish(new Error('Quick tunnel cancelled.'))
-    const timer = setTimeout(() => finish(new Error('Cloudflare did not allocate a Quick Tunnel hostname; check outbound network and cloudflared.')), timeoutMs)
+    const timer = setTimeout(() => finish(new Error('Tunnel did not report a public origin; check provider authentication and outbound network.')), timeoutMs)
     // Wait for a complete delimiter, so a split line cannot make an attacker-controlled suffix look valid.
     const consumer = () => {
       let buffer = ''
@@ -59,15 +75,15 @@ export function startQuickTunnel(binary: string, port: number, home: string, sig
         buffer = (buffer + data.toString('utf8')).slice(-16_384)
         const newline = buffer.lastIndexOf('\n')
         if (newline < 0) return
-        const url = findQuickOrigin(buffer.slice(0, newline + 1))
+        const url = parseOrigin(buffer.slice(0, newline + 1))
         buffer = buffer.slice(newline + 1)
         if (url) finish(null, url)
       }
     }
     child.stdout?.on('data', consumer())
     child.stderr?.on('data', consumer())
-    child.once('error', () => finish(new Error('Could not start cloudflared. Check the installed executable.')))
-    void exited.then(() => finish(new Error('cloudflared exited before allocating a Quick Tunnel hostname.')))
+    child.once('error', () => finish(new Error('Could not start tunnel provider. Check the installed executable.')))
+    void exited.then(() => finish(new Error('Tunnel provider exited before reporting a public origin.')))
     signal.addEventListener('abort', abort, { once: true })
     if (signal.aborted) abort()
   })
@@ -88,17 +104,24 @@ function forwardingHeaders(headers: IncomingHttpHeaders): IncomingHttpHeaders {
   return copy
 }
 
-export async function startQuickGate() {
+export async function startQuickGate(listenPort = 0) {
   let target: number | null = null
+  const sessionId = randomBytes(24).toString('hex')
   const gate = http.createServer((req, res) => {
+    res.setHeader('X-RCM-Quick-Session', sessionId)
+    res.setHeader('Cache-Control', 'no-store')
     if (!req.url || !isQuickPublicPath(req.url)) return res.writeHead(404).end()
     if (target === null) return res.writeHead(503, { 'Cache-Control': 'no-store', Connection: 'close' }).end()
     const headers = forwardingHeaders(req.headers)
-    // Trust only Cloudflare's client-IP header, never arbitrary X-Real-IP values.
+    // Provider-neutral gate: do not trust client-supplied IP headers.
+    delete headers['cf-connecting-ip']
     delete headers['x-real-ip']
     headers['x-forwarded-for'] = '127.0.0.1'
     const upstream = http.request({ hostname: '127.0.0.1', port: target, method: req.method, path: req.url, headers }, reply => {
-      res.writeHead(reply.statusCode ?? 502, forwardingHeaders(reply.headers))
+      const responseHeaders = forwardingHeaders(reply.headers)
+      delete responseHeaders['x-rcm-quick-session']
+      responseHeaders['cache-control'] = 'no-store'
+      res.writeHead(reply.statusCode ?? 502, responseHeaders)
       reply.pipe(res)
       reply.on('error', () => res.destroy())
     })
@@ -114,11 +137,11 @@ export async function startQuickGate() {
   gate.maxConnections = 64
   await new Promise<void>((resolve, reject) => {
     gate.once('error', reject)
-    gate.listen(0, '127.0.0.1', resolve)
+    gate.listen(listenPort, '127.0.0.1', resolve)
   })
   const port = (gate.address() as AddressInfo).port
   return {
-    port,
+    port, sessionId,
     setTarget(value: number | null) { target = value },
     async close() {
       target = null

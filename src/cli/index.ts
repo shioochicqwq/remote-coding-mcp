@@ -24,7 +24,7 @@ export const MAIN_USAGE = [
   '',
   'Getting started:',
   '  setup                 interactive 6-step setup wizard (or --non-interactive with flags)',
-  '  quick                 zero-domain temporary HTTPS + Gemini OAuth (foreground)',
+  '  quick                 temporary or fixed HTTPS tunnel + Gemini OAuth (foreground)',
   '  connect               register or reuse the Gemini OAuth client and show connection details',
   '  status                concise overview of service, endpoint, GitHub, runtime, Gemini & workspaces',
   '  doctor [--json]       read-only diagnostics with reasons, impact and next steps',

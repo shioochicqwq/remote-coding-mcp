@@ -5,7 +5,8 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { findQuickOrigin, isQuickPublicPath, startQuickGate, tunnelEnvironment } from '../src/cli/quick-tunnel.js'
-import { ensurePrivateDirectory, issueQuickClient, takeQuickLock } from '../src/cli/quick.js'
+import { ensurePrivateDirectory, issueQuickClient, issueStableClient, takeQuickLock } from '../src/cli/quick.js'
+import { parseProviderOrigin, parseTunnelProvider, stableProvider, sshTunnelArgs } from '../src/cli/tunnel-provider.js'
 import { listManualClients } from '../src/auth/client-registry.js'
 
 test('Quick Tunnel parser accepts only provider-issued HTTPS hostnames; child environment contains no credentials', () => {
@@ -42,6 +43,7 @@ test('loopback gate refuses traffic before startup and blocks internal routes ev
   assert.equal((await fetch(base + '/internal/connection-status')).status, 404)
   const resp = await fetch(base + '/mcp', { method: 'POST', body: '{}', headers: { Authorization: 'Bearer test-only', 'X-Real-IP': '192.0.2.1' } })
   assert.equal(resp.status, 401)
+  assert.equal(resp.headers.get('x-rcm-quick-session'), gate.sessionId)
   assert.equal(resp.headers.get('www-authenticate'), 'Bearer test')
   assert.equal(await resp.text(), 'fixture')
   gate.setTarget(null)
@@ -66,4 +68,44 @@ test('persistent quick profile locks concurrent starts and rotates credentials w
   assert.notEqual(current.credentialGeneration, prior.credentialGeneration)
   await release()
   await (await takeQuickLock(root))()
+})
+
+test('stable provider keeps the same client secret and rejects silent issuer changes', { skip: process.platform === 'win32' }, async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'rcm-stable-'))
+  t.after(() => fs.rm(root, { recursive: true, force: true }))
+  const registry = path.join(root, 'registry')
+  await ensurePrivateDirectory(registry)
+  const origin = 'https://fixture.tunnl.gg'
+  const callback = 'https://gemini.google.com/oauth/callback'
+  const first = await issueStableClient(root, registry, origin, callback, false)
+  const original = (await listManualClients(registry))[0]
+  const second = await issueStableClient(root, registry, origin, callback, false)
+  assert.equal(second.reused, true)
+  assert.equal(second.clientId, first.clientId)
+  assert.equal(second.secretFile, first.secretFile)
+  assert.deepEqual((await listManualClients(registry))[0], original)
+  await assert.rejects(issueStableClient(root, registry, 'https://new.tunnl.gg', callback, false), /origin or callback changed/)
+  assert.deepEqual((await listManualClients(registry))[0], original)
+  const rebound = await issueStableClient(root, registry, 'https://new.tunnl.gg', callback, true)
+  assert.equal(rebound.clientId, first.clientId)
+  assert.notEqual(rebound.secretFile, first.secretFile)
+  assert.notEqual((await listManualClients(registry))[0].clientSecretHash, original.clientSecretHash)
+  await assert.rejects(fs.stat(first.secretFile), { code: 'ENOENT' })
+})
+
+test('provider parsers only accept provider-owned HTTPS origins and SSH never disables verification', () => {
+  assert.equal(parseProviderOrigin('{"url":"https://example.ngrok-free.dev"}', ['ngrok-free.dev']), 'https://example.ngrok-free.dev')
+  assert.equal(parseProviderOrigin('https://example.tunnl.gg', ['tunnl.gg']), 'https://example.tunnl.gg')
+  assert.equal(parseProviderOrigin('https://node.network.ts.net', ['ts.net']), 'https://node.network.ts.net')
+  assert.equal(parseProviderOrigin('https://example.tunnl.gg.attacker.test', ['tunnl.gg']), null)
+  assert.equal(parseProviderOrigin('https://example.tunnl.gg@attacker.test', ['tunnl.gg']), null)
+  assert.equal(parseProviderOrigin('https://example.tunnl.gg/path', ['tunnl.gg']), null)
+  assert.equal(stableProvider(parseTunnelProvider('ngrok')), true)
+  assert.equal(stableProvider(parseTunnelProvider('auto')), false)
+  assert.throws(() => parseTunnelProvider('unexpected'))
+  const args = sshTunnelArgs('tunnl', 12345)
+  assert.ok(args.includes('StrictHostKeyChecking=yes'))
+  assert.ok(args.includes('IdentityAgent=none'))
+  assert.ok(args.includes('80:127.0.0.1:12345'))
+  assert.throws(() => sshTunnelArgs('tunnl-stable', 12345, 'relative'))
 })
