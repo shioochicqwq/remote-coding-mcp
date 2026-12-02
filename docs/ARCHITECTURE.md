@@ -10,7 +10,9 @@ The isolated profile has one explicit exception: `EXEC_BACKEND=local` together w
 
 **Execution plane** — `bubblewrap` children spawned per operation. Every `exec`, every file tool call, and every workspace Git read runs in its own short-lived sandbox with no GitHub credential, no control-plane state mounted, and no host network. Nothing the worker writes is trusted by the broker.
 
-`exec` with `network: 'dependencies'` does not add host networking. The sandbox keeps its unshared network namespace; the control plane listens on a private UNIX socket under `DATA_DIR/egress/`, that socket is bind-mounted read-only into the child, and an in-sandbox launcher starts a loopback-only bridge on `127.0.0.1:8899` that forwards each connection to the socket. The proxy on the control-plane side accepts only allowlisted package registry hosts, resolves DNS itself, refuses loopback/private/link-local/CGNAT/ULA targets, and tears the socket down when the job ends.
+`exec` with `network: 'dependencies'` does not add host networking to a sandboxed job. The sandbox keeps its unshared network namespace; the control plane listens on a private UNIX socket under `DATA_DIR/egress/`, that socket is bind-mounted read-only into the child, and an in-sandbox launcher starts a loopback-only bridge on `127.0.0.1:8899` that forwards each connection to the socket. The proxy on the control-plane side accepts only allowlisted package registry hosts, resolves DNS itself, refuses loopback/private/link-local/CGNAT/ULA targets, and tears the socket down when the job ends.
+
+With `EXEC_BACKEND=local` (full access) the same proxy and allowlist are used, but the host process binds a loopback TCP bridge for the job and injects `HTTP(S)_PROXY`/`ALL_PROXY` plus the `npm_config_*` equivalents. That makes ordinary package managers registry-only, yet it is **advisory**: full access keeps host networking, so a command that ignores the proxy variables is not blocked. Treat it as a guard against accidental internet use in trusted workspaces, not as a boundary.
 
 ```
                  ┌────────────────────────────────────────────┐

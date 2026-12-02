@@ -29,7 +29,7 @@ export const SERVER_INSTRUCTIONS = [
   'Reuse a workspace with list_workspaces or create one with open_workspace. Use its workspace_id for local tools.',
   'Use grep to locate code, read to inspect it, batch_edit for exact changes, and write for new files.',
   'Use exec for tests and local Git. Poll job_status with the returned job_id and next_cursor; let an active job finish before editing its workspace.',
-  'The sandbox has no general network or GitHub credentials. For dependency installation only, exec accepts network="dependencies" to reach package registries; otherwise preinstall dependencies.',
+  'The sandbox has no general network or GitHub credentials. For dependency installation only, exec accepts network="dependencies" to reach allowlisted package registries; otherwise preinstall dependencies. Full-access hosts still have host networking, so the proxy there is advisory rather than enforced.',
   'Use push_branch to publish commits from the assigned branch, and github_* for GitHub API operations.',
 ].join(' ')
 

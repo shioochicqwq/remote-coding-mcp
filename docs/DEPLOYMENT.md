@@ -242,6 +242,8 @@ Important constraints, enforced at startup:
 
 `DEPENDENCY_ALLOW_HOSTS` controls the optional package-registry egress used by `exec` with `network: 'dependencies'`. Unset keeps the four default registry hosts; an explicitly empty value disables the feature; invalid entries fail at startup. The sandbox itself still has no network and no route to the host.
 
+Under full access (`EXEC_BACKEND=local`) the same allowlist and proxy are offered to a job through `HTTP(S)_PROXY`, `ALL_PROXY` and the `npm_config_proxy`/`npm_config_https_proxy` variables, so `npm install` works while ordinary registry-only traffic stays on the allowlist. Because host networking remains available, this is advisory in that mode: a command can bypass the proxy. Use it for trusted development workspaces, not as a security boundary.
+
 The unit loads `github-token` and `oauth-owner-password` as systemd credentials, so they are not inherited through the environment of any tool. If the credential files are missing, the service starts but the corresponding feature fails closed; keep them in place.
 
 ## 6. Service

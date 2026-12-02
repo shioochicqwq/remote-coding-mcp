@@ -11,7 +11,8 @@ import {
   cleanupStaleEgressSockets,
   startDependencyProxy,
 } from '../net/dependency-proxy.js'
-import { SANDBOX_WORKSPACE, buildSandboxLaunch } from './sandbox.js'
+import { SANDBOX_WORKSPACE, buildSandboxLaunch, dependencyProxyEnv } from './sandbox.js'
+import { startEgressBridge, type EgressBridgeHandle } from '../net/net-bridge.js'
 import { sandboxRuntime } from './sandbox-runner.js'
 import { killProcessTree, resolveShell } from './shell.js'
 
@@ -43,6 +44,8 @@ interface ActiveProcess {
   stdinOpen: boolean
   outputCapped: boolean
   egress: DependencyProxyHandle | null
+  /** Loopback bridge used only by the full-access backend; sandbox jobs use the mounted socket. */
+  bridge: EgressBridgeHandle | null
   markCancelled: () => void
   finished: Promise<JobRecord>
 }
@@ -164,7 +167,11 @@ export class JobManager {
     principal?: string
     /** Working directory relative to the workspace root. Defaults to the workspace root. */
     cwd?: string
-    /** Defaults to 'off'. 'dependencies' is isolated-profile only and registry-allowlisted. */
+    /**
+     * Defaults to 'off'. 'dependencies' is isolated-profile only and registry-allowlisted. With the
+     * full-access backend the proxy is offered through package-manager environment variables, which
+     * discourages but cannot prevent other host-network traffic.
+     */
     network?: ExecNetworkMode
     /** Keep stdin pipe open so subsequent job_status calls can write stdin or close EOF. */
     stdinOpen?: boolean
@@ -178,12 +185,12 @@ export class JobManager {
       if (this.config.deploymentProfile !== 'isolated') {
         throw new Error("network: 'dependencies' is only available in the isolated deployment profile.")
       }
-      if (this.config.execBackend !== 'sandbox') {
-        throw new Error("network: 'dependencies' requires the bubblewrap sandbox backend.")
+      if (this.config.execBackend !== 'sandbox' && this.config.execBackend !== 'local') {
+        throw new Error("network: 'dependencies' requires the bubblewrap sandbox or the local (full access) backend.")
       }
       if (this.config.dependencyAllowHosts.length === 0) {
         throw new Error(
-          "network: 'dependencies' is disabled because DEPENDENCY_ALLOW_HOSTS is empty; the sandbox has no network.",
+          "network: 'dependencies' is disabled because DEPENDENCY_ALLOW_HOSTS is empty.",
         )
       }
     }
@@ -199,6 +206,7 @@ export class JobManager {
     this.pendingJobs++
     let pending = true
     let egress: DependencyProxyHandle | null = null
+    let bridge: EgressBridgeHandle | null = null
     try {
       const ws = await this.workspaces.requireWorkspace(input.workspaceId, input.principal)
       const workingDir = await this.resolveWorkingDir(ws.checkoutDir, input.cwd)
@@ -218,9 +226,15 @@ export class JobManager {
           dataDir: this.config.dataDir,
           allowHosts: this.config.dependencyAllowHosts,
         })
+        if (this.config.execBackend === 'local') {
+          // Full access keeps host networking, so this is an opt-in constrained path for package
+          // managers (proxy environment), not a network boundary.
+          bridge = await startEgressBridge({ socketPath: egress.socketPath })
+        }
       }
       const stdinOpen = input.stdinOpen === true
-      const proc = this.spawnCommand(workingDir, input.command, containerName, egress?.socketPath, stdinOpen)
+      const dependencyEnv = bridge ? dependencyProxyEnv(bridge.port) : undefined
+      const proc = this.spawnCommand(workingDir, input.command, containerName, egress?.socketPath, stdinOpen, dependencyEnv)
       proc.stdin?.on('error', () => { /* child may exit or close stdin early */ })
 
       const record: JobRecord = {
@@ -258,6 +272,9 @@ export class JobManager {
         const finalize = async (code: number | null, sig: NodeJS.Signals | null) => {
           clearTimeout(timer)
           // Tear down the proxy socket as soon as the job's process is gone.
+          const bridgeHandle = active.bridge
+          active.bridge = null
+          if (bridgeHandle) await bridgeHandle.close().catch(() => {})
           const egressHandle = active.egress
           active.egress = null
           if (egressHandle) await egressHandle.close().catch(() => {})
@@ -296,7 +313,7 @@ export class JobManager {
       })
       void finished.catch(() => {})
       const active: ActiveProcess = {
-        proc, timer, containerName, stdinOpen, outputCapped: false, egress, finished,
+        proc, timer, containerName, stdinOpen, outputCapped: false, egress, bridge, finished,
         markCancelled: () => { cancelled = true },
       }
       this.active.set(jobId, active)
@@ -334,6 +351,9 @@ export class JobManager {
       if (pending) {
         this.pendingJobs--
         releaseWorkspace()
+        const bridgeHandle = bridge
+        bridge = null
+        if (bridgeHandle) await bridgeHandle.close().catch(() => {})
         const egressHandle = egress
         egress = null
         if (egressHandle) await egressHandle.close().catch(() => {})
@@ -387,6 +407,7 @@ export class JobManager {
     containerName: string | null,
     egressSocket?: string,
     stdinOpen = false,
+    dependencyEnv?: Record<string, string>,
   ): ChildProcess {
     const stdinMode = stdinOpen ? 'pipe' : 'ignore'
     if (this.config.execBackend === 'sandbox') {
@@ -432,7 +453,7 @@ export class JobManager {
     const shell = resolveShell()
     return spawn(shell.file, shell.argsFor(command), {
       cwd: workingDir.hostPath,
-      env: this.buildScrubbedEnv(workingDir.root),
+      env: { ...this.buildScrubbedEnv(workingDir.root), ...(dependencyEnv ?? {}) },
       detached: process.platform !== 'win32',
       windowsHide: true,
       stdio: [stdinMode, 'pipe', 'pipe'],
