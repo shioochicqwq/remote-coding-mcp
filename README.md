@@ -51,33 +51,6 @@ sudo rcm connect
    - 请使用 Gemini 页面显示的精确回调地址。首次登记用 `sudo rcm connect --redirect-uri '<页面显示的回调地址>'`；更改已登记的地址用 `sudo rcm connect --rotate --redirect-uri '<页面显示的回调地址>'`。轮换后需要重新授权，但 Client ID 与已有工作区归属不变。
 4. 保存并完成浏览器 OAuth 授权确认。
 
-### 发给 Gemini 的第一条消息
-
-连接成功后，可以先发一条只读检查请求验证链路：
-
-> 请检查 `owner/repo` 的仓库结构，打开一个工作区并运行测试套件，告诉我当前测试结果。
-
-确认正常后，可以继续让它修复问题并提交 PR：
-
-> 请定位刚才失败的测试原因，修改代码并重新运行测试；确认全部通过后提交修改、推送分支，并向 `main` 创建一个 Pull Request。
-
-> 其他部署方式（macOS `launchd`、Windows / WSL2、Docker Compose、本地离线 `--tarball` 安装、`--no-setup` 分步安装、以及 `--non-interactive` 无人值守部署）请参见 [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md)。
-
-## 使用示例
-
-在 Gemini App 中直接用自然语言提出需求即可，无需手写 MCP JSON。以下 4 个核心场景覆盖日常开发流程：
-
-1. **阅读仓库结构**
-   > 帮我打开 `owner/repo`，梳理 `src/` 目录的模块划分，并找出配置加载和鉴权入口的代码位置。
-2. **修改代码并运行测试**
-   > 在当前工作区修复配置校验忽略空字符串的问题，补充单元测试并运行 `npm test` 验证。
-3. **继续已有持久化工作区**
-   > 列出我之前创建的持久化工作区，回到上次处理认证重构的那个工作区，查看当前 `git status` 和最近提交，然后继续完成剩余改动。
-4. **提交修改并创建 PR**
-   > 检查工作区的 `git diff`，把改动提交到任务分支并推送到 GitHub，向 `main` 创建一个标题清晰、包含测试结果的 Pull Request。
-
-> 所有代码读写与命令执行都发生在部署 RCM 的那台主机上，并受 `ALLOWED_REPOS` 仓库授权范围、任务分支策略以及当前隔离边界约束。
-
 ## 编码运行时
 
 RCM 的 **Coding Runtime** 是指**代码工具与执行层**（文件读写、搜索、编辑与 Shell 执行方式），**不是 AI 模型选择**。无论使用哪种 Runtime，推理仍由你在 Gemini App 中使用的模型驱动；如果希望在工作区内额外调用外部模型生成文本，可单独按需启用可选的 Model Broker（[`call_model`](docs/MODELS.md)）。
