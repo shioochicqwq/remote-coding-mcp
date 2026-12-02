@@ -14,7 +14,13 @@ import {
   type Layout,
 } from './layout.js'
 import { CLIENT_PRESETS, createClient, validateClientName, type CreateClientResult } from './client.js'
-import { connectGemini, isGeminiClient, type ConnectGeminiResult } from './connect.js'
+import {
+  connectGemini,
+  isGeminiClient,
+  renderConnectSummary,
+  waitForGeminiConnection,
+  type ConnectGeminiResult,
+} from './connect.js'
 import { formatInstallHint, type DependencyKey } from './deps.js'
 import { renderDoctorReport, runDoctor } from './doctor.js'
 import { resolveEnabledRuntimeProviders, resolveProviderInstallPath } from './runtime.js'
@@ -143,6 +149,7 @@ const SETUP_FLAGS = {
   'client-out': 'string',
   'no-service': 'boolean',
   'non-interactive': 'boolean',
+  'no-wait': 'boolean',
   'full-access': 'boolean',
   sandboxed: 'boolean',
   yes: 'boolean',
@@ -169,6 +176,7 @@ export function setupHelp(): string {
     '  --client-out FILE          absolute secret output path (default <etc>/client-secrets)',
     '  --non-interactive          never prompt; requires --port, --public-url and --repos',
     '  --no-service               prepare files only; do not create a user or install a service',
+    '  --no-wait                  skip Step 6 live Gemini connection confirmation wait',
     '  --full-access              DANGEROUS: run workspace commands without a sandbox',
     '                             (writes EXEC_BACKEND=local and ALLOW_UNSANDBOXED_EXEC=1;',
     '                             requires confirmation or --yes)',
@@ -315,11 +323,11 @@ async function collectInteractive(
     values.publicUrl = httpsStep.publicUrl
     output.line('')
 
-    // [5/5] Connect Gemini
+    // [5/6] Connect Gemini
     printSetupStep(5, SETUP_STEP_TITLES.length, SETUP_STEP_TITLES[4], output)
     if (values.clientName) {
       if (!values.clientRedirect) {
-        values.clientRedirect = await prompter.ask('Exact client redirect URI', CLIENT_PRESETS.gemini.redirectUri)
+        values.clientRedirect = await prompter.ask('OAuth callback URL', CLIENT_PRESETS.gemini.redirectUri)
       }
     } else {
       const registered = statOrNull(layout.clientsDir) ? await listManualClients(layout.clientsDir) : []
@@ -334,11 +342,21 @@ async function collectInteractive(
         )
         if (values.connectGeminiNow && existing) {
           values.geminiClientId = existing.clientId
-          output.line(`  ✓ Will reuse Gemini OAuth callback ${existing.redirectUris[0]}`)
+          const defaultCallback = existing.redirectUris[0] ?? CLIENT_PRESETS.gemini.redirectUri
+          const entered = await prompter.ask('OAuth callback URL', defaultCallback)
+          if (entered && entered !== defaultCallback) {
+            output.warn(`Existing Gemini client uses ${defaultCallback}; keeping it unchanged (use "rcm connect --rotate --redirect-uri ..." to change).`)
+          }
+          output.line(`  ✓ Will reuse Gemini OAuth client (${existing.clientId}, callback ${defaultCallback})`)
         } else if (values.connectGeminiNow) {
-          const redirect = await prompter.ask('Exact OAuth callback URI shown by Gemini (Enter to accept the preset)', CLIENT_PRESETS.gemini.redirectUri)
-          if (!validManualRedirect(redirect)) {
-            throw new CliError('Invalid Gemini callback URI.', 'Use the exact HTTPS or explicit-port HTTP loopback callback shown by Gemini.')
+          let redirect: string | null = null
+          while (!redirect) {
+            const candidate = await prompter.ask('OAuth callback URL', CLIENT_PRESETS.gemini.redirectUri)
+            if (validManualRedirect(candidate)) {
+              redirect = candidate
+            } else {
+              output.warn('Invalid Gemini callback URL. Use the exact HTTPS or explicit-port HTTP loopback callback shown by Gemini.')
+            }
           }
           values.geminiRedirect = redirect
           output.line(`  ✓ Will configure Gemini OAuth client (${redirect})`)
@@ -1089,8 +1107,59 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
   }
 
   let endpointVerification: PublicEndpointVerification | null = null
-  if (serviceStarted && !isLoopbackHostname(new URL(publicUrl).hostname)) {
-    endpointVerification = await verifyPublicEndpoint(publicUrl)
+  let activePublicUrl = publicUrl
+  if (serviceStarted && !isLoopbackHostname(new URL(activePublicUrl).hostname)) {
+    endpointVerification = await verifyPublicEndpoint(activePublicUrl)
+    if (!endpointVerification.ok && !nonInteractive && !output.json && process.stdin.isTTY) {
+      const retryPrompter = new Prompter()
+      try {
+        while (endpointVerification && !endpointVerification.ok) {
+          output.line('')
+          output.warn(`Public HTTPS verification did not pass yet: ${endpointVerification.summary}`)
+          renderEndpointVerification(endpointVerification, output, '  ')
+          const action = await retryPrompter.choose<'retry' | 'edit' | 'continue'>(
+            'How would you like to proceed with HTTPS verification?',
+            [
+              { value: 'retry', label: 'Retry verification', detail: 're-check DNS, TLS, /healthz, OAuth, /mcp' },
+              { value: 'edit', label: 'Edit HTTPS / domain configuration', detail: 'update domain or proxy in place' },
+              { value: 'continue', label: 'Continue without passing verification', detail: 'you can re-check later with "rcm doctor"' },
+            ],
+            'retry',
+          )
+          if (action === 'continue') break
+          if (action === 'edit') {
+            const newPlan = await runConfigureHttpsStep({
+              layout,
+              port: env.port,
+              prompter: retryPrompter,
+              output,
+              existingPublicUrl: activePublicUrl,
+              isDarwin,
+            })
+            const applied = await applyConfigureHttpsStep(newPlan, { output })
+            if (applied.status === 'failed') {
+              output.warn(applied.error)
+              continue
+            }
+            if (applied.publicUrl !== activePublicUrl) {
+              activePublicUrl = applied.publicUrl
+              const updatedEnv = mergeEnvText(readFileSyncOrNull(layout.envFile), { PUBLIC_BASE_URL: activePublicUrl })
+              await writeManagedFile(layout.envFile, updatedEnv.text, { mode: 0o600, ...rootOwner })
+              if (installService && !isDarwin) {
+                const systemctl = which('systemctl')
+                if (systemctl) {
+                  await run(systemctl, ['restart', `${layout.unitName}.service`], { timeoutMs: 60_000 })
+                  await waitForHealth(env.port, { timeoutMs: 30_000 })
+                }
+              }
+            }
+          }
+          endpointVerification = await verifyPublicEndpoint(activePublicUrl)
+        }
+      } finally {
+        retryPrompter.close()
+      }
+    }
   }
 
   const doctor = await runDoctor(layout, { serviceUser: SERVICE_USER })
@@ -1126,7 +1195,7 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
     },
   }
   if (!output.json) {
-    const mcpUrl = `${publicUrl.replace(/\/+$/, '')}/mcp`
+    const mcpUrl = `${activePublicUrl.replace(/\/+$/, '')}/mcp`
     const firstRepo = repos[0] === '*' ? 'owner/repo' : repos[0]
     output.line('')
     output.line(installService ? 'Setup summary:' : 'Setup summary (files only; --no-service):')
@@ -1137,39 +1206,45 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
     }
     if (endpointVerification) {
       if (endpointVerification.ok) {
-        output.line(`  ✓ Public HTTPS endpoint verified (${publicUrl})`)
+        output.line(`  ✓ Public HTTPS endpoint verified (${activePublicUrl})`)
       } else {
         output.line(`  ! Public HTTPS endpoint not verified yet (${endpointVerification.summary})`)
         renderEndpointVerification(endpointVerification, output, '    ')
       }
-    } else if (isLoopbackHostname(new URL(publicUrl).hostname)) {
-      output.line(`  ! Endpoint is loopback (${publicUrl}); public HTTPS not configured`)
+    } else if (isLoopbackHostname(new URL(activePublicUrl).hostname)) {
+      output.line(`  ! Endpoint is loopback (${activePublicUrl}); public HTTPS not configured`)
     } else {
-      output.line(`  ! Public HTTPS endpoint configured (${publicUrl}), not yet verified`)
+      output.line(`  ! Public HTTPS endpoint configured (${activePublicUrl}), not yet verified`)
     }
     if (geminiConnect) {
-      if (geminiConnect.status === 'existing-secret-missing') {
-        output.line(`  ! Gemini client registered (${geminiConnect.clientId}), but secret file is missing — run "rcm connect --rotate"`)
-      } else {
-        output.line(`  ✓ Gemini client registered (waiting for Gemini connection)`)
+      output.line('')
+      renderConnectSummary(
+        { ...geminiConnect, mcpUrl },
+        output,
+        { interactive: !nonInteractive && process.stdin.isTTY && process.stdout.isTTY },
+      )
+      // [6/6] Real-time connection confirmation
+      if (!nonInteractive && !booleanFlag(flags, 'no-wait') && serviceStarted && geminiConnect.status !== 'existing-secret-missing' && process.stdin.isTTY) {
+        output.line('')
+        printSetupStep(6, SETUP_STEP_TITLES.length, SETUP_STEP_TITLES[5], output)
+        await waitForGeminiConnection({
+          port: env.port,
+          clientId: geminiConnect.clientId,
+          dataDir: env.dataDir,
+          output,
+        })
       }
     } else if (client) {
       output.line(`  ✓ OAuth client "${client.clientName}" registered (waiting for client connection)`)
-    } else {
-      output.line('  ! No Gemini client registered yet — run "rcm connect"')
-    }
-
-    output.line('')
-    output.line(`MCP URL:         ${mcpUrl}`)
-    if (geminiConnect?.secretFile) {
-      output.line(`Secret file:     ${geminiConnect.secretFile} (mode 0600)`)
-      output.line(`Client ID:       ${geminiConnect.clientId}`)
-    } else if (client) {
+      output.line('')
+      output.line(`MCP URL:         ${mcpUrl}`)
       output.line(`Client ID:       ${client.clientId}`)
       output.line(`Client secret:   ${client.secret}`)
       output.line(`Secret file:     ${client.secretFile} (mode 0600, shown once)`)
     } else {
-      for (const line of connectionLines(layout, env.port, publicUrl, client, fullAccess)) output.line(line)
+      output.line('  ! No Gemini client registered yet — run "rcm connect"')
+      output.line('')
+      for (const line of connectionLines(layout, env.port, activePublicUrl, client, fullAccess)) output.line(line)
     }
 
     output.line('')
