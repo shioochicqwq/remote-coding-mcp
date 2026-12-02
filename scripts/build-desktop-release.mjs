@@ -21,7 +21,7 @@ const artifact = 'remote-coding-mcp-' + pkg.version + '-' + platform + '-' + pro
 try {
   fs.mkdirSync(stage)
   fs.mkdirSync(path.join(stage, 'dist'))
-  for (const entry of ['dist/src', 'bin', 'docs', 'package.json', 'package-lock.json', 'README.md', 'README.en.md', 'LICENSE', 'SECURITY.md']) {
+  for (const entry of ['dist/src', 'dist/web', 'bin', 'docs', 'package.json', 'package-lock.json', 'README.md', 'README.en.md', 'LICENSE', 'SECURITY.md']) {
     fs.cpSync(path.join(root, entry), path.join(stage, entry), { recursive: true })
   }
   const npm = process.env.npm_execpath
@@ -54,6 +54,9 @@ try {
   execFileSync(tar, platform === 'win32' ? ['-a', '-cf', archive, '-C', stage, '.'] : ['-czf', archive, '-C', stage, '.'], { stdio: 'inherit' })
   fs.mkdirSync(extracted)
   execFileSync(tar, ['-xf', archive, '-C', extracted], { stdio: 'inherit' })
+  for (const entry of ['index.html', 'styles.css', 'assets/app.js']) {
+    if (!fs.statSync(path.join(extracted, 'dist', 'web', entry)).isFile()) throw new Error('Missing WebUI asset: ' + entry)
+  }
   const version = execFileSync(process.execPath, [path.join(extracted, 'bin', 'rcm.mjs'), 'version', '--json'], { cwd: extracted, encoding: 'utf8', env: { ...process.env, RCM_CLI_ROOT: extracted } })
   if (JSON.parse(version).version !== pkg.version) throw new Error('Extracted CLI version mismatch.')
   const sha = createHash('sha256').update(fs.readFileSync(archive)).digest('hex')

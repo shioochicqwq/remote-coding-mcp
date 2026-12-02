@@ -351,7 +351,7 @@ export interface HealthProbe {
 
 export async function fetchHealth(port: number, timeoutMs = 2000): Promise<HealthProbe> {
   try {
-    const response = await httpRequest(localHealthUrl(port), { timeoutMs, maxBytes: 64 * 1024 })
+    const response = await httpRequest(localHealthUrl(port), { timeoutMs, maxBytes: 64 * 1024, redirects: 0 })
     return { health: parseHealthBody(response.body), status: response.status, error: null, rawBody: response.body }
   } catch (error) {
     return { health: null, status: null, error: describeHttpError(error), rawBody: '' }

@@ -29,8 +29,18 @@ interface WorkspaceRecord {
   repository?: unknown
   branch?: unknown
   task?: unknown
+  runtimeProvider?: unknown
   checkoutDir?: unknown
   updatedAt?: unknown
+}
+
+export interface SanitizedWorkspaceSummary {
+  id: string
+  repo: string
+  branch: string
+  runtime: string
+  status: 'running' | 'idle' | 'unknown'
+  updatedAt?: string
 }
 
 export interface WorkspaceSummary {
@@ -98,6 +108,58 @@ async function readWorkspaces(file: string): Promise<{ records: WorkspaceRecord[
   }
   const records = Object.values(parsed).filter((value): value is WorkspaceRecord => typeof value === 'object' && value !== null)
   return { records, raw: parsed }
+}
+
+/**
+ * Read-only sanitized workspace summary list for management UI and programmatic consumers.
+ * Reuses workspace and job state parsing without exposing local checkout paths or principals.
+ */
+export async function listWorkspaceSummaries(layout: Layout): Promise<SanitizedWorkspaceSummary[]> {
+  const { file, dataDir } = stateFileFor(layout)
+  let records: WorkspaceRecord[] = []
+  try {
+    const loaded = await readWorkspaces(file)
+    records = loaded.records
+  } catch {
+    return []
+  }
+  const jobsFile = path.join(dataDir, 'state', 'jobs.json')
+  const runningJobs = await readRunningJobs(jobsFile)
+
+  return records
+    .map((record): { item: SanitizedWorkspaceSummary; sortKey: number } => {
+      const id = asString(record.id)
+      const repo = asString(record.repository)
+      const branch = asString(record.branch)
+      const runtime = typeof record.runtimeProvider === 'string' && record.runtimeProvider.trim()
+        ? record.runtimeProvider.trim()
+        : 'native'
+      const checkoutDir = asString(record.checkoutDir)
+      const exists = checkoutDir !== '' && statOrNull(checkoutDir) !== null
+      let status: 'running' | 'idle' | 'unknown' = 'unknown'
+      if (runningJobs.error === null) {
+        if (id && (runningJobs.byWorkspace.get(id) ?? 0) > 0) {
+          status = 'running'
+        } else if (exists) {
+          status = 'idle'
+        }
+      }
+      const updatedMs = typeof record.updatedAt === 'number' && Number.isFinite(record.updatedAt)
+        ? record.updatedAt
+        : null
+      const item: SanitizedWorkspaceSummary = {
+        id,
+        repo,
+        branch,
+        runtime,
+        status,
+        ...(updatedMs !== null ? { updatedAt: new Date(updatedMs).toISOString() } : {}),
+      }
+      return { item, sortKey: updatedMs ?? 0 }
+    })
+    .filter(({ item }) => item.id !== '')
+    .sort((left, right) => right.sortKey - left.sortKey)
+    .map(({ item }) => item)
 }
 
 export async function runWorkspace(argv: readonly string[]): Promise<number> {
