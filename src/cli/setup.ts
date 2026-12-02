@@ -119,6 +119,7 @@ interface SetupValues {
   installService: boolean
   /** true: full access, false: sandboxed, undefined: keep the existing mode / default. */
   fullAccess?: boolean
+  allowPublicMacos?: boolean
   /** True when the user explicitly confirmed full-access during the interactive runtime step. */
   fullAccessConfirmed?: boolean
   runtimeSelection?: SelectRuntimeStepResult | null
@@ -153,6 +154,7 @@ const SETUP_FLAGS = {
   'non-interactive': 'boolean',
   'no-wait': 'boolean',
   'full-access': 'boolean',
+  'allow-public-macos': 'boolean',
   sandboxed: 'boolean',
   yes: 'boolean',
   json: 'boolean',
@@ -187,7 +189,7 @@ export function setupHelp(): string {
     '  --json                     print one JSON object (progress goes to stderr)',
     '',
     'Termux: setup requires explicit --full-access, runs as the current user, and prepares a foreground service (rcm serve).',
-    'macOS: the LaunchAgent requires --full-access and a loopback --public-url.',
+    'macOS: the LaunchAgent requires --full-access; loopback by default. --allow-public-macos explicitly permits a fixed HTTPS origin for trusted remote clients.',
     'It runs as the logged-in, non-root user; credentials and workspace jobs are not isolated.',
     'Defaults are under ~/Library/Application Support/remote-coding-mcp.',
     '',
@@ -323,6 +325,7 @@ async function collectInteractive(
       output,
       existingPublicUrl: values.publicUrl,
       isDarwin,
+      allowPublicMacos: values.allowPublicMacos,
     })
     values.httpsStep = httpsStep
     values.publicUrl = httpsStep.publicUrl
@@ -700,7 +703,7 @@ function setupFailure(error: unknown, output: Output, json: boolean): number {
   return error instanceof CliError ? error.exitCode : 1
 }
 
-export function validateLaunchAgentSetup(fullAccess: boolean | undefined, publicUrl?: string): void {
+export function validateLaunchAgentSetup(fullAccess: boolean | undefined, publicUrl?: string, allowPublicMacos = false): void {
   if (fullAccess === false) throw new CliError('--sandboxed (bubblewrap) is only available on Linux.')
   if (fullAccess !== true) {
     throw new CliError(
@@ -708,8 +711,8 @@ export function validateLaunchAgentSetup(fullAccess: boolean | undefined, public
       'There is no sandbox: jobs run as the logged-in user. Use only on a trusted single-operator machine, or use rcm dev.',
     )
   }
-  if (publicUrl !== undefined && !isLoopbackHostname(new URL(publicUrl).hostname)) {
-    throw new CliError('The macOS LaunchAgent requires a loopback --public-url.', 'Use a local URL such as http://127.0.0.1:3101; do not expose this service via a reverse proxy or tunnel.')
+  if (publicUrl !== undefined && !isLoopbackHostname(new URL(validatePublicUrl(publicUrl)).hostname) && !allowPublicMacos) {
+    throw new CliError('The macOS LaunchAgent requires a loopback --public-url by default.', 'To explicitly accept unsandboxed remote access, use --full-access --allow-public-macos with a fixed HTTPS origin and trusted clients.')
   }
 }
 
@@ -754,6 +757,7 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
   const nonInteractive = booleanFlag(flags, 'non-interactive')
   const isDarwin = process.platform === 'darwin'
   const isTermux = process.platform === 'android'
+  if (process.platform === 'win32') throw new CliError('Native Windows OAuth setup is not supported yet.', 'Use rcm dev for local testing or WSL2 for isolated OAuth service deployment.')
   const values: SetupValues = {
     prefix: stringFlag(flags, 'prefix'),
     etc: stringFlag(flags, 'etc'),
@@ -767,6 +771,7 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
     clientRedirect: stringFlag(flags, 'client-redirect'),
     clientOut: stringFlag(flags, 'client-out'),
     installService: !isTermux && !booleanFlag(flags, 'no-service'),
+    allowPublicMacos: booleanFlag(flags, 'allow-public-macos'),
     fullAccess: booleanFlag(flags, 'full-access') ? true : booleanFlag(flags, 'sandboxed') ? false : undefined,
   }
   if (booleanFlag(flags, 'full-access') && booleanFlag(flags, 'sandboxed')) {
@@ -774,6 +779,9 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
   }
   if (isTermux && (values.fullAccess !== true || isRoot())) {
     throw new CliError('Native Termux setup must run without root and with explicit --full-access.', 'No kernel sandbox is available; use only trusted clients and repositories. Run rcm setup --full-access to accept this mode.')
+  }
+  if (values.allowPublicMacos && (!isDarwin || !values.installService || values.fullAccess !== true)) {
+    throw new CliError('--allow-public-macos requires native macOS LaunchAgent setup with --full-access.')
   }
   if (isDarwin && values.installService) {
     validateLaunchAgentSetup(values.fullAccess)
@@ -816,10 +824,12 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
   const existingEnvValues = parseEnvText(existingEnvText)
   const existingFullAccess =
     existingEnvValues.EXEC_BACKEND === 'local' && existingEnvValues.ALLOW_UNSANDBOXED_EXEC === '1'
-  if (isDarwin && installService) validateLaunchAgentSetup(values.fullAccess, publicUrl)
+  if (isDarwin && installService) validateLaunchAgentSetup(values.fullAccess, publicUrl, values.allowPublicMacos)
   const fullAccess = values.fullAccess ?? existingFullAccess
   const desired = desiredEnv(layout, { port, publicUrl, repos }, fullAccess, values.runtimeSelection, existingEnvValues)
+  if (values.allowPublicMacos) desired.ALLOW_PUBLIC_MACOS = '1'
   const removeKeys = [
+    ...(isDarwin && !values.allowPublicMacos ? ['ALLOW_PUBLIC_MACOS'] : []),
     ...(fullAccess ? [] : ['ALLOW_UNSANDBOXED_EXEC']),
     ...runtimeEnvRemoveKeys(values.runtimeSelection ?? null),
   ]
@@ -941,6 +951,9 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
     for (const check of checks.filter((entry) => entry.status === 'FAIL')) {
       output.warn(`${check.title}: ${check.detail} (--no-service: not fatal, but the service will not start correctly)`)
     }
+  }
+  if (values.allowPublicMacos && !isLoopbackHostname(new URL(publicUrl).hostname)) {
+    output.warn('PUBLIC MACOS FULL ACCESS: any authorized MCP client can execute commands with your login user permissions. Use a dedicated trusted machine/account and a scoped GitHub credential.')
   }
   if (fullAccess) {
     output.warn('FULL ACCESS: there is no sandbox for workspace commands.')

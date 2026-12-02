@@ -34,6 +34,8 @@ export interface ServerConfig {
   allowProtectedBranchPush: boolean
   execBackend: ExecBackend
   allowUnsandboxedExec: boolean
+  /** Explicit operator opt-in to public HTTPS for the unsandboxed macOS LaunchAgent. */
+  allowPublicMacos?: boolean
   deploymentProfile: 'development' | 'preview' | 'isolated'
   workspaceDir: string
   podmanImage: string
@@ -111,7 +113,10 @@ export function assertSafeStartup(config: ServerConfig, platform: NodeJS.Platfor
     throw new Error('PUBLIC_BASE_URL must be a canonical HTTPS origin (or HTTP loopback for local use).')
   }
   if (platform === 'darwin' && !isLoopbackHost(publicUrl.hostname)) {
-    throw new Error('Native macOS is local only; PUBLIC_BASE_URL must use loopback.')
+    if (!config.allowPublicMacos || config.deploymentProfile !== 'isolated' || config.authMode !== 'oauth21' ||
+        config.execBackend !== 'local' || !config.allowUnsandboxedExec || !config.oauthClientRegistry) {
+      throw new Error('Native macOS is local only unless explicitly opting in to public HTTPS with a manual OAuth registry and full access (ALLOW_PUBLIC_MACOS=1).')
+    }
   }
   if (config.deploymentProfile === 'development') {
     if (!isLoopbackHost(publicUrl.hostname)) throw new Error('Development mode is local only.')
@@ -152,7 +157,14 @@ export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig 
   const port = parseIntEnv('PORT', 3100, 1)
   const authority = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host
   const publicBaseUrl = (process.env.PUBLIC_BASE_URL ?? `http://${authority}:${port}`).replace(/\/+$/, '')
-  const dataDir = path.resolve(process.env.DATA_DIR ?? (process.platform === 'android' ? path.join(os.homedir(), '.local', 'share', 'remote-coding-mcp', 'var', 'control') : '/var/lib/remote-coding-mcp'))
+  const defaultDataDir = process.platform === 'win32'
+    ? path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'remote-coding-mcp', 'var', 'control')
+    : process.platform === 'darwin'
+      ? path.join(os.homedir(), 'Library', 'Application Support', 'remote-coding-mcp', 'var', 'control')
+      : process.platform === 'android'
+        ? path.join(os.homedir(), '.local', 'share', 'remote-coding-mcp', 'var', 'control')
+        : '/var/lib/remote-coding-mcp'
+  const dataDir = path.resolve(process.env.DATA_DIR ?? defaultDataDir)
   const allowedRepos = (process.env.ALLOWED_REPOS ?? '')
     .split(',')
     .map((s) => s.trim())
@@ -234,6 +246,7 @@ export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig 
     allowProtectedBranchPush: parseBoolEnv('ALLOW_PROTECTED_BRANCH_PUSH', false),
     execBackend,
     allowUnsandboxedExec: parseBoolEnv('ALLOW_UNSANDBOXED_EXEC', false),
+    allowPublicMacos: parseBoolEnv('ALLOW_PUBLIC_MACOS', false),
     deploymentProfile: profile,
     workspaceDir,
     podmanImage: process.env.PODMAN_IMAGE ?? 'docker.io/library/node:22-bookworm',

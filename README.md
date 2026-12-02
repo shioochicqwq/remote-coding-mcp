@@ -71,7 +71,7 @@ curl -fsSL https://raw.githubusercontent.com/shioochicqwq/remote-coding-mcp/main
 | --- | --- | --- | --- |
 | **Linux（`x86_64` / `arm64`）** | 官方一键发布包（`install.sh`） | `systemd` + `bubblewrap` 沙箱（默认生产模式） | 推荐 Debian / Ubuntu；也支持 Fedora、Arch、Alpine 依赖引导 |
 | **Windows（WSL2）** | WSL2 内运行 Linux 一键发布包 | `systemd` + `bubblewrap`（需开启用户命名空间） | 推荐在 Debian / Ubuntu WSL2 发行版中部署 |
-| **macOS** | 从源码构建（无官方 tarball） | `launchd` 用户代理 + `--full-access`（实验性） | 仅限本地环回与可信单人主机，无 `bubblewrap` 沙箱 |
+| **macOS** | 从源码构建（无官方 tarball） | `launchd` 用户代理 + `--full-access`（实验性） | 默认仅环回；可信单用户可显式开启固定 HTTPS 公网接入（`--allow-public-macos`），无沙箱，待原生 CI 验证 |
 | **Docker Compose** | 从源码构建（`deploy/compose.yaml`） | 容器内本地开发模式（Bearer Token 认证） | 面向本地开发验证，不含 `bubblewrap` 隔离 |
 | **Android（Termux）** | 从源码安装（`bash scripts/install-termux.sh`） | `rcm serve` 前台运行 + 显式 `--full-access`（实验性） | 无内核沙箱，仅限可信单用户；尚需真机验证 |
 | **Windows（原生）** | 从源码构建（无官方 tarball） | Git Bash 本地开发（`node bin/rcm.mjs dev`） | 仅用于本地开发，无 `systemd` / `bubblewrap` 沙箱 |

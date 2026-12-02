@@ -101,7 +101,7 @@ On a systemd host, change a single setting with `sudo rcm config [github|repos|e
 
 ### Other platforms and local development
 
-- **macOS (`launchd`, experimental, trusted local host only)**: install `git`, `ripgrep`, and `node` with Homebrew, build from source, and run setup under your login user (without `sudo`):
+- **macOS (`launchd`, experimental, trusted single-operator host)**: install `git`, `ripgrep`, and `node` with Homebrew, build from source, and run setup under your login user (without `sudo`):
   ```bash
   brew install git ripgrep node
   git clone https://github.com/shioochicqwq/remote-coding-mcp.git && cd remote-coding-mcp
@@ -109,7 +109,19 @@ On a systemd host, change a single setting with `sudo rcm config [github|repos|e
   node bin/rcm.mjs setup --non-interactive --port 3101 --public-url http://127.0.0.1:3101 --repos owner/repo --full-access --yes
   ```
   Manage the background agent with `node bin/rcm.mjs start|stop|restart|status|logs`.
-- **Windows / WSL2**: for isolated production mode, run inside **WSL2** (Debian/Ubuntu) using the Linux installer above. For native Windows local development, use Git Bash (`node bin/rcm.mjs dev --init` then `node bin/rcm.mjs dev`).
+  For cloud-hosted MCP clients, opt in to an externally managed fixed HTTPS origin:
+  ```bash
+  node bin/rcm.mjs setup --full-access --allow-public-macos --public-url https://mcp.example.com
+  ```
+  Use a trusted TLS reverse proxy or named tunnel to the selected loopback port;
+  do not publish the raw listener. Keep the same origin for OAuth. This is
+  explicit remote access to an unsandboxed login account, not Linux isolation.
+  Use a dedicated account/host and a narrowly scoped GitHub token. Re-pass the
+  flag when regenerating the LaunchAgent for a public endpoint. Native Windows
+  OAuth remains disabled until Windows ACL and service lifecycle checks are
+  implemented and verified.
+
+- **Windows / WSL2**: for isolated production mode, run inside **WSL2** (Debian/Ubuntu) using the Linux installer above. For native Windows local development, use Git Bash (`node bin/rcm.mjs dev --init` then `node bin/rcm.mjs dev`). The management CLI defaults to `%LOCALAPPDATA%\remote-coding-mcp`; source dev mode can keep its separate checkout-local state. Native desktop CI covers Windows and macOS file/Git/shell/MCP smoke checks; it does not replace an actual logged-in desktop and tunnel test.
 - **Docker Compose (local development)**: create `.env` with `MCP_BEARER_TOKEN` (e.g. `openssl rand -hex 32`), `GITHUB_TOKEN`, and `ALLOWED_REPOS`, then run:
   ```bash
   docker compose -f deploy/compose.yaml up -d --build

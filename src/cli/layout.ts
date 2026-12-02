@@ -50,6 +50,10 @@ export function assertSafePath(target: string, label: string, platform: NodeJS.P
   if (!pathImpl.isAbsolute(target)) throw new CliError(`${label} must be an absolute path, got "${target}".`)
   const normalised = pathImpl.normalize(target)
   const parsedRoot = pathImpl.parse(target).root
+  // A root-relative Win32 path (e.g. \foo) depends on the active drive; reject it.
+  if (platform === 'win32' && !/^[A-Za-z]:\\$/.test(parsedRoot)) {
+    throw new CliError(`${label} must use an explicit local drive, got "${target}".`)
+  }
   if (normalised !== target || target === parsedRoot) {
     throw new CliError(`${label} must be a normalised absolute path without a trailing slash, got "${target}".`)
   }
@@ -90,16 +94,18 @@ export function resolveLayout(
   { platform = process.platform, homeDir = os.homedir() }: { platform?: NodeJS.Platform; homeDir?: string } = {},
 ): Layout {
   const root = locateRoot(env)
-  const userBase = platform === 'darwin'
+  const paths = platform === 'win32' ? path.win32 : path.posix
+  const userBase = platform === 'win32'
+    ? paths.join(env.LOCALAPPDATA || paths.join(homeDir, 'AppData', 'Local'), 'remote-coding-mcp')
+    : platform === 'darwin'
     ? path.posix.join(homeDir, 'Library', 'Application Support', 'remote-coding-mcp')
     : platform === 'android' ? path.posix.join(homeDir, '.local', 'share', 'remote-coding-mcp') : undefined
-  const paths = platform === 'win32' ? path.win32 : path.posix
   const prefix = assertSafePath(input.prefix ?? env.RCM_PREFIX ?? (userBase ? paths.join(userBase, 'app') : DEFAULT_PREFIX), '--prefix', platform)
   const etc = assertSafePath(input.etc ?? env.RCM_ETC ?? (userBase ? paths.join(userBase, 'etc') : DEFAULT_ETC), '--etc', platform)
   const varRoot = assertSafePath(input.varRoot ?? env.RCM_VAR ?? (userBase ? paths.join(userBase, 'var') : DEFAULT_VAR), '--var', platform)
   const dataDir = assertSafePath(input.data ?? env.RCM_DATA ?? paths.join(varRoot, 'control'), '--data', platform)
   const workspaceDir = assertSafePath(env.RCM_WORKSPACE_DIR ?? paths.join(varRoot, 'workspaces'), 'workspace directory', platform)
-  const unitDir = assertSafePath(input.unitDir ?? env.RCM_UNIT_DIR ?? DEFAULT_UNIT_DIR, 'systemd unit directory', platform)
+  const unitDir = assertSafePath(input.unitDir ?? env.RCM_UNIT_DIR ?? (platform === 'win32' ? paths.join(userBase!, 'service') : DEFAULT_UNIT_DIR), 'systemd unit directory', platform)
   const unitName = input.unitName ?? env.RCM_UNIT ?? DEFAULT_UNIT
   if (!/^[A-Za-z0-9_.@-]+$/.test(unitName)) throw new CliError(`Invalid unit name "${unitName}".`)
   return {

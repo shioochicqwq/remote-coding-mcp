@@ -393,7 +393,11 @@ function checkConfiguration(layout: Layout, env: ReturnType<typeof loadServerEnv
   else {
     try {
       const base = validatePublicUrl(env.publicBaseUrl)
-      if (isDarwin && !isLoopbackHostname(new URL(base).hostname)) problems.push('The macOS LaunchAgent requires a loopback PUBLIC_BASE_URL')
+      if (isDarwin && !isLoopbackHostname(new URL(base).hostname)) {
+        if (env.values.ALLOW_PUBLIC_MACOS !== '1' || !fullAccess || env.authMode !== 'oauth21' || !env.values.OAUTH_CLIENT_REGISTRY) {
+          problems.push('Public macOS requires explicit ALLOW_PUBLIC_MACOS=1, full access and a manual OAuth registry')
+        } else warnings.push('Public macOS full-access service; trusted single operator only')
+      }
     } catch (error) {
       problems.push(error instanceof CliError ? error.message : String(error))
     }

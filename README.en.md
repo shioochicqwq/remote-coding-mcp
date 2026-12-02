@@ -71,7 +71,7 @@ For maintenance and lower-level commands (`rcm logs`, `rcm update`, `rcm uninsta
 | --- | --- | --- | --- |
 | **Linux (`x86_64` / `arm64`)** | Official one-line release tarball (`install.sh`) | `systemd` + `bubblewrap` sandbox (production default) | Debian / Ubuntu recommended; distro dependency hints also cover Fedora, Arch, and Alpine |
 | **Windows (WSL2)** | Linux one-line release tarball inside WSL2 | `systemd` + `bubblewrap` (with user namespaces enabled) | Recommended inside a Debian / Ubuntu WSL2 distro |
-| **macOS** | Build from source (no release tarball) | Experimental `launchd` user agent + `--full-access` | Loopback / trusted single-operator host only; no `bubblewrap` sandbox |
+| **macOS** | Build from source (no release tarball) | Experimental `launchd` user agent + `--full-access` | Loopback by default; explicit fixed HTTPS opt-in (`--allow-public-macos`) for trusted single operator, no sandbox; native CI pending |
 | **Docker Compose** | Build from source (`deploy/compose.yaml`) | Local development mode (Bearer token auth) | Intended for local dev verification; no `bubblewrap` isolation |
 | **Android (Termux)** | Source installer (`bash scripts/install-termux.sh`) | Foreground `rcm serve` + explicit `--full-access` (experimental) | No kernel sandbox; trusted single operator only, device validation pending |
 | **Windows (native)** | Build from source (no release tarball) | Local dev via Git Bash (`node bin/rcm.mjs dev`) | Local development only; no `systemd` or `bubblewrap` sandbox |
