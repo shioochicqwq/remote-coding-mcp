@@ -41,7 +41,7 @@ Usage: install.sh [options] [-- setup-options]
 Any other supported options are forwarded verbatim to "rcm setup", for example:
   --etc DIR  --var DIR  --data DIR  --port N  --public-url URL  --repos LIST
   --github-token-file FILE  --client-name NAME  --client-redirect URI
-  --client-out FILE  --no-service
+  --client-out FILE  --no-service  --no-wait  --sandboxed
 EOF
 }
 
@@ -202,6 +202,57 @@ install_hint_for() {
   esac
 }
 
+detect_pkg_manager() {
+  if command -v apt-get >/dev/null 2>&1; then
+    printf '%s' "apt-get"
+  elif command -v dnf >/dev/null 2>&1; then
+    printf '%s' "dnf"
+  elif command -v pacman >/dev/null 2>&1; then
+    printf '%s' "pacman"
+  elif command -v apk >/dev/null 2>&1; then
+    printf '%s' "apk"
+  else
+    printf '%s' "unknown"
+  fi
+}
+
+prompt_retry_action() {
+  ALLOW_CONTINUE="$1"
+  if [ "$NON_INTERACTIVE" -eq 1 ] || ! has_tty; then
+    printf '%s' "abort"
+    return
+  fi
+  while :; do
+    if [ "$ALLOW_CONTINUE" -eq 1 ]; then
+      printf '[install] Choose an action: [r]etry / [c]ontinue / [a]bort (default: r): ' >&2
+    else
+      printf '[install] Choose an action: [r]etry / [a]bort (default: r): ' >&2
+    fi
+    ANSWER=""
+    if [ -t 0 ]; then
+      IFS= read -r ANSWER || ANSWER="a"
+    else
+      IFS= read -r ANSWER < /dev/tty || ANSWER="a"
+    fi
+    case "$ANSWER" in
+      ''|[Rr]|[Rr][Ee][Tt][Rr][Yy])
+        printf '%s' "retry"
+        return
+        ;;
+      [Cc]|[Cc][Oo][Nn][Tt][Ii][Nn][Uu][Ee])
+        if [ "$ALLOW_CONTINUE" -eq 1 ]; then
+          printf '%s' "continue"
+          return
+        fi
+        ;;
+      [Aa]|[Aa][Bb][Oo][Rr][Tt]|[Qq]|[Qq][Uu][Ii][Tt])
+        printf '%s' "abort"
+        return
+        ;;
+    esac
+  done
+}
+
 offer_install_deps() {
   FATAL_ON_MISSING="$1"
   shift
@@ -235,22 +286,58 @@ offer_install_deps() {
     log "command to install them (${DISTRO}):"
     log "  ${CMD}"
     if prompt_confirm "Install missing dependencies now?" "y"; then
-      log "installing dependencies..."
-      if sh -c "$CMD"; then
-        STILL_MISSING=""
-        for DEP in $MISSING; do
-          if ! command -v "$DEP" >/dev/null 2>&1; then
-            STILL_MISSING="${STILL_MISSING:+$STILL_MISSING }$DEP"
-          fi
-        done
-        if [ -z "$STILL_MISSING" ]; then
-          log "dependencies installed: ${MISSING}"
-          return 0
+      while :; do
+        log "installing dependencies..."
+        INSTALL_ERR_FILE="$(mktemp /tmp/rcm-dep-err.XXXXXX 2>/dev/null || true)"
+        INSTALL_RC=0
+        if [ -n "$INSTALL_ERR_FILE" ]; then
+          sh -c "$CMD" 2>"$INSTALL_ERR_FILE" || INSTALL_RC=$?
+        else
+          sh -c "$CMD" || INSTALL_RC=$?
         fi
-        MISSING="$STILL_MISSING"
-      else
-        log "package installation failed"
-      fi
+
+        if [ "$INSTALL_RC" -eq 0 ]; then
+          [ -n "$INSTALL_ERR_FILE" ] && rm -f -- "$INSTALL_ERR_FILE"
+          STILL_MISSING=""
+          for DEP in $MISSING; do
+            if ! command -v "$DEP" >/dev/null 2>&1; then
+              STILL_MISSING="${STILL_MISSING:+$STILL_MISSING }$DEP"
+            fi
+          done
+          if [ -z "$STILL_MISSING" ]; then
+            log "✓ dependencies installed: ${MISSING}"
+            return 0
+          fi
+          MISSING="$STILL_MISSING"
+          REASON="command succeeded, but still missing: ${STILL_MISSING}"
+        else
+          REASON="exit code ${INSTALL_RC}"
+          if [ -n "$INSTALL_ERR_FILE" ] && [ -s "$INSTALL_ERR_FILE" ]; then
+            ERR_TAIL="$(tail -n 5 "$INSTALL_ERR_FILE" | tr '\n' ' ' | sed 's/[[:space:]]\+/ /g')"
+            REASON="exit code ${INSTALL_RC}: ${ERR_TAIL}"
+          fi
+          [ -n "$INSTALL_ERR_FILE" ] && rm -f -- "$INSTALL_ERR_FILE"
+        fi
+
+        log "✗ dependency installation failed (${REASON})"
+        ALLOW_CONT=1
+        if [ "$FATAL_ON_MISSING" -eq 1 ]; then
+          ALLOW_CONT=0
+        fi
+        ACTION="$(prompt_retry_action "$ALLOW_CONT")"
+        case "$ACTION" in
+          retry)
+            continue
+            ;;
+          continue)
+            log "continuing without installing: ${MISSING}"
+            break
+            ;;
+          *)
+            die "aborted after dependency installation failure (${REASON})"
+            ;;
+        esac
+      done
     else
       log "skipped automatic dependency installation"
     fi
@@ -392,7 +479,7 @@ while [ "$#" -gt 0 ]; do
       append_passthrough "$1"
       shift
       ;;
-    --no-service|--sandboxed)
+    --no-service|--sandboxed|--no-wait)
       append_passthrough "$1"
       shift
       ;;
@@ -408,10 +495,10 @@ OS_NAME="$(uname -s)"
 case "$OS_NAME" in
   Linux) ;;
   Darwin)
-    die "install.sh is for Linux systemd hosts. On macOS, install from source or npm and run 'rcm dev' (or 'rcm setup --full-access' as your normal user)."
+    die "install.sh is for Linux systemd hosts. On macOS, build from source (see docs/DEPLOYMENT.md) and run 'node bin/rcm.mjs dev' (or 'node bin/rcm.mjs setup --full-access' as your normal user)."
     ;;
   *)
-    die "unsupported OS: ${OS_NAME} (install.sh targets Linux; see README for Windows/WSL2 and Docker)"
+    die "unsupported OS: ${OS_NAME} (install.sh targets Linux; see docs/DEPLOYMENT.md for Windows/WSL2 and Docker)"
     ;;
 esac
 
@@ -421,7 +508,8 @@ case "$(uname -m)" in
   *) die "unsupported architecture: $(uname -m) (supported: x86_64, aarch64)" ;;
 esac
 
-log "detected $(detect_distro_label) (linux/${ARCH})"
+PKG_MGR="$(detect_pkg_manager)"
+log "detected $(detect_distro_label) (linux/${ARCH}, pkg=${PKG_MGR})"
 
 if [ -z "$TARBALL" ]; then
   [ -z "$SHA256SUMS_FILE" ] || die "--sha256sums requires --tarball"

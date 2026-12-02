@@ -483,6 +483,8 @@ test('setup selects runtime paths without requiring runtime code to be executabl
   const { base } = makeTempLayout()
   t.after(() => fs.rmSync(base, { recursive: true, force: true }))
   const launcher = path.join(base, 'codex.mjs')
+  // The service must traverse the fixture directory, but setup must not launch its code.
+  fs.chmodSync(base, 0o755)
   // Inert fixture: present and readable but not a working runtime.
   fs.writeFileSync(launcher, '// Launcher placeholder; readiness is not tested by setup.\n')
   for (const manual of [false, true]) {

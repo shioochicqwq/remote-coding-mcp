@@ -80,6 +80,33 @@ test('HTTPS collection defers the requested Caddy change; successful apply publi
   assert.equal(fs.readFileSync(f.caddyfilePath, 'utf8'), f.originalCaddyfile)
 })
 
+test('HTTPS recovery restores and reloads the prior Caddy snippet if backend origin activation fails', async (t) => {
+  const f = fixture(t)
+  const previous = renderCaddyConfig('old.example.test', 39199)
+  fs.writeFileSync(f.target, previous, { mode: 0o640 })
+  const commands: string[] = []
+  const plan = await runConfigureHttpsStep({
+    ...f, port: 39199, prompter: prompt('caddy', true),
+    runFn: async (_cmd, args) => {
+      commands.push(args[0]!)
+      assert.equal(fs.readFileSync(f.target, 'utf8'), commands.length === 3 ? previous : renderCaddyConfig('new.example.test', 39199))
+      return ok
+    },
+  })
+  const result = await applyConfigureHttpsStep(plan, {
+    output: f.output,
+    async activateOrigin(origin) {
+      assert.equal(origin, requestedIssuer)
+      throw new Error('simulated backend activation failure')
+    },
+  })
+  assert.equal(result.status, 'failed')
+  assert.match(result.status === 'failed' ? result.error : '', /backend activation failure.*Reverted the Caddy snippet/)
+  assert.deepEqual(commands, ['validate', 'reload', 'reload'])
+  assert.equal(fs.readFileSync(f.target, 'utf8'), previous)
+  assert.equal(fs.statSync(f.target).mode & 0o777, 0o640)
+})
+
 test('HTTPS collection does not write a Cloudflare template before apply', async (t) => {
   const f = fixture(t)
   const template = path.join(f.layout.etc, 'cloudflared-remote-coding-mcp.yml')
@@ -174,6 +201,7 @@ test('config runtime switches default without dropping explicit providers or the
   const f = fixture(t)
   const oldPath = path.join(f.base, 'old-pi-sdk')
   const codexPath = path.join(f.base, 'new-codex.mjs')
+  fs.chmodSync(f.base, 0o755) // The test launcher must be traversable by the service identity.
   fs.writeFileSync(codexPath, '// Inspected as a regular file; never executed.\n')
   fs.writeFileSync(f.layout.envFile, originalEnv + [
     'DEPLOYMENT_PROFILE=isolated', 'EXEC_BACKEND=local', 'ALLOW_UNSANDBOXED_EXEC=1',

@@ -10,7 +10,8 @@ import { fileURLToPath } from 'node:url'
 
 const launcher = fileURLToPath(new URL('./launch', import.meta.url))
 const configured = !!process.env.DSH_CLI_PATH && !!process.env.DSH_PARETO_PATH
-const tools = ['read', 'write', 'edit', 'batch_edit', 'bash']
+const requiredTools = ['read', 'write', 'edit', 'bash']
+const legacyTools = ['read', 'write', 'edit', 'batch_edit', 'bash']
 const joined = (result) => result.content.map((block) => {
   assert.equal(block.type, 'text')
   return block.text
@@ -93,7 +94,10 @@ async function fixture(t) {
 test('real model-free DSH/Pareto tool calls and clean EOF', { skip: !configured }, async (t) => {
   const { workspace, home, child, request, closed, diagnostics } = await fixture(t)
   const listed = await request('tools/list')
-  assert.deepEqual(listed.tools.map((tool) => tool.name), tools)
+  const listedNames = listed.tools.map((tool) => tool.name)
+  const hasLegacyBatchEdit = listedNames.includes('batch_edit')
+  assert.deepEqual(listedNames, hasLegacyBatchEdit ? legacyTools : requiredTools)
+  const batchToolName = hasLegacyBatchEdit ? 'batch_edit' : 'edit'
   const bash = listed.tools.at(-1)
   assert.deepEqual([...bash.inputSchema.required].sort(), ['command', 'description'])
   assert.equal(bash.annotations.openWorldHint, true)
@@ -102,14 +106,14 @@ test('real model-free DSH/Pareto tool calls and clean EOF', { skip: !configured 
   const file_path = 'fixture.txt'
   assert.match(joined(await call('write', { file_path, content: 'a\nb\n' })), /Created file/)
   assert.match(joined(await call('edit', { file_path, old_string: 'a', new_string: 'c' })), /[sS]uccess|[rR]eplace|[eE]dit/)
-  assert.match(joined(await call('batch_edit', { file_path, edits: [
+  assert.match(joined(await call(batchToolName, { file_path, edits: [
     { old_string: 'c', new_string: 'd' }, { old_string: 'b', new_string: 'e' },
   ] })), /Applied 2 atomic edit\(s\)/)
   assert.equal(await readFile(join(workspace, file_path), 'utf8'), 'd\ne\n')
   const read = await call('read', { file_path, offset: 2, limit: 1 })
   assert.ok(!read.isError)
   assert.match(joined(read), /2[:|\s]+e/)
-  const failed = await call('batch_edit', { file_path, edits: [
+  const failed = await call(batchToolName, { file_path, edits: [
     { old_string: 'd', new_string: 'not-committed' }, { old_string: 'missing', new_string: 'no' },
   ] })
   assert.equal(failed.isError, true)

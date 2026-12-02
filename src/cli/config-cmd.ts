@@ -1,5 +1,5 @@
 import { booleanFlag, parseFlags, unknownPositionals } from './args.js'
-import { connectGemini, renderConnectSummary } from './connect.js'
+import { connectGemini, renderConnectSummary, waitForGeminiConnection } from './connect.js'
 import { LAYOUT_FLAGS, layoutFromFlags } from './flags.js'
 import {
   applyConfigureHttpsStep,
@@ -12,6 +12,7 @@ import {
   discoverGithubCredentials,
   runSelectRuntimeStep,
   runtimeEnvOverrides,
+  runtimeEnvRemoveKeys,
   verifyGithubToken,
   type GithubAuthMethod,
 } from './setup-steps.js'
@@ -67,7 +68,9 @@ export interface ApplyConfigResult {
 
 export interface ApplyConfigOptions {
   layout: Layout
-  prompter: Pick<Prompter, 'ask' | 'askSecret' | 'askYesNo' | 'choose'>
+  prompter: Pick<Prompter, 'ask' | 'askSecret' | 'askYesNo' | 'choose'> & {
+    multiSelect?: Prompter['multiSelect']
+  }
   output: Output
   isDarwin?: boolean
   verifyGithubTokenFn?: typeof verifyGithubToken
@@ -75,6 +78,7 @@ export interface ApplyConfigOptions {
   runFn?: typeof run
   whichFn?: (cmd: string) => string | null
   caddyfilePath?: string
+  waitForConnection?: boolean
 }
 
 function requireSupportedSection(section: ConfigSection, isDarwin: boolean): void {
@@ -318,8 +322,7 @@ export async function applyConfigSection(
     })
 
     const updates = runtimeEnvOverrides(selection, env.values)
-    const priorProvider = (env.values.RUNTIME_PROVIDER ?? 'native').trim().toLowerCase()
-    const removeKeys = selection.provider === 'native' && priorProvider !== 'native' ? ['RUNTIME_INSTALL_PATH'] : []
+    const removeKeys = runtimeEnvRemoveKeys(selection)
     if (selection.switchedToFullAccess) {
       updates.EXEC_BACKEND = 'local'
       updates.ALLOW_UNSANDBOXED_EXEC = '1'
@@ -342,6 +345,14 @@ export async function applyConfigSection(
       prompter,
     })
     renderConnectSummary(result, output)
+    if (options.waitForConnection && result.serviceHealthy && result.status !== 'existing-secret-missing') {
+      await waitForGeminiConnection({
+        port: env.port,
+        clientId: result.clientId,
+        dataDir: env.dataDir,
+        output,
+      })
+    }
     return {
       section,
       changed: result.status === 'created' || result.status === 'rotated',

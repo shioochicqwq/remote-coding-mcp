@@ -2,8 +2,9 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { booleanFlag, parseFlags, stringFlag, unknownPositionals } from './args.js'
 import { LAYOUT_FLAGS, layoutFromFlags } from './flags.js'
-import { mergeEnvText, readEnvFile, type Layout } from './layout.js'
-import { dshBridgeEnv, isFullAccess, loadServerEnv, waitForHealth } from './serverenv.js'
+import { mergeEnvText, readEnvFile, SERVICE_USER, type Layout } from './layout.js'
+import { lookupUser } from './probe.js'
+import { dshBridgeEnv, isFullAccess, loadServerEnv, trustedRootExecutable, waitForHealth } from './serverenv.js'
 import { CliError, createOutput, firstLine, isRoot, readFileSyncOrNull, run, which, type Output } from './util.js'
 import {
   evaluateRuntimeMatrix,
@@ -46,6 +47,144 @@ export const PROVIDER_PATH_ENV_KEY: Partial<Record<RuntimeProviderId, string>> =
   pi: 'PI_INSTALL_PATH',
   codex: 'CODEX_INSTALL_PATH',
   dsh: 'DSH_INSTALL_PATH',
+}
+
+export const RUNTIME_INSTALL_GUIDANCE: Record<Exclude<RuntimeProviderId, 'native'>, string> = {
+  pi: 'npm install -g @mariozechner/pi-coding-agent',
+  codex: 'npm install -g @openai/codex',
+  dsh: 'Install DeepSeek Harness (dsh) and configure DSH_INSTALL_PATH / DSH_CLI_PATH',
+}
+
+export interface ServiceUserAccessCheck {
+  accessible: boolean
+  reason: string | null
+  checkedAsUser: string | null
+}
+
+/**
+ * Verify whether the RCM service user (e.g. `remote-coding-mcp`) can traverse and read/execute
+ * a detected external harness path. Never executes the harness binary itself.
+ */
+export async function checkServiceUserAccess(
+  targetPath: string,
+  options: {
+    serviceUser?: string
+    isRootFn?: () => boolean
+    runFn?: typeof run
+    runuserPath?: string | null
+    lookupUserFn?: typeof lookupUser
+    protectHome?: boolean
+    executable?: boolean
+    useCurrentUser?: boolean
+  } = {},
+): Promise<ServiceUserAccessCheck> {
+  const serviceUser = options.serviceUser ?? (options.useCurrentUser ? 'current user' : SERVICE_USER)
+  const root = (options.isRootFn ?? isRoot)()
+  if (!path.isAbsolute(targetPath)) {
+    return { accessible: false, reason: `Path is not absolute: ${targetPath}`, checkedAsUser: null }
+  }
+
+  // Heuristic check for paths under /root (inaccessible to unprivileged service user)
+  const normalized = path.resolve(targetPath)
+  if (normalized === '/root' || normalized.startsWith('/root/')) {
+    return {
+      accessible: false,
+      reason: `Path ${normalized} is under /root and cannot be accessed by service user "${serviceUser}".`,
+      checkedAsUser: serviceUser,
+    }
+  }
+
+  // systemd's ProtectHome masks these directories even if Unix mode bits permit access.
+  // Check symlink targets as well as the path the service will open.
+  let resolved: string
+  try {
+    resolved = fs.realpathSync(normalized)
+  } catch {
+    return { accessible: false, reason: `Cannot resolve ${normalized}.`, checkedAsUser: serviceUser }
+  }
+  if (options.protectHome && [normalized, resolved].some((candidate) =>
+    ['/home', '/root', '/run/user'].some((dir) => candidate === dir || candidate.startsWith(`${dir}/`)),
+  )) {
+    return {
+      accessible: false,
+      reason: `The systemd unit's ProtectHome hides ${normalized}. Use a service-accessible path outside home directories.`,
+      checkedAsUser: serviceUser,
+    }
+  }
+
+  // Use the service identity when available; do not execute the discovered harness itself.
+  let stat: fs.Stats
+  try {
+    stat = fs.statSync(resolved)
+  } catch {
+    return { accessible: false, reason: `Cannot inspect ${normalized}.`, checkedAsUser: serviceUser }
+  }
+  const needsExecute = options.executable || stat.isDirectory()
+  if (options.useCurrentUser) {
+    try {
+      fs.accessSync(normalized, fs.constants.R_OK | (needsExecute ? fs.constants.X_OK : 0))
+      return { accessible: true, reason: null, checkedAsUser: serviceUser }
+    } catch {
+      return { accessible: false, reason: `The current user cannot access ${normalized}.`, checkedAsUser: serviceUser }
+    }
+  }
+  const userRecord = (options.lookupUserFn ?? lookupUser)(serviceUser)
+  if (root && userRecord && userRecord.uid !== 0) {
+    const runuser = options.runuserPath !== undefined
+      ? options.runuserPath
+      : trustedRootExecutable(['/usr/sbin/runuser', '/sbin/runuser'])
+    if (runuser) {
+      const testAccess = (flag: '-r' | '-x') => (options.runFn ?? run)(runuser, ['-u', serviceUser, '--', 'test', flag, normalized], {
+        timeoutMs: 5_000,
+        env: { PATH: '/usr/sbin:/usr/bin:/sbin:/bin' },
+      })
+      if ((await testAccess('-r')).code !== 0 || (needsExecute && (await testAccess('-x')).code !== 0)) {
+        return {
+          accessible: false,
+          reason: `Service user "${serviceUser}" cannot read/traverse ${normalized} (check directory permissions).`,
+          checkedAsUser: serviceUser,
+        }
+      }
+      return { accessible: true, reason: null, checkedAsUser: serviceUser }
+    }
+  }
+
+  // Static permission inspection fallback (checks world-readable/traversable bits along the path)
+  try {
+    if (process.platform !== 'win32') {
+      const worldRead = (stat.mode & 0o004) !== 0
+      const worldExec = (stat.mode & 0o001) !== 0
+      if (!worldRead || (needsExecute && !worldExec)) {
+        return {
+          accessible: false,
+          reason: `${normalized} is not world-readable/accessible for service user "${serviceUser}" (mode ${(stat.mode & 0o777).toString(8)}).`,
+          checkedAsUser: serviceUser,
+        }
+      }
+      // The service needs traversal on both the supplied path and any symlink target.
+      for (const candidate of new Set([normalized, resolved])) {
+        let dir = path.dirname(candidate)
+        while (dir !== path.dirname(dir)) {
+          const dstat = fs.statSync(dir)
+          if ((dstat.mode & 0o001) === 0) {
+            return {
+              accessible: false,
+              reason: `Parent directory ${dir} is not traversable by service user "${serviceUser}" (mode ${(dstat.mode & 0o777).toString(8)}).`,
+              checkedAsUser: serviceUser,
+            }
+          }
+          dir = path.dirname(dir)
+        }
+      }
+    }
+    return { accessible: true, reason: null, checkedAsUser: serviceUser }
+  } catch (err) {
+    return {
+      accessible: false,
+      reason: `Cannot inspect ${normalized}: ${err instanceof Error ? err.message : String(err)}`,
+      checkedAsUser: serviceUser,
+    }
+  }
 }
 
 function isRuntimeProviderId(raw: string): raw is RuntimeProviderId {

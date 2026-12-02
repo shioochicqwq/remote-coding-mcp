@@ -12,7 +12,7 @@ import { EditError, type EditOperation } from './pareto-edit.js'
 export type WorkspaceFileOperation =
   | { kind: 'read'; filePath: string; offsetLine?: number; limitLines: number; maxBytes: number; offsetByte?: number; encoding?: ReadEncoding }
   | { kind: 'grep'; pattern: string; subpath?: string; caseSensitive?: boolean; maxMatches?: number; maxBytes: number; offsetMatches?: number; literal?: boolean }
-  | { kind: 'edit'; filePath: string; edits: EditOperation[] }
+  | { kind: 'edit'; filePath: string; edits?: EditOperation[]; old_string?: string; new_string?: string; replace_all?: boolean }
   | { kind: 'write'; filePath: string; content: string; overwrite?: boolean }
 
 async function run(operation: WorkspaceFileOperation): Promise<ReadFileResult> {

@@ -7,6 +7,7 @@ import { isIP } from 'node:net'
 import { performance } from 'node:perf_hooks'
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
 import { isInitializeRequest, isJSONRPCRequest } from '@modelcontextprotocol/sdk/types.js'
+import { ConnectionTelemetryStore, isHandshakeComplete } from './auth/connection-telemetry.js'
 import { OAuthService } from './auth/oauth.js'
 import { assertSafeStartup, SERVICE_VERSION, type ServerConfig } from './config.js'
 import { GitHubClient } from './github/client.js'
@@ -26,6 +27,7 @@ export interface RunningServer {
   workspaces: WorkspaceManager
   jobs: JobManager
   oauth: OAuthService
+  telemetry: ConnectionTelemetryStore
   close: () => Promise<void>
 }
 
@@ -114,7 +116,10 @@ export async function startRemoteCodingServer(config: ServerConfig, options: {
   await runtimes.init()
 
   const github = new GitHubClient(config)
-  const oauth = new OAuthService(config)
+  const telemetry = new ConnectionTelemetryStore(config.dataDir)
+  const oauth = new OAuthService(config, {
+    onOAuthAuthorized: (clientId) => telemetry.recordOAuthAuthorized(clientId),
+  })
   await oauth.validateConfiguration()
   const enrollmentBuckets = new Map<string, { count: number; expires: number }>()
   function permitEnrollment(req: IncomingMessage): boolean {
@@ -173,6 +178,38 @@ export async function startRemoteCodingServer(config: ServerConfig, options: {
             interrupted_recovered_on_boot: interruptedCount,
           }),
         )
+        return
+      }
+
+      if (req.method === 'GET' && url.pathname === '/internal/connection-status') {
+        const peer = req.socket.remoteAddress ?? ''
+        const isDirectLoopback =
+          (peer === '127.0.0.1' || peer === '::1' || peer === '::ffff:127.0.0.1') &&
+          req.headers['x-forwarded-for'] === undefined &&
+          req.headers['x-real-ip'] === undefined &&
+          req.headers['cf-connecting-ip'] === undefined &&
+          req.headers.forwarded === undefined
+        if (!isDirectLoopback) {
+          res.writeHead(403, { 'Cache-Control': 'no-store', 'Content-Type': 'application/json; charset=utf-8' })
+          res.end(JSON.stringify({ error: 'forbidden', message: 'Loopback access only.' }))
+          return
+        }
+        const snapshot = await telemetry.read()
+        const clientIdParam = url.searchParams.get('client_id')
+        if (clientIdParam) {
+          const client = snapshot.clients[clientIdParam] ?? null
+          res.writeHead(200, { 'Cache-Control': 'no-store', 'Content-Type': 'application/json; charset=utf-8' })
+          res.end(JSON.stringify({
+            ok: true,
+            client_id: clientIdParam,
+            handshake_complete: isHandshakeComplete(client),
+            client,
+            global: snapshot.global,
+          }))
+          return
+        }
+        res.writeHead(200, { 'Cache-Control': 'no-store', 'Content-Type': 'application/json; charset=utf-8' })
+        res.end(JSON.stringify({ ok: true, ...snapshot }))
         return
       }
 
@@ -320,6 +357,26 @@ export async function startRemoteCodingServer(config: ServerConfig, options: {
           void mcpServer.close()
         })
         if (closing) return rejectDuringShutdown(res)
+        const isToolsListRequest = isJSONRPCRequest(body) && body.method === 'tools/list'
+        if (initializeRequest || isToolsListRequest) {
+          const origSend = transport.send.bind(transport)
+          transport.send = async (message, options) => {
+            if (message && typeof message === 'object' && 'result' in message && message.result !== undefined) {
+              const writeTelemetry = initializeRequest
+                ? telemetry.recordMcpInitialized({
+                    clientId: access.principal,
+                    provider: requestedProvider,
+                    clientName: (initializeRequest.params as { clientInfo?: { name?: unknown } } | undefined)?.clientInfo?.name,
+                  })
+                : telemetry.recordToolsListed({
+                    clientId: access.principal,
+                    provider: requestedProvider,
+                  })
+              await writeTelemetry.catch(() => {})
+            }
+            return origSend(message, options)
+          }
+        }
         await transport.handleRequest(req, res, body)
         return
       }
@@ -363,6 +420,7 @@ export async function startRemoteCodingServer(config: ServerConfig, options: {
     workspaces,
     jobs,
     oauth,
+    telemetry,
     close: () => {
       if (closePromise) return closePromise
       closing = true

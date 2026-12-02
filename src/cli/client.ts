@@ -197,6 +197,27 @@ export async function findClientSecret(
   return null
 }
 
+/** Safely read `client_secret` from an owner-only 0600 credential JSON file (never logs it). */
+export function readClientSecretValue(secretFile: string, expectedClientId?: string): string | null {
+  try {
+    const fd = fs.openSync(secretFile, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
+    try {
+      const st = fs.fstatSync(fd)
+      if (!st.isFile() || st.uid !== currentUid() || (st.mode & 0o777) !== 0o600 || st.size > 16_384) return null
+      const buffer = Buffer.alloc(16_385)
+      const bytes = fs.readSync(fd, buffer)
+      if (bytes > 16_384) return null
+      const parsed = JSON.parse(buffer.toString('utf8', 0, bytes)) as { client_id?: unknown; client_secret?: unknown }
+      if (expectedClientId && parsed.client_id !== expectedClientId) return null
+      return typeof parsed.client_secret === 'string' && parsed.client_secret.length > 0 ? parsed.client_secret : null
+    } finally {
+      fs.closeSync(fd)
+    }
+  } catch {
+    return null
+  }
+}
+
 export function validateClientName(name: string): string {
   const trimmed = name.trim()
   if (trimmed.length === 0 || trimmed.length > 128) {

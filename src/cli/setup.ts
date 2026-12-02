@@ -14,7 +14,13 @@ import {
   type Layout,
 } from './layout.js'
 import { CLIENT_PRESETS, createClient, validateClientName, type CreateClientResult } from './client.js'
-import { connectGemini, isGeminiClient, type ConnectGeminiResult } from './connect.js'
+import {
+  connectGemini,
+  isGeminiClient,
+  renderConnectSummary,
+  waitForGeminiConnection,
+  type ConnectGeminiResult,
+} from './connect.js'
 import { formatInstallHint, type DependencyKey } from './deps.js'
 import { renderDoctorReport, runDoctor } from './doctor.js'
 import { resolveEnabledRuntimeProviders, resolveProviderInstallPath } from './runtime.js'
@@ -55,6 +61,7 @@ import {
   runConnectGithubStep,
   runSelectRuntimeStep,
   runtimeEnvOverrides,
+  runtimeEnvRemoveKeys,
   type EnvironmentInspection,
   type SelectRuntimeStepResult,
 } from './setup-steps.js'
@@ -86,6 +93,7 @@ import {
   loadServerEnv,
   parsePort,
   resolveGithubToken,
+  trustedRootExecutable,
   validateAllowedRepos,
   validatePort,
   validatePublicUrl,
@@ -143,6 +151,7 @@ const SETUP_FLAGS = {
   'client-out': 'string',
   'no-service': 'boolean',
   'non-interactive': 'boolean',
+  'no-wait': 'boolean',
   'full-access': 'boolean',
   sandboxed: 'boolean',
   yes: 'boolean',
@@ -169,6 +178,7 @@ export function setupHelp(): string {
     '  --client-out FILE          absolute secret output path (default <etc>/client-secrets)',
     '  --non-interactive          never prompt; requires --port, --public-url and --repos',
     '  --no-service               prepare files only; do not create a user or install a service',
+    '  --no-wait                  skip Step 6 live Gemini connection confirmation wait',
     '  --full-access              DANGEROUS: run workspace commands without a sandbox',
     '                             (writes EXEC_BACKEND=local and ALLOW_UNSANDBOXED_EXEC=1;',
     '                             requires confirmation or --yes)',
@@ -293,6 +303,8 @@ async function collectInteractive(
       fullAccess: initialFullAccess,
       existingEnvValues: priorEnv,
       explicitSandboxedFlag,
+      protectHome: values.installService && process.platform === 'linux',
+      useCurrentUser: isDarwin,
     })
     values.runtimeSelection = runtimeSelection
     if (runtimeSelection.switchedToFullAccess) {
@@ -315,11 +327,11 @@ async function collectInteractive(
     values.publicUrl = httpsStep.publicUrl
     output.line('')
 
-    // [5/5] Connect Gemini
+    // [5/6] Connect Gemini
     printSetupStep(5, SETUP_STEP_TITLES.length, SETUP_STEP_TITLES[4], output)
     if (values.clientName) {
       if (!values.clientRedirect) {
-        values.clientRedirect = await prompter.ask('Exact client redirect URI', CLIENT_PRESETS.gemini.redirectUri)
+        values.clientRedirect = await prompter.ask('OAuth callback URL', CLIENT_PRESETS.gemini.redirectUri)
       }
     } else {
       const registered = statOrNull(layout.clientsDir) ? await listManualClients(layout.clientsDir) : []
@@ -334,11 +346,21 @@ async function collectInteractive(
         )
         if (values.connectGeminiNow && existing) {
           values.geminiClientId = existing.clientId
-          output.line(`  ✓ Will reuse Gemini OAuth callback ${existing.redirectUris[0]}`)
+          const defaultCallback = existing.redirectUris[0] ?? CLIENT_PRESETS.gemini.redirectUri
+          const entered = await prompter.ask('OAuth callback URL', defaultCallback)
+          if (entered && entered !== defaultCallback) {
+            output.warn(`Existing Gemini client uses ${defaultCallback}; keeping it unchanged (use "rcm connect --rotate --redirect-uri ..." to change).`)
+          }
+          output.line(`  ✓ Will reuse Gemini OAuth client (${existing.clientId}, callback ${defaultCallback})`)
         } else if (values.connectGeminiNow) {
-          const redirect = await prompter.ask('Exact OAuth callback URI shown by Gemini (Enter to accept the preset)', CLIENT_PRESETS.gemini.redirectUri)
-          if (!validManualRedirect(redirect)) {
-            throw new CliError('Invalid Gemini callback URI.', 'Use the exact HTTPS or explicit-port HTTP loopback callback shown by Gemini.')
+          let redirect: string | null = null
+          while (!redirect) {
+            const candidate = await prompter.ask('OAuth callback URL', CLIENT_PRESETS.gemini.redirectUri)
+            if (validManualRedirect(candidate)) {
+              redirect = candidate
+            } else {
+              output.warn('Invalid Gemini callback URL. Use the exact HTTPS or explicit-port HTTP loopback callback shown by Gemini.')
+            }
           }
           values.geminiRedirect = redirect
           output.line(`  ✓ Will configure Gemini OAuth client (${redirect})`)
@@ -688,6 +710,41 @@ export function validateLaunchAgentSetup(fullAccess: boolean | undefined, public
   }
 }
 
+/** Change the backend's OAuth/MCP origin, or restore the exact pre-change configuration. */
+export async function activateSetupOrigin(options: {
+  envFile: string
+  previousOrigin: string
+  nextOrigin: string
+  owner?: { uid?: number; gid?: number }
+  restartAndCheck: () => Promise<void>
+}): Promise<void> {
+  const { envFile, previousOrigin, nextOrigin, owner, restartAndCheck } = options
+  const priorText = readFileSyncOrNull(envFile)
+  if (priorText === null || parseEnvText(priorText).PUBLIC_BASE_URL !== previousOrigin) {
+    throw new CliError('The endpoint configuration changed since setup read it. No origin changes were made.')
+  }
+  const writeOptions = { mode: 0o600, ...owner }
+  const nextText = mergeEnvText(priorText, { PUBLIC_BASE_URL: nextOrigin }).text
+  const stamp = new Date().toISOString().replace(/[:.]/g, '')
+  const backup = `${envFile}.${stamp}.${crypto.randomBytes(4).toString('hex')}.before-endpoint-change.bak`
+  await fs.promises.writeFile(backup, priorText, { mode: 0o600, flag: 'wx' })
+  await writeManagedFile(envFile, nextText, writeOptions)
+  try {
+    await restartAndCheck()
+  } catch (error) {
+    const failure = error instanceof Error ? error.message : String(error)
+    try {
+      if (readFileSyncOrNull(envFile) !== nextText) throw new CliError('The environment file was changed concurrently.')
+      await writeManagedFile(envFile, priorText, writeOptions)
+      await restartAndCheck()
+    } catch (rollbackError) {
+      const detail = rollbackError instanceof Error ? rollbackError.message : String(rollbackError)
+      throw new CliError(`Could not activate the new origin: ${failure}. Rollback could not be confirmed: ${detail}. Backup: ${backup}`)
+    }
+    throw new CliError(`Could not activate the new origin: ${failure}. Restored the previous configuration and confirmed local health. Backup: ${backup}`)
+  }
+}
+
 async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupResult> {
   const flags = parsed.flags
   if (parsed.positional.length > 0) unknownPositionals('setup', parsed.positional)
@@ -754,11 +811,11 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
     existingEnvValues.EXEC_BACKEND === 'local' && existingEnvValues.ALLOW_UNSANDBOXED_EXEC === '1'
   if (isDarwin && installService) validateLaunchAgentSetup(values.fullAccess, publicUrl)
   const fullAccess = values.fullAccess ?? existingFullAccess
-  if (!fullAccess) validateSandboxedRuntimeConfig(existingEnvValues)
   const desired = desiredEnv(layout, { port, publicUrl, repos }, fullAccess, values.runtimeSelection, existingEnvValues)
-  const removeKeys = fullAccess ? [] : ['ALLOW_UNSANDBOXED_EXEC']
-  const previousDefault = (existingEnvValues.RUNTIME_PROVIDER ?? 'native').trim().toLowerCase()
-  if (values.runtimeSelection?.provider === 'native' && previousDefault !== 'native') removeKeys.push('RUNTIME_INSTALL_PATH')
+  const removeKeys = [
+    ...(fullAccess ? [] : ['ALLOW_UNSANDBOXED_EXEC']),
+    ...runtimeEnvRemoveKeys(values.runtimeSelection ?? null),
+  ]
   const merged = mergeEnvText(existingEnvText, desired, removeKeys)
   if (!fullAccess) validateSandboxedRuntimeConfig(parseEnvText(merged.text))
 
@@ -1089,14 +1146,87 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
   }
 
   let endpointVerification: PublicEndpointVerification | null = null
-  if (serviceStarted && !isLoopbackHostname(new URL(publicUrl).hostname)) {
-    endpointVerification = await verifyPublicEndpoint(publicUrl)
+  let activePublicUrl = publicUrl
+  if (serviceStarted && !isLoopbackHostname(new URL(activePublicUrl).hostname)) {
+    endpointVerification = await verifyPublicEndpoint(activePublicUrl)
+    if (!endpointVerification.ok && !nonInteractive && !output.json && process.stdin.isTTY) {
+      const retryPrompter = new Prompter()
+      try {
+        while (endpointVerification && !endpointVerification.ok) {
+          output.line('')
+          output.warn(`Public HTTPS verification did not pass yet: ${endpointVerification.summary}`)
+          renderEndpointVerification(endpointVerification, output, '  ')
+          const action = await retryPrompter.choose<'retry' | 'edit' | 'continue'>(
+            'How would you like to proceed with HTTPS verification?',
+            [
+              { value: 'retry', label: 'Retry verification', detail: 're-check DNS, TLS, /healthz, OAuth, /mcp' },
+              { value: 'edit', label: 'Edit HTTPS / domain configuration', detail: 'update domain or proxy in place' },
+              { value: 'continue', label: 'Continue without passing verification', detail: 'you can re-check later with "rcm doctor"' },
+            ],
+            'retry',
+          )
+          if (action === 'continue') break
+          if (action === 'edit') {
+            const newPlan = await runConfigureHttpsStep({
+              layout,
+              port: env.port,
+              prompter: retryPrompter,
+              output,
+              existingPublicUrl: activePublicUrl,
+              isDarwin,
+            })
+            const applied = await applyConfigureHttpsStep(newPlan, {
+              output,
+              activateOrigin: async (nextOrigin) => {
+                if (nextOrigin === activePublicUrl) return
+                if (isDarwin) throw new CliError('Re-run setup to change the macOS LaunchAgent origin.')
+                const systemctl = trustedRootExecutable(['/usr/bin/systemctl', '/bin/systemctl'])
+                if (!systemctl) throw new CliError('A trusted systemctl is required to change the running service origin.')
+                await activateSetupOrigin({
+                  envFile: layout.envFile,
+                  previousOrigin: activePublicUrl,
+                  nextOrigin,
+                  owner: rootOwner,
+                  restartAndCheck: async () => {
+                    serviceStarted = false
+                    const restart = await run(systemctl, ['restart', `${layout.unitName}.service`], {
+                      timeoutMs: 60_000,
+                      env: { PATH: '/usr/sbin:/usr/bin:/sbin:/bin' },
+                    })
+                    if (restart.timedOut || restart.code !== 0) {
+                      throw new CliError(`systemctl restart failed: ${restart.timedOut ? 'timed out' : firstLine(restart.stderr) || `exit ${restart.code}`}`)
+                    }
+                    const health = await waitForHealth(env.port, { timeoutMs: 30_000, expectedVersion: layout.version })
+                    if (!health.ok || health.health?.execBackend !== (fullAccess ? 'local' : 'sandbox')) {
+                      throw new CliError(`The service did not become healthy in the expected isolation mode: ${health.lastError ?? 'unexpected health response'}.`)
+                    }
+                    serviceStarted = true
+                  },
+                })
+              },
+            })
+            if (applied.status === 'failed') {
+              output.warn(applied.error)
+              if (!serviceStarted) break
+              continue
+            }
+            if (applied.publicUrl !== activePublicUrl || applied.applied || applied.snippetPath) changed.push('endpoint:updated')
+            activePublicUrl = applied.publicUrl
+          }
+          endpointVerification = isLoopbackHostname(new URL(activePublicUrl).hostname)
+            ? null
+            : await verifyPublicEndpoint(activePublicUrl)
+        }
+      } finally {
+        retryPrompter.close()
+      }
+    }
   }
 
   const doctor = await runDoctor(layout, { serviceUser: SERVICE_USER })
   if (!output.json) renderDoctorReport(doctor, output)
   const result: SetupResult = {
-    ok: installService ? doctor.ok : true,
+    ok: installService ? serviceStarted && doctor.ok : true,
     changed: changed.length > 0 || client !== null || (geminiConnect !== null && geminiConnect.status !== 'reused'),
     serviceInstalled: installService,
     serviceStarted,
@@ -1126,7 +1256,7 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
     },
   }
   if (!output.json) {
-    const mcpUrl = `${publicUrl.replace(/\/+$/, '')}/mcp`
+    const mcpUrl = `${activePublicUrl.replace(/\/+$/, '')}/mcp`
     const firstRepo = repos[0] === '*' ? 'owner/repo' : repos[0]
     output.line('')
     output.line(installService ? 'Setup summary:' : 'Setup summary (files only; --no-service):')
@@ -1137,39 +1267,45 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
     }
     if (endpointVerification) {
       if (endpointVerification.ok) {
-        output.line(`  ✓ Public HTTPS endpoint verified (${publicUrl})`)
+        output.line(`  ✓ Public HTTPS endpoint verified (${activePublicUrl})`)
       } else {
         output.line(`  ! Public HTTPS endpoint not verified yet (${endpointVerification.summary})`)
         renderEndpointVerification(endpointVerification, output, '    ')
       }
-    } else if (isLoopbackHostname(new URL(publicUrl).hostname)) {
-      output.line(`  ! Endpoint is loopback (${publicUrl}); public HTTPS not configured`)
+    } else if (isLoopbackHostname(new URL(activePublicUrl).hostname)) {
+      output.line(`  ! Endpoint is loopback (${activePublicUrl}); public HTTPS not configured`)
     } else {
-      output.line(`  ! Public HTTPS endpoint configured (${publicUrl}), not yet verified`)
+      output.line(`  ! Public HTTPS endpoint configured (${activePublicUrl}), not yet verified`)
     }
     if (geminiConnect) {
-      if (geminiConnect.status === 'existing-secret-missing') {
-        output.line(`  ! Gemini client registered (${geminiConnect.clientId}), but secret file is missing — run "rcm connect --rotate"`)
-      } else {
-        output.line(`  ✓ Gemini client registered (waiting for Gemini connection)`)
+      output.line('')
+      renderConnectSummary(
+        { ...geminiConnect, mcpUrl, serviceHealthy: serviceStarted },
+        output,
+        { interactive: !nonInteractive && process.stdin.isTTY && process.stdout.isTTY },
+      )
+      // [6/6] Real-time connection confirmation
+      if (!nonInteractive && !booleanFlag(flags, 'no-wait') && serviceStarted && geminiConnect.status !== 'existing-secret-missing' && process.stdin.isTTY) {
+        output.line('')
+        printSetupStep(6, SETUP_STEP_TITLES.length, SETUP_STEP_TITLES[5], output)
+        await waitForGeminiConnection({
+          port: env.port,
+          clientId: geminiConnect.clientId,
+          dataDir: env.dataDir,
+          output,
+        })
       }
     } else if (client) {
       output.line(`  ✓ OAuth client "${client.clientName}" registered (waiting for client connection)`)
-    } else {
-      output.line('  ! No Gemini client registered yet — run "rcm connect"')
-    }
-
-    output.line('')
-    output.line(`MCP URL:         ${mcpUrl}`)
-    if (geminiConnect?.secretFile) {
-      output.line(`Secret file:     ${geminiConnect.secretFile} (mode 0600)`)
-      output.line(`Client ID:       ${geminiConnect.clientId}`)
-    } else if (client) {
+      output.line('')
+      output.line(`MCP URL:         ${mcpUrl}`)
       output.line(`Client ID:       ${client.clientId}`)
       output.line(`Client secret:   ${client.secret}`)
       output.line(`Secret file:     ${client.secretFile} (mode 0600, shown once)`)
     } else {
-      for (const line of connectionLines(layout, env.port, publicUrl, client, fullAccess)) output.line(line)
+      output.line('  ! No Gemini client registered yet — run "rcm connect"')
+      output.line('')
+      for (const line of connectionLines(layout, env.port, activePublicUrl, client, fullAccess)) output.line(line)
     }
 
     output.line('')

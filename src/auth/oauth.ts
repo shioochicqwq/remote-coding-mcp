@@ -285,13 +285,19 @@ type TokenResponse =
   | { error: 'invalid_client' | 'invalid_grant' | 'temporarily_unavailable' }
   | { access_token: string; token_type: 'Bearer'; expires_in: number; refresh_token: string; scope: string }
 
+export interface OAuthServiceOptions {
+  onOAuthAuthorized?: (clientId: string) => void | Promise<void>
+}
+
 export class OAuthService {
   private readonly stateFile: string
   private readonly publicOrigin: string | null
   private readonly allowDevelopmentRedirects: boolean
+  private readonly onOAuthAuthorized?: (clientId: string) => void | Promise<void>
   private readonly consents = new Map<string, { clientId: string; redirectUri: string; stateParam: string; codeChallenge: string; scope: string; expiresAt: number }>()
 
-  constructor(private readonly config: ServerConfig) {
+  constructor(private readonly config: ServerConfig, options: OAuthServiceOptions = {}) {
+    this.onOAuthAuthorized = options.onOAuthAuthorized
     this.stateFile = path.join(config.dataDir, 'state', config.oauthClientRegistry ? 'oauth-manual.json' : 'oauth.json')
     const publicUrl = parseRedirectUri(config.publicBaseUrl)
     this.publicOrigin = publicUrl?.origin ?? null
@@ -625,6 +631,7 @@ export class OAuthService {
         const redirectUri = params.get('redirect_uri') ?? ''
         const codeVerifier = params.get('code_verifier') ?? ''
 
+        let authorizedClientId: string | undefined
         const issued = await this.mutateState<TokenResponse>((s) => {
           const client = authenticateClient(s, params, req.headers.authorization)
           if (!client) return { result: { error: 'invalid_client' } }
@@ -654,6 +661,7 @@ export class OAuthService {
             refreshExpiresAt: now + this.config.oauthRefreshTtlSec * 1000,
           }
           s.refreshIndex[refreshHash] = accessHash
+          authorizedClientId = rec.clientId
           return {
             changed: true,
             result: {
@@ -669,6 +677,9 @@ export class OAuthService {
         if ('error' in issued) {
           sendTokenError(res, issued.error)
         } else {
+          if (authorizedClientId && this.onOAuthAuthorized) {
+            await Promise.resolve(this.onOAuthAuthorized(authorizedClientId)).catch(() => {})
+          }
           sendJson(res, 200, issued)
         }
         return true

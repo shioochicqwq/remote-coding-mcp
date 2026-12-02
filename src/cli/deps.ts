@@ -13,8 +13,11 @@ export type DependencyKey =
   | 'tar'
   | 'caddy'
   | 'cloudflared'
+  | 'gh'
 
-type CanonicalDep = 'git' | 'rg' | 'bwrap' | 'node' | 'curl' | 'tar' | 'caddy' | 'cloudflared'
+type CanonicalDep = 'git' | 'rg' | 'bwrap' | 'node' | 'curl' | 'tar' | 'caddy' | 'cloudflared' | 'gh'
+
+export type PackageManagerId = 'apt' | 'dnf' | 'pacman' | 'apk' | 'brew' | 'winget' | 'unknown'
 
 export interface DistroDetectOptions {
   /** Override /etc/os-release content (for deterministic unit testing). */
@@ -40,6 +43,7 @@ const DEP_ALIAS: Record<DependencyKey, CanonicalDep> = {
   tar: 'tar',
   caddy: 'caddy',
   cloudflared: 'cloudflared',
+  gh: 'gh',
 }
 
 export function parseOsRelease(text: string): Record<string, string> {
@@ -111,6 +115,19 @@ export function detectDistro(options: DistroDetectOptions = {}): DistroInfo {
   return { family: 'unknown', id: id || 'linux', label: pretty }
 }
 
+export function detectPackageManager(options: DistroDetectOptions = {}): PackageManagerId {
+  const distro = detectDistro(options)
+  switch (distro.family) {
+    case 'debian': return 'apt'
+    case 'fedora': return 'dnf'
+    case 'arch': return 'pacman'
+    case 'alpine': return 'apk'
+    case 'macos': return 'brew'
+    case 'windows': return 'winget'
+    default: return 'unknown'
+  }
+}
+
 function normalizeDeps(deps: DependencyKey | readonly DependencyKey[]): CanonicalDep[] {
   const list: readonly DependencyKey[] = Array.isArray(deps) ? deps : [deps as DependencyKey]
   const seen = new Set<CanonicalDep>()
@@ -132,6 +149,7 @@ const DEBIAN_APT_PKG: Partial<Record<CanonicalDep, string>> = {
   curl: 'curl',
   tar: 'tar',
   caddy: 'caddy',
+  gh: 'gh',
 }
 
 const FEDORA_DNF_PKG: Partial<Record<CanonicalDep, string>> = {
@@ -141,6 +159,7 @@ const FEDORA_DNF_PKG: Partial<Record<CanonicalDep, string>> = {
   curl: 'curl',
   tar: 'tar',
   caddy: 'caddy',
+  gh: 'gh',
 }
 
 const ARCH_PACMAN_PKG: Record<CanonicalDep, string> = {
@@ -152,6 +171,7 @@ const ARCH_PACMAN_PKG: Record<CanonicalDep, string> = {
   tar: 'tar',
   caddy: 'caddy',
   cloudflared: 'cloudflared',
+  gh: 'github-cli',
 }
 
 const ALPINE_APK_PKG: Record<CanonicalDep, string> = {
@@ -163,6 +183,7 @@ const ALPINE_APK_PKG: Record<CanonicalDep, string> = {
   tar: 'tar',
   caddy: 'caddy',
   cloudflared: 'cloudflared',
+  gh: 'github-cli',
 }
 
 const MACOS_BREW_PKG: Partial<Record<CanonicalDep, string>> = {
@@ -173,6 +194,7 @@ const MACOS_BREW_PKG: Partial<Record<CanonicalDep, string>> = {
   tar: 'gnu-tar',
   caddy: 'caddy',
   cloudflared: 'cloudflared',
+  gh: 'gh',
 }
 
 const WINDOWS_WINGET_PKG: Partial<Record<CanonicalDep, string>> = {
@@ -181,6 +203,7 @@ const WINDOWS_WINGET_PKG: Partial<Record<CanonicalDep, string>> = {
   node: 'OpenJS.NodeJS.LTS',
   caddy: 'CaddyServer.Caddy',
   cloudflared: 'Cloudflare.cloudflared',
+  gh: 'GitHub.cli',
 }
 
 const GENERIC_PKG_NAME: Record<CanonicalDep, string> = {
@@ -192,6 +215,7 @@ const GENERIC_PKG_NAME: Record<CanonicalDep, string> = {
   tar: 'tar',
   caddy: 'caddy',
   cloudflared: 'cloudflared',
+  gh: 'gh (GitHub CLI)',
 }
 
 export function installCommandFor(
