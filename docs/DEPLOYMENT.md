@@ -20,6 +20,82 @@ Target: a single Debian/Ubuntu host with an unprivileged service user, `bubblewr
 
 Python is not required, and pip is not validated inside the sandbox.
 
+## Quick Connect (experimental)
+
+Install Git, ripgrep, Node.js, bubblewrap (Linux), and your chosen tunnel CLI
+from its official distribution. Run as a regular user, never sudo:
+
+```bash
+rcm quick
+# temporary automatic fallback (CF -> Tunnl.gg -> localhost.run)
+rcm quick --provider auto --repos owner/repo
+# stable SSH URL; link a dedicated SSH key to your Tunnl.gg account first
+rcm quick --provider tunnl-stable --ssh-key "$HOME/.ssh/rcm_tunnl"
+# ngrok automatically uses the account's dev domain; prompts for its agent token
+rcm quick --provider ngrok
+# signed-in Tailscale device; Funnel must be enabled
+rcm quick --provider tailscale
+# Termux requires explicitly accepting full access
+rcm quick --full-access
+```
+
+The wizard defaults to Automatic (temporary) and lets you choose other providers.
+Missing executables get provider-specific official installation guidance; RCM
+does not download or execute unverified binaries or elevate privileges.
+SSH providers use strict host-key verification. Before using them, verify and
+trust the provider host key following its documentation. For Tunnl.gg Stable,
+run `ssh -t -i KEY -o IdentitiesOnly=yes link@proxy.tunnl.gg` and follow the
+one-time account-linking instructions. An encrypted key may be used via an
+already-unlocked local SSH agent. For ngrok, provide a private
+`--ngrok-token-file` or `NGROK_AUTHTOKEN` instead of the hidden prompt when
+automating restarts. Ngrok inspection is disabled. Tailscale requires a signed-in
+device with Funnel enabled and no existing Serve/Funnel configuration; RCM
+will not overwrite or reset other routes.
+
+For a locally managed Cloudflare Named Tunnel, authorize and provision it once:
+
+```bash
+cloudflared tunnel login
+cloudflared tunnel create rcm
+cloudflared tunnel route dns rcm mcp.example.com
+rcm quick --provider cloudflare-named --origin https://mcp.example.com --credentials-file "$HOME/.cloudflared/TUNNEL_UUID.json"
+```
+
+The command generates its own temporary ingress configuration; it does not
+overwrite DNS records or other tunnel configs. Account login, DNS creation,
+and the tunnel credential are operator-managed for now. With an existing
+reverse proxy, use `rcm quick --provider custom --origin https://mcp.example.com
+--port 3101` and forward to that loopback gate. All providers are experimental
+and require live end-to-end verification.
+
+Use `gh auth login`, an explicit `--github-token-file`, or enter the token
+through the hidden prompt. Quick Connect does not save the GitHub token.
+Its private state lives under `~/.local/share/remote-coding-mcp/quick`;
+each explicitly selected provider has its own profile (auto and CF Quick
+share one). Workspaces persist within that profile. Temporary profiles
+rotate OAuth credentials every launch. Stable profiles retain their
+client ID, secret and issuer when origin and callback are unchanged.
+If the stable origin or callback changes, use `--rebind` explicitly to
+rotate the credentials and then reconnect the MCP client. Never silently
+change an active OAuth issuer. Stable managed providers retry process exits
+at the same origin; a changed hostname or exhausted retries ends the session.
+Auto fallback is used only during initial tunnel allocation, before binding
+OAuth, and only among temporary providers. It does not silently migrate an
+existing binding or workspaces to a different provider.
+
+The public gate forwards only MCP, OAuth discovery/exchange and health routes.
+A per-session response marker verifies the public endpoint routes to the
+actual local instance. Ctrl+C stops the foreground server and managed tunnel.
+If a crash leaves active.lock, verify the previous process stopped before
+removing it. Cloudflare Quick Tunnels have no uptime guarantee, cap in-flight
+requests at 200 and do not support SSE. Other free providers also have
+limits; a stable URL does not guarantee uptime. Native macOS and Windows
+require follow-up platform validation.
+
+Provider documentation: [Cloudflare](https://developers.cloudflare.com/tunnel/),
+[Tunnl.gg](https://tunnl.gg/docs), [localhost.run](https://localhost.run/docs/),
+[ngrok](https://ngrok.com/docs/start), [Tailscale Funnel](https://tailscale.com/docs/reference/tailscale-cli/funnel).
+
 ## Native Termux (experimental)
 
 Use the current Termux packages and a checkout under the app's private HOME, not

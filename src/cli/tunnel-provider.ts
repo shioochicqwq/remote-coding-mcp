@@ -1,0 +1,128 @@
+import fs from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import { startQuickTunnel, startTunnelProcess, tunnelEnvironment, type QuickTunnel } from './quick-tunnel.js'
+import { validatePublicUrl } from './serverenv.js'
+import { CliError, which, run } from './util.js'
+
+export const TUNNEL_PROVIDERS = [
+  { id: 'auto', label: 'Automatic (temporary, no account)', stable: false },
+  { id: 'cloudflare-quick', label: 'Cloudflare Quick Tunnel', stable: false },
+  { id: 'tunnl', label: 'Tunnl.gg temporary', stable: false },
+  { id: 'localhost-run', label: 'localhost.run temporary', stable: false },
+  { id: 'tunnl-stable', label: 'Tunnl.gg stable (linked SSH key)', stable: true },
+  { id: 'ngrok', label: 'ngrok (account dev domain)', stable: true },
+  { id: 'tailscale', label: 'Tailscale Funnel (signed-in device)', stable: true },
+  { id: 'cloudflare-named', label: 'Cloudflare Named Tunnel (existing tunnel)', stable: true },
+  { id: 'custom', label: 'Custom HTTPS endpoint (existing proxy)', stable: true },
+] as const
+export type TunnelProviderId = typeof TUNNEL_PROVIDERS[number]['id']
+export function parseTunnelProvider(value: string): TunnelProviderId {
+  const match = TUNNEL_PROVIDERS.find(p => p.id === value)
+  if (!match) throw new CliError('Unknown tunnel provider.', TUNNEL_PROVIDERS.map(p => p.id).join(', '))
+  return match.id
+}
+export function stableProvider(id: TunnelProviderId): boolean {
+  return TUNNEL_PROVIDERS.find(p => p.id === id)!.stable
+}
+
+export function parseProviderOrigin(text: string, suffixes: readonly string[]): string | null {
+  // Recognize only complete HTTPS origins, including JSON log string fields.
+  // No path, credentials, fragments, or attacker-controlled suffixes.
+  for (const match of text.matchAll(/(?:^|[\s|"'])https:\/\/([a-z0-9-]+(?:\.[a-z0-9-]+)+)(?=$|[\s|"'])/gi)) {
+    const host = match[1].toLowerCase()
+    if (suffixes.some(s => host.endsWith('.' + s) && host.length > s.length + 1)) return 'https://' + host
+  }
+  return null
+}
+export function fixedHttpsOrigin(raw: string): string {
+  const url = validatePublicUrl(raw)
+  if (!url.startsWith('https://')) throw new CliError('A fixed tunnel requires a canonical HTTPS origin.')
+  return url
+}
+export interface ProviderOptions {
+  id: TunnelProviderId
+  port: number
+  sessionDir: string
+  signal: AbortSignal
+  sshKey?: string
+  ngrokToken?: string
+  origin?: string
+  credentialsFile?: string
+}
+function binary(name: string, guidance: string): string {
+  const file = which(name)
+  if (!file) throw new CliError(`${name} not installed.`, guidance)
+  return file
+}
+
+export function sshTunnelArgs(id: 'tunnl' | 'tunnl-stable' | 'localhost-run', port: number, key?: string): string[] {
+  const stable = id === 'tunnl-stable'
+  if (stable && (!key || !path.isAbsolute(key))) throw new CliError('Stable Tunnl.gg requires an absolute --ssh-key path linked to your account.', 'Create/link a dedicated key with ssh -t -i KEY -o IdentitiesOnly=yes link@proxy.tunnl.gg (verify the host key against the provider documentation).')
+  return ['-F', '/dev/null', '-n', '-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'ExitOnForwardFailure=yes',
+    '-o', 'ServerAliveInterval=30', '-o', 'ServerAliveCountMax=3', '-o', 'ForwardAgent=no', '-o', 'IdentitiesOnly=yes',
+    ...(stable ? ['-i', key!] : ['-o', 'IdentityFile=none', '-o', 'IdentityAgent=none']),
+    '-R', `80:127.0.0.1:${port}`,
+    id === 'localhost-run' ? 'nokey@localhost.run' : stable ? 'stable@proxy.tunnl.gg' : 'proxy.tunnl.gg',
+    ...(id === 'localhost-run' ? [] : ['output=json']),
+  ]
+}
+
+export async function startProvider(opts: ProviderOptions): Promise<QuickTunnel> {
+  const { id, port, sessionDir, signal } = opts
+  const base = { home: sessionDir, signal, env: tunnelEnvironment(sessionDir) }
+  if (id === 'cloudflare-quick') return startQuickTunnel(binary('cloudflared', 'Install cloudflared: https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/'), port, sessionDir, signal)
+  if (id === 'tunnl' || id === 'tunnl-stable' || id === 'localhost-run') {
+    const ssh = binary('ssh', 'Install OpenSSH and verify the provider host key on first connection.')
+    const args = sshTunnelArgs(id, port, opts.sshKey)
+    return startTunnelProcess({ ...base, binary: ssh, args, env: { ...base.env, HOME: os.homedir(), ...(id === 'tunnl-stable' && process.env.SSH_AUTH_SOCK ? { SSH_AUTH_SOCK: process.env.SSH_AUTH_SOCK } : {}) },
+      parseOrigin: text => parseProviderOrigin(text, id === 'localhost-run' ? ['lhr.life', 'lhr.rocks'] : ['tunnl.gg']) })
+  }
+  if (id === 'ngrok') {
+    const ngrok = binary('ngrok', 'Install ngrok: https://ngrok.com/download')
+    if (!opts.ngrokToken || /\s/.test(opts.ngrokToken)) throw new CliError('ngrok requires an agent authtoken.', 'Get the token from https://dashboard.ngrok.com/get-started/your-authtoken.')
+    const cfg = path.join(sessionDir, 'ngrok.yml')
+    // No inspection API; credentials remain in the child environment, not argv.
+    await fs.writeFile(cfg, 'version: "3"\nagent:\n  web_addr: false\n  console_ui: false\n', { mode: 0o600 })
+    return startTunnelProcess({ ...base, binary: ngrok, args: ['http', `http://127.0.0.1:${port}`, '--config', cfg, '--log=stdout', '--log-format=json', '--inspect=false'],
+      env: { ...base.env, NGROK_AUTHTOKEN: opts.ngrokToken },
+      parseOrigin: text => parseProviderOrigin(text, ['ngrok-free.dev', 'ngrok-free.app', 'ngrok.app', 'ngrok.dev', 'ngrok.io']) })
+  }
+  if (id === 'tailscale') {
+    const tailscale = binary('tailscale', 'Install and sign in: https://tailscale.com/download; enable Funnel in the tailnet.')
+    const status = await run(tailscale, ['serve', 'status', '--json'], { timeoutMs: 10_000, env: base.env })
+    if (status.code !== 0) throw new CliError('Could not inspect existing Tailscale Serve configuration.')
+    let existing: unknown
+    try { existing = JSON.parse(status.stdout || '{}') } catch { throw new CliError('Unrecognized Tailscale Serve status.') }
+    // Refuse to overwrite any existing Serve/Funnel routes on the device.
+    if (existing !== null && (typeof existing !== 'object' || Array.isArray(existing) || Object.keys(existing).length)) throw new CliError('Existing Tailscale Serve/Funnel configuration detected.', 'Use a dedicated device or the custom endpoint provider; RCM will not replace existing routes.')
+    return startTunnelProcess({ ...base, binary: tailscale, args: ['funnel', '--https=443', `http://127.0.0.1:${port}`],
+      parseOrigin: text => parseProviderOrigin(text, ['ts.net']), timeoutMs: 60_000 })
+  }
+  if (id === 'cloudflare-named') {
+    const cloudflared = binary('cloudflared', 'Install cloudflared and run cloudflared tunnel login/create/route dns.')
+    if (!opts.origin || !opts.credentialsFile || !path.isAbsolute(opts.credentialsFile)) throw new CliError('Named Tunnel requires --origin HTTPS_URL --credentials-file ABS_PATH.')
+    const origin = fixedHttpsOrigin(opts.origin)
+    const info = await fs.lstat(opts.credentialsFile)
+    if (!info.isFile() || info.uid !== process.getuid?.() || (info.mode & 0o077) !== 0) throw new CliError('Named Tunnel credentials must be a private, user-owned regular file.')
+    const creds = JSON.parse(await fs.readFile(opts.credentialsFile, 'utf8')) as { TunnelID?: string }
+    const tunnelId = creds.TunnelID
+    if (!tunnelId || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(tunnelId)) throw new CliError('Invalid Cloudflare tunnel credential file.')
+    const cfg = path.join(sessionDir, 'named.yml')
+    // JSON is valid YAML; use exact hostname and a deny-by-default ingress.
+    await fs.writeFile(cfg, JSON.stringify({ tunnel: tunnelId, 'credentials-file': opts.credentialsFile, ingress: [
+      { hostname: new URL(origin).hostname, service: `http://127.0.0.1:${port}` }, { service: 'http_status:404' },
+    ] }), { mode: 0o600 })
+    return startTunnelProcess({ ...base, binary: cloudflared, args: ['tunnel', '--config', cfg, '--no-autoupdate', 'run', tunnelId],
+      parseOrigin: text => text.includes('Registered tunnel connection') ? origin : null })
+  }
+  if (id === 'custom') {
+    if (!opts.origin) throw new CliError('Custom proxy requires --origin and --port.')
+    let end!: (value: { code: number | null; signal: string | null }) => void
+    const exited = new Promise<{ code: number | null; signal: string | null }>(resolve => { end = resolve })
+    return { origin: Promise.resolve(fixedHttpsOrigin(opts.origin)), exited, async close() { end({ code: 0, signal: null }) } }
+  }
+  throw new CliError('Automatic provider must be resolved before starting.')
+}
+
+export const AUTO_TUNNEL_ORDER = ['cloudflare-quick', 'tunnl', 'localhost-run'] as const
