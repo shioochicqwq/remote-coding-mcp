@@ -60,7 +60,10 @@ test('connection preflight probes selected route and detects disabled live provi
 })
 
 test('client presets create and reuse independent OAuth clients without changing Gemini default', { skip: process.platform === 'win32' }, async (t) => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'rcm-connect-'))
+  // macOS TMPDIR lives below /var/folders; the CLI deliberately treats /var
+  // as system-owned. Use the same user-home boundary as native onboarding.
+  const base = process.platform === 'darwin' ? os.homedir() : os.tmpdir()
+  const root = await fs.mkdtemp(path.join(base, 'rcm-connect-'))
   t.after(() => fs.rm(root, { recursive: true, force: true }))
   const layout = resolveLayout({ prefix: path.join(root, 'app'), etc: path.join(root, 'etc'), varRoot: path.join(root, 'var') })
   await fs.mkdir(layout.clientsDir, { recursive: true, mode: 0o700 })
