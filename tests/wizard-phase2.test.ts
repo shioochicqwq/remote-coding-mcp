@@ -144,6 +144,7 @@ test('Phase 2 Step 2: runGhAuthLoginAsUser runs under SUDO_USER and refuses bare
   const ok = await runGhAuthLoginAsUser({
     sudoUser: 'alice',
     isRootFn: () => true,
+    lookupUserFn: () => ({ name: 'alice', uid: 1000, gid: 1000 }),
     ghPath: '/usr/bin/gh',
     runuserPath: '/usr/sbin/runuser',
     runFn: async (cmd, args): Promise<RunResult> => {
@@ -154,7 +155,7 @@ test('Phase 2 Step 2: runGhAuthLoginAsUser runs under SUDO_USER and refuses bare
   assert.equal(ok.ok, true)
   assert.equal(calls.length, 1)
   assert.equal(calls[0]?.cmd, '/usr/sbin/runuser')
-  assert.deepEqual(calls[0]?.args, ['-u', 'alice', '--', '/usr/bin/gh', 'auth', 'login'])
+  assert.deepEqual(calls[0]?.args, ['--pty', '-u', 'alice', '--', '/usr/bin/gh', 'auth', 'login'])
 })
 
 test('Phase 2 Step 2: runConnectGithubStep supports gh login under SUDO_USER and interactive repo multiSelect', async (t) => {

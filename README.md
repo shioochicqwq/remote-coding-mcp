@@ -25,7 +25,7 @@ Gemini App / MCP Client
 curl -fsSL https://raw.githubusercontent.com/shioochicqwq/remote-coding-mcp/main/scripts/install.sh | sudo bash
 ```
 
-安装脚本会自动校验发布包 SHA-256，并在同一终端内启动连续的 **6 步交互式向导**，端到端完成部署与接入：
+安装脚本会校验发布包的 SHA-256，并启动**包内版本**的交互式向导。当前稳定版 `v0.3.0` 仍使用旧版向导；下列 **6 步流程**适用于包含该功能的后续发布包或从源码构建的 CLI：
 
 1. **环境与依赖检查** — 检测系统依赖（Git、ripgrep、`bubblewrap`、Node.js ≥ `20.19.0`）与本地端口，按需引导安装。
 2. **GitHub 认证与仓库授权** — 自动复用本机 `gh` 登录或安全录入 Token，并选择允许操作的 `ALLOWED_REPOS` 白名单。

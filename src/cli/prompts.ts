@@ -46,7 +46,7 @@ export interface MultiSelectOption<T extends string = string> {
 
 export interface SelectOptions<T extends string = string> extends PromptStreamIO {
   defaultValue?: T
-  /** Throw CliError instead of falling back to default when not in a TTY. */
+  /** Throw CliError instead of falling back to default when input is not a TTY. */
   requireTTY?: boolean
 }
 
@@ -95,6 +95,10 @@ export function isInteractiveTerminal(io: PromptStreamIO = {}): boolean {
   const input = io.input ?? (process.stdin as PromptReadable)
   const output = io.output ?? (process.stdout as PromptWritable)
   return Boolean(input.isTTY && output.isTTY)
+}
+
+function hasInteractiveInput(io: PromptStreamIO): boolean {
+  return io.interactive ?? Boolean((io.input ?? process.stdin).isTTY)
 }
 
 export function useColor(output: PromptWritable = process.stdout as PromptWritable): boolean {
@@ -246,8 +250,41 @@ function nextEnabledIndex<T extends { disabled?: boolean }>(
   return from
 }
 
+/** Read a numbered menu in cooked mode, with no cursor escapes on redirected output. */
+async function numberedPrompt<T>(
+  input: PromptReadable,
+  output: PromptWritable,
+  question: string,
+  parse: (answer: string) => { value: T } | { error: string },
+): Promise<T> {
+  const rl = readline.createInterface({ input, output, terminal: false })
+  const signal = new AbortController()
+  const cancel = () => signal.abort()
+  rl.once('close', cancel)
+  rl.once('SIGINT', cancel)
+  try {
+    for (;;) {
+      const answer = await rl.question(`${question}: `, { signal: signal.signal })
+      const parsed = parse(answer.trim())
+      if ('value' in parsed) return parsed.value
+      output.write(`${parsed.error}\n`)
+    }
+  } catch (error) {
+    if (signal.signal.aborted) throw new CliError('Cancelled.')
+    throw error
+  } finally {
+    rl.close()
+  }
+}
+
+function formatNumberedOption(opt: SelectOption, index: number, marker: string): string {
+  const detail = opt.detail ? `  (${opt.detail})` : ''
+  const status = opt.disabled ? `  [unavailable${opt.disabledReason ? `: ${opt.disabledReason}` : ''}]` : ''
+  return `  ${marker} ${index + 1}. ${opt.label}${detail}${status}\n`
+}
+
 // ---------------------------------------------------------------------------
-// 1. Arrow-key single-select (`select`)
+// 1. Arrow-key or numbered single-select (`select`)
 // ---------------------------------------------------------------------------
 
 export async function select<T extends string>(
@@ -265,7 +302,7 @@ export async function select<T extends string>(
     : -1
   const initialIndex = defaultIndex >= 0 ? defaultIndex : options.findIndex((o) => !o.disabled)
 
-  if (!isInteractiveTerminal(opts)) {
+  if (!hasInteractiveInput(opts)) {
     if (opts.requireTTY) {
       throw new CliError(
         'Interactive selection requires a TTY.',
@@ -275,8 +312,22 @@ export async function select<T extends string>(
     return options[initialIndex]!.value
   }
 
-  const input = opts.input ?? (process.stdin as PromptReadable)
-  const output = opts.output ?? (process.stdout as PromptWritable)
+  const input = opts.input ?? process.stdin
+  const output = opts.output ?? process.stdout
+  if (!isInteractiveTerminal(opts)) {
+    output.write(`${message}\n`)
+    options.forEach((opt, index) => output.write(formatNumberedOption(opt, index, index === initialIndex ? '>' : ' ')))
+    return numberedPrompt<T>(input, output, `Select an option [${initialIndex + 1}]`, (answer) => {
+      const index = !answer ? initialIndex : /^\d+$/.test(answer) ? Number(answer) - 1
+        : options.findIndex((opt) => opt.value.toLowerCase() === answer.toLowerCase())
+      const picked = options[index]
+      if (!picked) return { error: `Enter a number between 1 and ${options.length}.` }
+      if (picked.disabled) {
+        return { error: `Option ${index + 1} is unavailable${picked.disabledReason ? `: ${picked.disabledReason}` : ''}. Choose another option.` }
+      }
+      return { value: picked.value }
+    })
+  }
   const color = useColor(output)
 
   let cursor = initialIndex
@@ -374,7 +425,7 @@ export async function multiSelect<T extends string>(
 
   const orderedResult = (): T[] => options.filter((o) => selected.has(o.value)).map((o) => o.value)
 
-  if (!isInteractiveTerminal(opts)) {
+  if (!hasInteractiveInput(opts)) {
     if (opts.requireTTY) {
       throw new CliError(
         'Interactive multi-select requires a TTY.',
@@ -384,10 +435,40 @@ export async function multiSelect<T extends string>(
     return orderedResult()
   }
 
-  const input = opts.input ?? (process.stdin as PromptReadable)
-  const output = opts.output ?? (process.stdout as PromptWritable)
-  const color = useColor(output)
+  const input = opts.input ?? process.stdin
+  const output = opts.output ?? process.stdout
   const minSelected = opts.minSelected ?? 0
+  const minimumError = `Select at least ${minSelected} item${minSelected === 1 ? '' : 's'}.`
+  if (!isInteractiveTerminal(opts)) {
+    output.write(`${message}\n`)
+    options.forEach((opt, index) => {
+      const marker = selected.has(opt.value) ? '[x]' : '[ ]'
+      const label = opt.locked ? `${opt.label} (${opt.lockedReason ?? 'always enabled'})` : opt.label
+      output.write(formatNumberedOption({ ...opt, label }, index, marker))
+    })
+    const question = 'Enter option numbers separated by commas or spaces, "none" to clear optional selections, or Enter to keep marked selections'
+    return numberedPrompt<T[]>(input, output, question, (answer) => {
+      if (!answer) {
+        return selected.size >= minSelected ? { value: orderedResult() } : { error: minimumError }
+      }
+      const values = new Set(options.filter((opt) => opt.locked).map((opt) => opt.value))
+      if (answer.toLowerCase() !== 'none') {
+        for (const item of answer.split(/[\s,]+/)) {
+          const index = Number(item) - 1
+          const opt = /^\d+$/.test(item) ? options[index] : undefined
+          if (!opt) return { error: `Enter numbers between 1 and ${options.length}.` }
+          if (opt.disabled && !opt.locked) {
+            return { error: `Option ${index + 1} is unavailable${opt.disabledReason ? `: ${opt.disabledReason}` : ''}. Choose another option.` }
+          }
+          values.add(opt.value)
+        }
+      }
+      return values.size >= minSelected
+        ? { value: options.filter((opt) => values.has(opt.value)).map((opt) => opt.value) }
+        : { error: minimumError }
+    })
+  }
+  const color = useColor(output)
 
   let cursor = Math.max(0, options.findIndex((o) => !o.disabled))
   let notice = ''
@@ -473,7 +554,7 @@ export async function multiSelect<T extends string>(
           render(false)
         } else if (action.type === 'enter') {
           if (selected.size < minSelected) {
-            notice = `Select at least ${minSelected} item${minSelected === 1 ? '' : 's'}.`
+            notice = minimumError
             render(false)
             continue
           }
@@ -554,7 +635,7 @@ export async function secretInput(
   message: string,
   opts: SecretInputOptions = {},
 ): Promise<string> {
-  if (!isInteractiveTerminal(opts)) {
+  if (!hasInteractiveInput(opts)) {
     if (opts.nonInteractiveFallback !== undefined) {
       const val = opts.nonInteractiveFallback.trim()
       const err = opts.validate?.(val)

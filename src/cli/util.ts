@@ -150,6 +150,59 @@ export function run(command: string, args: readonly string[], options: RunOption
   })
 }
 
+/** Run a terminal program without capturing its output or consuming its input in the parent. */
+export function runInteractive(
+  command: string,
+  args: readonly string[],
+  options: { env: NodeJS.ProcessEnv; timeoutMs?: number },
+): Promise<RunResult> {
+  return new Promise((resolve) => {
+    const fail = (stderr: string) => resolve({ code: 127, stdout: '', stderr, timedOut: false })
+    if (!process.stdin.isTTY) {
+      fail('Interactive command requires terminal input.')
+      return
+    }
+
+    let terminalFd: number | undefined
+    let child: ReturnType<typeof spawn>
+    try {
+      // Programs like gh check stdout as well as stdin before enabling prompts.
+      // If stdout is redirected, use a terminal for the child without changing the parent's stdout.
+      const stdout = process.stdout.isTTY ? 'inherit' : process.stderr.isTTY
+        ? process.stderr.fd
+        : (terminalFd = fs.openSync(process.platform === 'win32' ? 'CONOUT$' : '/dev/tty', 'w'))
+      const stderr = terminalFd ?? 'inherit'
+      child = spawn(command, [...args], { stdio: ['inherit', stdout, stderr], env: options.env })
+    } catch (error) {
+      fail(errorMessage(error))
+      return
+    } finally {
+      if (terminalFd !== undefined) fs.closeSync(terminalFd)
+    }
+
+    let timedOut = false
+    let forceKill: ReturnType<typeof setTimeout> | undefined
+    const timer = options.timeoutMs ? setTimeout(() => {
+      timedOut = true
+      // Give terminal programs (including runuser's PTY proxy) time to restore the TTY.
+      child.kill('SIGTERM')
+      forceKill = setTimeout(() => child.kill('SIGKILL'), 5_000)
+    }, options.timeoutMs) : undefined
+    const cleanup = () => {
+      clearTimeout(timer)
+      clearTimeout(forceKill)
+    }
+    child.once('error', (error) => {
+      cleanup()
+      fail(errorMessage(error))
+    })
+    child.once('close', (code) => {
+      cleanup()
+      resolve({ code: code ?? 1, stdout: '', stderr: '', timedOut })
+    })
+  })
+}
+
 const whichCache = new Map<string, string | null>()
 
 export interface WhichOptions {
@@ -462,7 +515,7 @@ export class Prompter {
     return promptSecretInput(question, { mask: '*' })
   }
 
-  /** Present an interactive arrow-key selection menu on the TTY and return the chosen value. */
+  /** Use arrow keys on a TTY output or a numbered menu when output is redirected. */
   async choose<T extends string>(
     question: string,
     choices: readonly PromptChoice<T>[],
@@ -475,7 +528,7 @@ export class Prompter {
     return promptSelect<T>(question, choices, { defaultValue, requireTTY: true })
   }
 
-  /** Present an interactive Space-toggle multi-select menu on the TTY. */
+  /** Use Space toggles on a TTY output or a numbered menu when output is redirected. */
   async multiSelect<T extends string>(
     question: string,
     choices: readonly MultiSelectOption<T>[],

@@ -61,6 +61,7 @@ import {
   runConnectGithubStep,
   runSelectRuntimeStep,
   runtimeEnvOverrides,
+  runtimeEnvRemoveKeys,
   type EnvironmentInspection,
   type SelectRuntimeStepResult,
 } from './setup-steps.js'
@@ -92,6 +93,7 @@ import {
   loadServerEnv,
   parsePort,
   resolveGithubToken,
+  trustedRootExecutable,
   validateAllowedRepos,
   validatePort,
   validatePublicUrl,
@@ -301,6 +303,8 @@ async function collectInteractive(
       fullAccess: initialFullAccess,
       existingEnvValues: priorEnv,
       explicitSandboxedFlag,
+      protectHome: values.installService && process.platform === 'linux',
+      useCurrentUser: isDarwin,
     })
     values.runtimeSelection = runtimeSelection
     if (runtimeSelection.switchedToFullAccess) {
@@ -706,6 +710,41 @@ export function validateLaunchAgentSetup(fullAccess: boolean | undefined, public
   }
 }
 
+/** Change the backend's OAuth/MCP origin, or restore the exact pre-change configuration. */
+export async function activateSetupOrigin(options: {
+  envFile: string
+  previousOrigin: string
+  nextOrigin: string
+  owner?: { uid?: number; gid?: number }
+  restartAndCheck: () => Promise<void>
+}): Promise<void> {
+  const { envFile, previousOrigin, nextOrigin, owner, restartAndCheck } = options
+  const priorText = readFileSyncOrNull(envFile)
+  if (priorText === null || parseEnvText(priorText).PUBLIC_BASE_URL !== previousOrigin) {
+    throw new CliError('The endpoint configuration changed since setup read it. No origin changes were made.')
+  }
+  const writeOptions = { mode: 0o600, ...owner }
+  const nextText = mergeEnvText(priorText, { PUBLIC_BASE_URL: nextOrigin }).text
+  const stamp = new Date().toISOString().replace(/[:.]/g, '')
+  const backup = `${envFile}.${stamp}.${crypto.randomBytes(4).toString('hex')}.before-endpoint-change.bak`
+  await fs.promises.writeFile(backup, priorText, { mode: 0o600, flag: 'wx' })
+  await writeManagedFile(envFile, nextText, writeOptions)
+  try {
+    await restartAndCheck()
+  } catch (error) {
+    const failure = error instanceof Error ? error.message : String(error)
+    try {
+      if (readFileSyncOrNull(envFile) !== nextText) throw new CliError('The environment file was changed concurrently.')
+      await writeManagedFile(envFile, priorText, writeOptions)
+      await restartAndCheck()
+    } catch (rollbackError) {
+      const detail = rollbackError instanceof Error ? rollbackError.message : String(rollbackError)
+      throw new CliError(`Could not activate the new origin: ${failure}. Rollback could not be confirmed: ${detail}. Backup: ${backup}`)
+    }
+    throw new CliError(`Could not activate the new origin: ${failure}. Restored the previous configuration and confirmed local health. Backup: ${backup}`)
+  }
+}
+
 async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupResult> {
   const flags = parsed.flags
   if (parsed.positional.length > 0) unknownPositionals('setup', parsed.positional)
@@ -772,11 +811,11 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
     existingEnvValues.EXEC_BACKEND === 'local' && existingEnvValues.ALLOW_UNSANDBOXED_EXEC === '1'
   if (isDarwin && installService) validateLaunchAgentSetup(values.fullAccess, publicUrl)
   const fullAccess = values.fullAccess ?? existingFullAccess
-  if (!fullAccess) validateSandboxedRuntimeConfig(existingEnvValues)
   const desired = desiredEnv(layout, { port, publicUrl, repos }, fullAccess, values.runtimeSelection, existingEnvValues)
-  const removeKeys = fullAccess ? [] : ['ALLOW_UNSANDBOXED_EXEC']
-  const previousDefault = (existingEnvValues.RUNTIME_PROVIDER ?? 'native').trim().toLowerCase()
-  if (values.runtimeSelection?.provider === 'native' && previousDefault !== 'native') removeKeys.push('RUNTIME_INSTALL_PATH')
+  const removeKeys = [
+    ...(fullAccess ? [] : ['ALLOW_UNSANDBOXED_EXEC']),
+    ...runtimeEnvRemoveKeys(values.runtimeSelection ?? null),
+  ]
   const merged = mergeEnvText(existingEnvText, desired, removeKeys)
   if (!fullAccess) validateSandboxedRuntimeConfig(parseEnvText(merged.text))
 
@@ -1136,25 +1175,47 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
               existingPublicUrl: activePublicUrl,
               isDarwin,
             })
-            const applied = await applyConfigureHttpsStep(newPlan, { output })
+            const applied = await applyConfigureHttpsStep(newPlan, {
+              output,
+              activateOrigin: async (nextOrigin) => {
+                if (nextOrigin === activePublicUrl) return
+                if (isDarwin) throw new CliError('Re-run setup to change the macOS LaunchAgent origin.')
+                const systemctl = trustedRootExecutable(['/usr/bin/systemctl', '/bin/systemctl'])
+                if (!systemctl) throw new CliError('A trusted systemctl is required to change the running service origin.')
+                await activateSetupOrigin({
+                  envFile: layout.envFile,
+                  previousOrigin: activePublicUrl,
+                  nextOrigin,
+                  owner: rootOwner,
+                  restartAndCheck: async () => {
+                    serviceStarted = false
+                    const restart = await run(systemctl, ['restart', `${layout.unitName}.service`], {
+                      timeoutMs: 60_000,
+                      env: { PATH: '/usr/sbin:/usr/bin:/sbin:/bin' },
+                    })
+                    if (restart.timedOut || restart.code !== 0) {
+                      throw new CliError(`systemctl restart failed: ${restart.timedOut ? 'timed out' : firstLine(restart.stderr) || `exit ${restart.code}`}`)
+                    }
+                    const health = await waitForHealth(env.port, { timeoutMs: 30_000, expectedVersion: layout.version })
+                    if (!health.ok || health.health?.execBackend !== (fullAccess ? 'local' : 'sandbox')) {
+                      throw new CliError(`The service did not become healthy in the expected isolation mode: ${health.lastError ?? 'unexpected health response'}.`)
+                    }
+                    serviceStarted = true
+                  },
+                })
+              },
+            })
             if (applied.status === 'failed') {
               output.warn(applied.error)
+              if (!serviceStarted) break
               continue
             }
-            if (applied.publicUrl !== activePublicUrl) {
-              activePublicUrl = applied.publicUrl
-              const updatedEnv = mergeEnvText(readFileSyncOrNull(layout.envFile), { PUBLIC_BASE_URL: activePublicUrl })
-              await writeManagedFile(layout.envFile, updatedEnv.text, { mode: 0o600, ...rootOwner })
-              if (installService && !isDarwin) {
-                const systemctl = which('systemctl')
-                if (systemctl) {
-                  await run(systemctl, ['restart', `${layout.unitName}.service`], { timeoutMs: 60_000 })
-                  await waitForHealth(env.port, { timeoutMs: 30_000 })
-                }
-              }
-            }
+            if (applied.publicUrl !== activePublicUrl || applied.applied || applied.snippetPath) changed.push('endpoint:updated')
+            activePublicUrl = applied.publicUrl
           }
-          endpointVerification = await verifyPublicEndpoint(activePublicUrl)
+          endpointVerification = isLoopbackHostname(new URL(activePublicUrl).hostname)
+            ? null
+            : await verifyPublicEndpoint(activePublicUrl)
         }
       } finally {
         retryPrompter.close()
@@ -1165,7 +1226,7 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
   const doctor = await runDoctor(layout, { serviceUser: SERVICE_USER })
   if (!output.json) renderDoctorReport(doctor, output)
   const result: SetupResult = {
-    ok: installService ? doctor.ok : true,
+    ok: installService ? serviceStarted && doctor.ok : true,
     changed: changed.length > 0 || client !== null || (geminiConnect !== null && geminiConnect.status !== 'reused'),
     serviceInstalled: installService,
     serviceStarted,
@@ -1219,7 +1280,7 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
     if (geminiConnect) {
       output.line('')
       renderConnectSummary(
-        { ...geminiConnect, mcpUrl },
+        { ...geminiConnect, mcpUrl, serviceHealthy: serviceStarted },
         output,
         { interactive: !nonInteractive && process.stdin.isTTY && process.stdout.isTTY },
       )

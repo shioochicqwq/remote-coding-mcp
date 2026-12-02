@@ -44,6 +44,7 @@ import {
   parseVersion,
   readFileSyncOrNull,
   run,
+  runInteractive,
   versionAtLeast,
   which,
   type Output,
@@ -464,35 +465,44 @@ export async function fetchAccessibleGithubRepos(
   }
 }
 
-/**
- * Run `gh auth login` strictly as the original login user (`SUDO_USER`), never as `root`.
- */
+/** Run `gh auth login` interactively as the current non-root user or the original sudo user. */
 export async function runGhAuthLoginAsUser(options: {
   sudoUser: string | null
   isRootFn?: () => boolean
+  lookupUserFn?: typeof lookupUser
   ghPath?: string | null
   runuserPath?: string | null
-  runFn?: typeof run
+  env?: NodeJS.ProcessEnv
+  runFn?: typeof runInteractive
 }): Promise<{ ok: boolean; reason?: string }> {
   const root = (options.isRootFn ?? isRoot)()
-  if (root && !options.sudoUser) {
+  const env = options.env ?? process.env
+  const sudoUser = detectSudoUser({ SUDO_USER: options.sudoUser ?? undefined }, () => root)
+  const account = sudoUser ? (options.lookupUserFn ?? lookupUser)(sudoUser) : null
+  if (root && (!account || account.uid <= 0)) {
     return {
       ok: false,
-      reason: 'Refusing to run "gh auth login" as root without SUDO_USER. Use a Personal Access Token or run "gh auth login" as your normal user.',
+      reason: 'Refusing to run "gh auth login" as root without a non-root SUDO_USER. Use a Personal Access Token or run "gh auth login" as your normal user.',
     }
   }
+  const systemPath = '/usr/local/bin:/usr/bin:/bin'
   const gh = options.ghPath !== undefined
     ? options.ghPath
     : root
       ? trustedRootExecutable(['/usr/bin/gh', '/bin/gh', '/usr/local/bin/gh'])
-      : which('gh') ?? which('/usr/bin/gh') ?? which('/usr/local/bin/gh')
+      : which('gh', { env }) ?? which('/usr/bin/gh') ?? which('/usr/local/bin/gh')
   if (!gh) {
     return { ok: false, reason: 'GitHub CLI (gh) executable not found.' }
   }
 
+  // Do not pass tokens, prompt/loader settings, or arbitrary environment variables to gh/runuser.
+  const childEnv: NodeJS.ProcessEnv = { PATH: root ? systemPath : (env.PATH ?? systemPath) }
+  for (const key of ['TERM', 'COLORTERM', 'NO_COLOR', 'LANG', 'LC_ALL', 'LC_CTYPE']) {
+    if (env[key] !== undefined) childEnv[key] = env[key]
+  }
   let command = gh
   let args = ['auth', 'login']
-  if (root && options.sudoUser) {
+  if (sudoUser) {
     const runuser = options.runuserPath !== undefined
       ? options.runuserPath
       : trustedRootExecutable(['/usr/sbin/runuser', '/sbin/runuser'])
@@ -500,10 +510,16 @@ export async function runGhAuthLoginAsUser(options: {
       return { ok: false, reason: 'runuser is not available to execute "gh auth login" as the login user.' }
     }
     command = runuser
-    args = ['-u', options.sudoUser, '--', gh, 'auth', 'login']
+    // Let runuser set the account's HOME, and isolate the unprivileged process from the root TTY.
+    args = ['--pty', '-u', sudoUser, '--', gh, 'auth', 'login']
+  } else {
+    for (const key of ['HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_RUNTIME_DIR', 'GH_CONFIG_DIR', 'GH_HOST', 'APPDATA', 'LOCALAPPDATA', 'USERPROFILE', 'SystemRoot', 'DISPLAY', 'WAYLAND_DISPLAY', 'DBUS_SESSION_BUS_ADDRESS']) {
+      if (env[key]) childEnv[key] = env[key]
+    }
   }
 
-  const res = await (options.runFn ?? run)(command, args, { timeoutMs: 300_000 })
+  const res = await (options.runFn ?? runInteractive)(command, args, { timeoutMs: 300_000, env: childEnv })
+  if (res.timedOut) return { ok: false, reason: 'gh auth login timed out; retry or log in from your normal user account.' }
   if (res.code !== 0) {
     return { ok: false, reason: res.stderr.trim() || `gh auth login exited with code ${res.code}` }
   }
@@ -519,9 +535,7 @@ export interface ConnectGithubStepResult {
 
 export async function runConnectGithubStep(options: {
   layout: Layout
-  prompter: Pick<Prompter, 'ask' | 'askSecret' | 'askYesNo' | 'choose'> & {
-    multiSelect?: Prompter['multiSelect']
-  }
+  prompter: Pick<Prompter, 'ask' | 'askSecret' | 'askYesNo' | 'choose'> & Partial<Pick<Prompter, 'close' | 'multiSelect'>>
   output: Output
   existingRepos?: string
   explicitTokenFile?: string
@@ -675,6 +689,8 @@ export async function runConnectGithubStep(options: {
             output.line('You can run "gh auth login" manually or choose Personal Access Token.')
             continue
           }
+          // Stop readline before handing the terminal to gh so it cannot consume input or keep it raw.
+          prompter.close?.()
           const loginRes = await runGhLogin({ sudoUser: targetUser, isRootFn: options.isRootFn })
           if (!loginRes.ok) {
             output.warn(`GitHub CLI login failed: ${loginRes.reason ?? 'unknown error'}`)
@@ -734,8 +750,11 @@ export async function runConnectGithubStep(options: {
   if (prompter.multiSelect) {
     const fetched = await fetchRepos(token)
     while (!repos) {
-      type RepoSelectionMode = 'select-repos' | 'manual' | 'all'
+      type RepoSelectionMode = 'keep' | 'select-repos' | 'manual' | 'all'
       const modeChoices: PromptChoice<RepoSelectionMode>[] = []
+      if (options.existingRepos?.trim()) {
+        modeChoices.push({ value: 'keep', label: 'Keep the current repository scope', detail: options.existingRepos })
+      }
       if (fetched.ok && fetched.repos.length > 0) {
         modeChoices.push({
           value: 'select-repos',
@@ -755,8 +774,8 @@ export async function runConnectGithubStep(options: {
       })
 
       const defaultMode: RepoSelectionMode =
-        options.existingRepos?.trim() === '*'
-          ? 'all'
+        options.existingRepos?.trim()
+          ? 'keep'
           : fetched.ok && fetched.repos.length > 0
             ? 'select-repos'
             : 'manual'
@@ -767,12 +786,21 @@ export async function runConnectGithubStep(options: {
         defaultMode,
       )
 
-      if (mode === 'all') {
+      if (mode === 'keep') {
+        try {
+          repos = validateAllowedRepos(options.existingRepos ?? '')
+        } catch (error) {
+          output.warn(error instanceof CliError ? error.message : String(error))
+        }
+      } else if (mode === 'all') {
         repos = ['*']
       } else if (mode === 'select-repos') {
-        const repoOptions: MultiSelectOption<string>[] = fetched.repos.map((name) => ({
+        // GitHub discovery is bounded, so not seeing an existing entry is not a reason to remove it.
+        const discovered = new Set(fetched.repos)
+        const repoOptions: MultiSelectOption<string>[] = [...new Set([...existingRepoSet, ...discovered])].map((name) => ({
           value: name,
           label: name,
+          detail: discovered.has(name) ? undefined : 'already allowed; not in the fetched results',
           checked: existingRepoSet.has(name),
         }))
         const pickedRepos = await prompter.multiSelect('Select allowed repositories:', repoOptions, {
@@ -979,6 +1007,8 @@ export interface SelectRuntimeStepResult {
   enabledProviders: RuntimeProviderId[]
   fullAccess: boolean
   switchedToFullAccess: boolean
+  /** Checklist selection is authoritative; a single-choice caller only switches the default. */
+  replaceEnabledProviders?: boolean
 }
 
 export async function runSelectRuntimeStep(options: {
@@ -994,6 +1024,8 @@ export async function runSelectRuntimeStep(options: {
   probes?: readonly RuntimeProbe[]
   inspectPath?: typeof inspectRuntimeInstallPath
   checkServiceUserAccessFn?: typeof checkServiceUserAccess
+  protectHome?: boolean
+  useCurrentUser?: boolean
 }): Promise<SelectRuntimeStepResult> {
   const { prompter, output } = options
   const existingValues = options.existingEnvValues ?? {}
@@ -1014,15 +1046,42 @@ export async function runSelectRuntimeStep(options: {
     fullAccess: options.fullAccess,
   })
 
-  // Check service-user permissions on detected external harnesses when real discovery or explicit checker is used.
+  // Probe with the identity and mount restrictions used by the intended service.
   const shouldCheckPerms = options.checkServiceUserAccessFn !== undefined || options.probes === undefined
-  const checkAccess = options.checkServiceUserAccessFn ?? checkServiceUserAccess
+  const checkAccess = (id: Exclude<RuntimeProviderId, 'native'>, target: string) =>
+    (options.checkServiceUserAccessFn ?? checkServiceUserAccess)(target, {
+      protectHome: options.protectHome ?? process.platform === 'linux',
+      useCurrentUser: options.useCurrentUser ?? process.platform === 'darwin',
+      executable: id !== 'pi' && !/\.[cm]?js$/.test(target),
+    })
+  const existingEnabled = new Set(resolveEnabledRuntimeProviders(existingValues))
+  const hasPriorRuntimeConfig = Object.keys(existingValues).length > 0
   if (shouldCheckPerms) {
     for (const choice of evaluated) {
       if (choice.id !== 'native' && choice.probe.available && choice.installPath) {
-        choice.serviceUserAccess = await checkAccess(choice.installPath)
+        choice.serviceUserAccess = await checkAccess(choice.id, choice.installPath)
       }
     }
+  }
+
+  const resolveAccessiblePath = async (choice: RuntimeChoice & { id: Exclude<RuntimeProviderId, 'native'> }): Promise<string | null> => {
+    if (choice.probe.available && choice.installPath && choice.serviceUserAccess?.accessible !== false) return choice.installPath
+    output.line(`Provide a service-accessible ${choice.label} installation. ${RUNTIME_INSTALL_GUIDANCE[choice.id]}`)
+    // Returning to the checklist, rather than silently skipping, prevents an accidental disable on reruns.
+    const manualPath = await prompter.ask(`Absolute path to ${choice.label} SDK/binary (leave empty to return to runtime selection)`, '')
+    if (!manualPath) return null
+    if (!path.isAbsolute(manualPath) || !inspectPath(choice.id, manualPath)) {
+      output.warn(`${choice.label} installation not found at "${manualPath}".`)
+      return null
+    }
+    if (shouldCheckPerms) {
+      const access = await checkAccess(choice.id, manualPath)
+      if (!access.accessible) {
+        output.warn(`${choice.label} permission check failed: ${access.reason}`)
+        return null
+      }
+    }
+    return manualPath
   }
 
   // Multi-select wizard flow when prompter.multiSelect is available.
@@ -1066,7 +1125,8 @@ export async function runSelectRuntimeStep(options: {
           value: c.id,
           label: c.label.padEnd(8),
           detail: statusDetail,
-          checked: c.probe.available && permOk,
+          // Preserve explicitly enabled entries on reruns; do not silently enable new discoveries.
+          checked: hasPriorRuntimeConfig ? existingEnabled.has(c.id) : c.probe.available && permOk,
         }
       })
 
@@ -1085,6 +1145,7 @@ export async function runSelectRuntimeStep(options: {
           mode: 'compatible',
           installPath: null,
           enabledProviders: ['native'],
+          replaceEnabledProviders: true,
           fullAccess: options.fullAccess,
           switchedToFullAccess: false,
         }
@@ -1125,20 +1186,10 @@ export async function runSelectRuntimeStep(options: {
 
       for (const id of externalIds) {
         const choice = evaluated.find((c) => c.id === id)!
-        let resolvedPath = choice.installPath
-        if (!choice.probe.available || !resolvedPath) {
-          output.line(`${choice.label} was not automatically detected. Install with: ${RUNTIME_INSTALL_GUIDANCE[id]}`)
-          const manualPath = await prompter.ask(
-            `Absolute path to ${choice.label} SDK/binary (leave empty to skip ${choice.label})`,
-            '',
-          )
-          if (!manualPath) continue
-          if (!path.isAbsolute(manualPath) || !inspectPath(id, manualPath)) {
-            output.warn(`${choice.label} installation not found at "${manualPath}".`)
-            retrySelection = true
-            break
-          }
-          resolvedPath = manualPath
+        const resolvedPath = await resolveAccessiblePath({ ...choice, id })
+        if (!resolvedPath) {
+          retrySelection = true
+          break
         }
         const matrix = evaluateRuntimeMatrix({
           runtimeProvider: id,
@@ -1167,6 +1218,7 @@ export async function runSelectRuntimeStep(options: {
           mode: 'compatible',
           installPath: null,
           enabledProviders: ['native'],
+          replaceEnabledProviders: true,
           fullAccess: options.fullAccess,
           switchedToFullAccess: false,
         }
@@ -1195,6 +1247,7 @@ export async function runSelectRuntimeStep(options: {
         installPath: defaultPath,
         installPaths: resolvedPaths,
         enabledProviders,
+        replaceEnabledProviders: true,
         fullAccess: currentFullAccess,
         switchedToFullAccess,
       }
@@ -1256,22 +1309,8 @@ export async function runSelectRuntimeStep(options: {
     const currentFullAccess = options.fullAccess || switchedToFullAccess
     const currentExecBackend = switchedToFullAccess ? 'local' : options.execBackend
 
-    // Resolve install path if not auto-detected.
-    let resolvedPath = picked.installPath
-    if (!picked.probe.available || !resolvedPath) {
-      output.line(`${picked.label} was not automatically detected.`)
-      const manualPath = await prompter.ask(`Absolute path to ${picked.label} SDK/binary (leave empty to pick another runtime)`, '')
-      if (!manualPath) continue
-      if (!path.isAbsolute(manualPath)) {
-        output.warn(`Path must be absolute, got "${manualPath}".`)
-        continue
-      }
-      if (!inspectPath(picked.id, manualPath)) {
-        output.warn(`${picked.label} installation not found at "${manualPath}".`)
-        continue
-      }
-      resolvedPath = manualPath
-    }
+    const resolvedPath = await resolveAccessiblePath({ ...picked, id: picked.id })
+    if (!resolvedPath) continue
 
     // Final matrix check before accepting
     const finalMatrix = evaluateRuntimeMatrix({
@@ -1300,7 +1339,23 @@ export async function runSelectRuntimeStep(options: {
   }
 }
 
-/** Change the default without dropping providers that existing workspaces may use. */
+function selectedRuntimeProviders(selection: SelectRuntimeStepResult): Set<RuntimeProviderId> {
+  return new Set(['native', selection.provider, ...selection.enabledProviders])
+}
+
+/** Remove paths that would implicitly re-enable an unchecked provider. */
+export function runtimeEnvRemoveKeys(selection: SelectRuntimeStepResult | null): string[] {
+  if (!selection) return []
+  const enabled = selectedRuntimeProviders(selection)
+  return [
+    ...(selection.provider === 'native' ? ['RUNTIME_INSTALL_PATH'] : []),
+    ...(selection.replaceEnabledProviders
+      ? (['pi', 'codex', 'dsh'] as const).filter((id) => !enabled.has(id)).map((id) => PROVIDER_PATH_ENV_KEY[id]!)
+      : []),
+  ]
+}
+
+/** Apply the wizard checklist, or switch only the default for single-choice callers. */
 export function runtimeEnvOverrides(
   selection: SelectRuntimeStepResult | null,
   priorEnv: Record<string, string> = {},
@@ -1313,11 +1368,13 @@ export function runtimeEnvOverrides(
     overrides.RUNTIME_PROVIDER = selection.provider
     overrides.RUNTIME_TOOL_MODE = selection.mode
   }
-  if (selection.provider !== 'native' || enabled.some((id) => id !== 'native')) {
-    overrides.ENABLED_RUNTIME_PROVIDERS = [...new Set(['native', ...enabled, ...selection.enabledProviders])].join(',')
+  const selected = selectedRuntimeProviders(selection)
+  const targetEnabled = selection.replaceEnabledProviders ? selected : new Set(['native' as const, ...enabled, ...selected])
+  if (targetEnabled.size > 1 || enabled.some((id) => id !== 'native') || priorEnv.ENABLED_RUNTIME_PROVIDERS !== undefined) {
+    overrides.ENABLED_RUNTIME_PROVIDERS = [...targetEnabled].join(',')
   }
   const oldDefault = enabled.find((id) => id === previousDefault)
-  if (oldDefault && oldDefault !== 'native' && oldDefault !== selection.provider) {
+  if (oldDefault && oldDefault !== 'native' && oldDefault !== selection.provider && targetEnabled.has(oldDefault)) {
     const key = PROVIDER_PATH_ENV_KEY[oldDefault]!
     // Save a legacy path before changing the default it was associated with.
     if (!priorEnv[key]?.trim() && priorEnv.RUNTIME_INSTALL_PATH?.trim()) overrides[key] = priorEnv.RUNTIME_INSTALL_PATH.trim()

@@ -25,7 +25,7 @@ On a Linux (`x86_64` / `arm64`, `systemd`) host, run one command and let the int
 curl -fsSL https://raw.githubusercontent.com/shioochicqwq/remote-coding-mcp/main/scripts/install.sh | sudo bash
 ```
 
-The installer verifies the release archive's SHA-256 checksum and launches a continuous **6-step interactive wizard** in the same terminal:
+The installer verifies the release archive's SHA-256 checksum and runs the wizard shipped in that archive. Current stable `v0.3.0` still ships the earlier wizard; this **6-step flow** applies to source builds and later releases that include it:
 
 1. **Dependencies & environment** — Checks Git, ripgrep, `bubblewrap`, Node.js ≥ `20.19.0`, and loopback port availability, offering package installation when needed.
 2. **GitHub auth & repository access** — Reuses existing `gh` authentication or accepts a hidden token input, then scopes `ALLOWED_REPOS`.

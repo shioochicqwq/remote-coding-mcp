@@ -12,6 +12,7 @@ import {
   discoverGithubCredentials,
   runSelectRuntimeStep,
   runtimeEnvOverrides,
+  runtimeEnvRemoveKeys,
   verifyGithubToken,
   type GithubAuthMethod,
 } from './setup-steps.js'
@@ -321,8 +322,7 @@ export async function applyConfigSection(
     })
 
     const updates = runtimeEnvOverrides(selection, env.values)
-    const priorProvider = (env.values.RUNTIME_PROVIDER ?? 'native').trim().toLowerCase()
-    const removeKeys = selection.provider === 'native' && priorProvider !== 'native' ? ['RUNTIME_INSTALL_PATH'] : []
+    const removeKeys = runtimeEnvRemoveKeys(selection)
     if (selection.switchedToFullAccess) {
       updates.EXEC_BACKEND = 'local'
       updates.ALLOW_UNSANDBOXED_EXEC = '1'

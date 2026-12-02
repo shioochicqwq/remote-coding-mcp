@@ -632,7 +632,12 @@ function caddyCommandEnvironment(): NodeJS.ProcessEnv {
   return env
 }
 
-async function applyCaddy(action: Extract<HttpsAction, { kind: 'caddy-auto' }>, selection: HttpsSelection, output: Output): Promise<ConfigureHttpsStepResult> {
+async function applyCaddy(
+  action: Extract<HttpsAction, { kind: 'caddy-auto' }>,
+  selection: HttpsSelection,
+  output: Output,
+  activateOrigin?: (publicUrl: string) => Promise<void>,
+): Promise<ConfigureHttpsStepResult> {
   const { target, caddyfile, caddy, systemctl, runuser, runFn, text } = action
   const fail = (error: string): ConfigureHttpsStepResult => ({ ...selection, status: 'failed', applied: false, snippetPath: null, error })
   const runCommand = async (command: string, args: readonly string[], label: string): Promise<void> => {
@@ -675,6 +680,8 @@ async function applyCaddy(action: Extract<HttpsAction, { kind: 'caddy-auto' }>, 
     await validate()
     reloadAttempted = true
     await reload()
+    // If the backend cannot activate the new origin, revert the proxy edit too.
+    await activateOrigin?.(selection.publicUrl)
   } catch (error) {
     const failure = errorMessage(error)
     try {
@@ -701,9 +708,17 @@ async function applyCaddy(action: Extract<HttpsAction, { kind: 'caddy-auto' }>, 
 }
 
 /** Execute the confirmed plan. Collection alone never writes a config or runs proxy commands. */
-export async function applyConfigureHttpsStep(plan: ConfigureHttpsPlan, { output }: { output: Output }): Promise<ConfigureHttpsStepResult> {
+export async function applyConfigureHttpsStep(
+  plan: ConfigureHttpsPlan,
+  { output, activateOrigin }: { output: Output; activateOrigin?: (publicUrl: string) => Promise<void> },
+): Promise<ConfigureHttpsStepResult> {
   const { action, ...selection } = plan
-  if (action.kind === 'caddy-auto') return applyCaddy(action, selection, output)
+  if (action.kind === 'caddy-auto') return applyCaddy(action, selection, output, activateOrigin)
+  try {
+    await activateOrigin?.(selection.publicUrl)
+  } catch (error) {
+    return { ...selection, status: 'failed', applied: false, snippetPath: null, error: errorMessage(error) }
+  }
 
   let snippetPath: string | null = null
   if (action.kind === 'caddy-manual') {
@@ -765,8 +780,17 @@ export async function runConfigureHttpsStep(options: ConfigureHttpsStepOptions):
     }
   }
 
+  let existingOrigin: string | undefined
+  try {
+    if (options.existingPublicUrl) existingOrigin = validatePublicUrl(options.existingPublicUrl)
+  } catch {
+    // An invalid previous value is not a suitable default for the prompt.
+  }
   if (isDarwin) {
-    const publicUrl = await askOrigin('Local loopback origin', `http://127.0.0.1:${port}`, true)
+    const defaultOrigin = existingOrigin && isLoopbackHostname(new URL(existingOrigin).hostname)
+      ? existingOrigin
+      : `http://127.0.0.1:${port}`
+    const publicUrl = await askOrigin('Local loopback origin', defaultOrigin, true)
     output.line(`  ✓ Selected endpoint origin: ${publicUrl}`)
     return {
       method: 'existing', publicUrl, domain: null, notes: ['macOS LaunchAgent uses a loopback origin.'],
@@ -775,13 +799,12 @@ export async function runConfigureHttpsStep(options: ConfigureHttpsStepOptions):
   }
 
   // Domain-first HTTPS setup: ask for the public domain first, check DNS, detect existing proxies.
-  const defaultDomain = existingHost(options.existingPublicUrl)
   let domain: string
   let publicUrl: string
   while (true) {
-    const raw = await prompter.ask('Public domain (e.g. mcp.example.com)', defaultDomain)
+    const raw = await prompter.ask('Public domain or origin (e.g. mcp.example.com)', existingOrigin)
     try {
-      const trimmed = raw.trim()
+      const trimmed = raw.trim() || existingOrigin || ''
       // Allow operator to paste a full https:// origin or a bare domain
       if (/^https?:\/\//i.test(trimmed)) {
         publicUrl = validatePublicUrl(trimmed)
@@ -799,14 +822,21 @@ export async function runConfigureHttpsStep(options: ConfigureHttpsStepOptions):
     }
   }
 
-  // Auto-check DNS resolution (non-fatal if not propagated yet)
-  if (!isLoopbackHostname(domain)) {
-    const dnsCheck = await checkDnsResolution(domain, { dnsLookupFn: options.dnsLookupFn })
-    if (dnsCheck.resolved) {
-      output.line(`  ✓ DNS record found (${dnsCheck.addresses.slice(0, 2).join(', ')})`)
-    } else {
-      output.line(`  ! No DNS record found for ${domain} yet (${dnsCheck.error ?? 'not resolved'})`)
+  const endpoint = new URL(publicUrl)
+  if (isLoopbackHostname(domain)) {
+    output.line(`  ✓ Selected local endpoint origin: ${publicUrl}`)
+    return {
+      method: 'existing', publicUrl, domain: null, notes: [],
+      action: { kind: 'instructions', lines: [] },
     }
+  }
+
+  // Auto-check DNS resolution (non-fatal if not propagated yet).
+  const dnsCheck = await checkDnsResolution(domain, { dnsLookupFn: options.dnsLookupFn })
+  if (dnsCheck.resolved) {
+    output.line(`  ✓ DNS record found (${dnsCheck.addresses.slice(0, 2).join(', ')})`)
+  } else {
+    output.line(`  ! No DNS record found for ${domain} yet (${dnsCheck.error ?? 'not resolved'})`)
   }
 
   // Detect existing reverse proxies and recommend the best fit
@@ -822,7 +852,8 @@ export async function runConfigureHttpsStep(options: ConfigureHttpsStepOptions):
     output.line(`  ✓ Existing Cloudflare Tunnel (cloudflared) detected (${cloudflared})`)
   }
 
-  const recommendedMethod: HttpsSetupMethod = caddy ? 'caddy' : cloudflared ? 'cloudflared' : 'caddy'
+  // A generated Cloudflare Tunnel route serves the normal HTTPS port, not a custom one.
+  const recommendedMethod: HttpsSetupMethod = endpoint.port ? 'existing' : caddy ? 'caddy' : cloudflared ? 'cloudflared' : 'caddy'
   const choices: PromptChoice<HttpsSetupMethod>[] = [
     {
       value: 'caddy',
@@ -837,13 +868,17 @@ export async function runConfigureHttpsStep(options: ConfigureHttpsStepOptions):
     { value: 'existing', label: 'Use another existing reverse proxy', detail: 'nginx / Traefik / load balancer' },
     { value: 'manual', label: 'Configure manually later', detail: 'save URL and set up proxy later' },
   ]
-  const method = await prompter.choose<HttpsSetupMethod>('How should HTTPS be served for this domain?', choices, recommendedMethod)
+  const method = await prompter.choose<HttpsSetupMethod>(
+    'How should HTTPS be served for this domain?',
+    endpoint.port ? choices.filter((choice) => choice.value !== 'cloudflared') : choices,
+    recommendedMethod,
+  )
 
   if (method === 'caddy' || method === 'cloudflared') {
     let action: HttpsAction
     let notes: string[]
     if (method === 'caddy') {
-      const text = renderCaddyConfig(domain, port)
+      const text = renderCaddyConfig(endpoint.host, port)
       if (!caddy) output.line(`  ! No ${privileged ? 'trusted system' : 'PATH'} Caddy executable found. ${formatInstallHint('caddy')}`)
       const target = caddyImportDir ? path.join(caddyImportDir, CADDY_SNIPPET) : null
       const runuser = findRunuser()

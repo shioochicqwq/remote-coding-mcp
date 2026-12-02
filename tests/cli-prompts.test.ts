@@ -107,6 +107,77 @@ test('multiSelect supports space toggle, locked items that cannot be unchecked, 
   assert.equal(tty.getRawMode(), false)
 })
 
+test('TTY input with redirected output uses numbered single-select and rejects unavailable choices', async () => {
+  const tty = createMockTty()
+  tty.output.isTTY = false
+  const picked = select('Pick a runtime', [
+    { value: 'native', label: 'Native', disabled: true, disabledReason: 'not installed' },
+    { value: 'pi', label: 'Pi' },
+    { value: 'codex', label: 'Codex' },
+  ], { input: tty.input, output: tty.output, defaultValue: 'native', requireTTY: true })
+  setImmediate(() => {
+    tty.input.write('1\n')
+    setImmediate(() => tty.input.write('Codex\n'))
+  })
+
+  assert.equal(await picked, 'codex')
+  assert.match(tty.getOutput(), /1\. Native.*not installed/)
+  assert.match(tty.getOutput(), /Select an option \[2\]/)
+  assert.match(tty.getOutput(), /Option 1 is unavailable/)
+  assert.doesNotMatch(tty.getOutput(), /\x1b/)
+  assert.deepEqual(tty.rawTransitions, [])
+})
+
+test('redirected-output multi-select preserves defaults, locked choices, validation and option order', async () => {
+  const tty = createMockTty()
+  tty.output.isTTY = false
+  const choices = [
+    { value: 'native', label: 'Native', locked: true },
+    { value: 'pi', label: 'Pi', checked: true },
+    { value: 'missing', label: 'Missing', disabled: true, disabledReason: 'not installed' },
+    { value: 'codex', label: 'Codex' },
+    { value: 'dsh', label: 'DSH' },
+  ]
+  const opts = { input: tty.input, output: tty.output, defaultValues: ['codex', 'missing'], minSelected: 2, requireTTY: true }
+  const defaults = multiSelect('Select runtimes', choices, opts)
+  tty.sendKeys('\n')
+  assert.deepEqual(await defaults, ['native', 'pi', 'codex'])
+
+  const changed = multiSelect('Select runtimes', choices, opts)
+  setImmediate(() => {
+    tty.input.write('none\n')
+    setImmediate(() => {
+      tty.input.write('3,4\n')
+      setImmediate(() => tty.input.write('5, 4 5\n'))
+    })
+  })
+  assert.deepEqual(await changed, ['native', 'codex', 'dsh'])
+  assert.match(tty.getOutput(), /\[x\] 1\. Native \(always enabled\)/)
+  assert.match(tty.getOutput(), /Select at least 2 items/)
+  assert.match(tty.getOutput(), /Option 3 is unavailable/)
+  assert.doesNotMatch(tty.getOutput(), /\x1b/)
+  assert.deepEqual(tty.rawTransitions, [])
+})
+
+test('redirected-output numbered selection cancels when terminal input closes', async () => {
+  const tty = createMockTty()
+  tty.output.isTTY = false
+  const result = select('Select', [{ value: 'x', label: 'X' }], { input: tty.input, output: tty.output })
+  tty.input.end()
+  await assert.rejects(result, /Cancelled\./)
+})
+
+test('redirected-output secret input still masks the answer', async () => {
+  const tty = createMockTty()
+  tty.output.isTTY = false
+  const result = secretInput('Token', { input: tty.input, output: tty.output })
+  tty.sendKeys('fake-credential\r')
+  assert.equal(await result, 'fake-credential')
+  assert.match(tty.getOutput(), /Token: \*+/)
+  assert.doesNotMatch(tty.getOutput(), /fake-credential|\x1b/)
+  assert.deepEqual(tty.rawTransitions, [true, false])
+})
+
 test('secretInput masks characters without echoing plaintext and supports backspace + validation', async () => {
   const tty = createMockTty(true)
   const secret = 'ghp_superSecret123'

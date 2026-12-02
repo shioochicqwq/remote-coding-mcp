@@ -73,9 +73,12 @@ export async function checkServiceUserAccess(
     runFn?: typeof run
     runuserPath?: string | null
     lookupUserFn?: typeof lookupUser
+    protectHome?: boolean
+    executable?: boolean
+    useCurrentUser?: boolean
   } = {},
 ): Promise<ServiceUserAccessCheck> {
-  const serviceUser = options.serviceUser ?? SERVICE_USER
+  const serviceUser = options.serviceUser ?? (options.useCurrentUser ? 'current user' : SERVICE_USER)
   const root = (options.isRootFn ?? isRoot)()
   if (!path.isAbsolute(targetPath)) {
     return { accessible: false, reason: `Path is not absolute: ${targetPath}`, checkedAsUser: null }
@@ -91,18 +94,51 @@ export async function checkServiceUserAccess(
     }
   }
 
-  // If running as root and service user exists, verify with `runuser -u <serviceUser> -- test -r <path>`
+  // systemd's ProtectHome masks these directories even if Unix mode bits permit access.
+  // Check symlink targets as well as the path the service will open.
+  let resolved: string
+  try {
+    resolved = fs.realpathSync(normalized)
+  } catch {
+    return { accessible: false, reason: `Cannot resolve ${normalized}.`, checkedAsUser: serviceUser }
+  }
+  if (options.protectHome && [normalized, resolved].some((candidate) =>
+    ['/home', '/root', '/run/user'].some((dir) => candidate === dir || candidate.startsWith(`${dir}/`)),
+  )) {
+    return {
+      accessible: false,
+      reason: `The systemd unit's ProtectHome hides ${normalized}. Use a service-accessible path outside home directories.`,
+      checkedAsUser: serviceUser,
+    }
+  }
+
+  // Use the service identity when available; do not execute the discovered harness itself.
+  let stat: fs.Stats
+  try {
+    stat = fs.statSync(resolved)
+  } catch {
+    return { accessible: false, reason: `Cannot inspect ${normalized}.`, checkedAsUser: serviceUser }
+  }
+  const needsExecute = options.executable || stat.isDirectory()
+  if (options.useCurrentUser) {
+    try {
+      fs.accessSync(normalized, fs.constants.R_OK | (needsExecute ? fs.constants.X_OK : 0))
+      return { accessible: true, reason: null, checkedAsUser: serviceUser }
+    } catch {
+      return { accessible: false, reason: `The current user cannot access ${normalized}.`, checkedAsUser: serviceUser }
+    }
+  }
   const userRecord = (options.lookupUserFn ?? lookupUser)(serviceUser)
   if (root && userRecord && userRecord.uid !== 0) {
     const runuser = options.runuserPath !== undefined
       ? options.runuserPath
       : trustedRootExecutable(['/usr/sbin/runuser', '/sbin/runuser'])
     if (runuser) {
-      const res = await (options.runFn ?? run)(runuser, ['-u', serviceUser, '--', 'test', '-r', normalized], {
+      const testAccess = (flag: '-r' | '-x') => (options.runFn ?? run)(runuser, ['-u', serviceUser, '--', 'test', flag, normalized], {
         timeoutMs: 5_000,
         env: { PATH: '/usr/sbin:/usr/bin:/sbin:/bin' },
       })
-      if (res.code !== 0) {
+      if ((await testAccess('-r')).code !== 0 || (needsExecute && (await testAccess('-x')).code !== 0)) {
         return {
           accessible: false,
           reason: `Service user "${serviceUser}" cannot read/traverse ${normalized} (check directory permissions).`,
@@ -115,29 +151,30 @@ export async function checkServiceUserAccess(
 
   // Static permission inspection fallback (checks world-readable/traversable bits along the path)
   try {
-    const stat = fs.statSync(normalized)
     if (process.platform !== 'win32') {
       const worldRead = (stat.mode & 0o004) !== 0
       const worldExec = (stat.mode & 0o001) !== 0
-      if (!worldRead || (stat.isDirectory() && !worldExec)) {
+      if (!worldRead || (needsExecute && !worldExec)) {
         return {
           accessible: false,
           reason: `${normalized} is not world-readable/accessible for service user "${serviceUser}" (mode ${(stat.mode & 0o777).toString(8)}).`,
           checkedAsUser: serviceUser,
         }
       }
-      // Check parent directories for world-traverse (o+x)
-      let dir = path.dirname(normalized)
-      while (dir !== path.dirname(dir)) {
-        const dstat = fs.statSync(dir)
-        if ((dstat.mode & 0o001) === 0) {
-          return {
-            accessible: false,
-            reason: `Parent directory ${dir} is not traversable by service user "${serviceUser}" (mode ${(dstat.mode & 0o777).toString(8)}).`,
-            checkedAsUser: serviceUser,
+      // The service needs traversal on both the supplied path and any symlink target.
+      for (const candidate of new Set([normalized, resolved])) {
+        let dir = path.dirname(candidate)
+        while (dir !== path.dirname(dir)) {
+          const dstat = fs.statSync(dir)
+          if ((dstat.mode & 0o001) === 0) {
+            return {
+              accessible: false,
+              reason: `Parent directory ${dir} is not traversable by service user "${serviceUser}" (mode ${(dstat.mode & 0o777).toString(8)}).`,
+              checkedAsUser: serviceUser,
+            }
           }
+          dir = path.dirname(dir)
         }
-        dir = path.dirname(dir)
       }
     }
     return { accessible: true, reason: null, checkedAsUser: serviceUser }
