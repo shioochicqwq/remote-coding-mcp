@@ -1,6 +1,7 @@
 import crypto from 'node:crypto'
 import fs from 'node:fs/promises'
 import path from 'node:path'
+import { assertWindowsPrivatePaths } from '../platform/windows-acl.js'
 
 export const CLIENT_ID = /^rcm_[a-f0-9]{24}$/
 const CLIENT_HASH = /^[A-Za-z0-9_-]{43}$/
@@ -40,19 +41,21 @@ function validName(name: string): boolean {
 const fileFor = (dir: string, id: string) => path.join(dir, `${id}.json`)
 
 export async function listManualClients(dir: string): Promise<ManualClient[]> {
-  if (process.platform === 'win32') throw new Error('OAuth client registry requires verified filesystem permissions; use WSL2 on Windows.')
+  const windows = process.platform === 'win32'
+  if (windows) assertWindowsPrivatePaths([dir])
   const directory = await fs.lstat(dir)
-  if (!directory.isDirectory() || (directory.mode & 0o027) !== 0) {
+  if (!directory.isDirectory() || (!windows && (directory.mode & 0o027) !== 0)) {
     throw new Error('Unsafe OAuth client registry permissions')
   }
   const entries = (await fs.readdir(dir)).filter(name => CLIENT_ID.test(name.slice(0, -5)) && name.endsWith('.json'))
   if (entries.length > CLIENT_LIMIT) throw new Error('OAuth client registry is full')
+  if (windows && entries.length) assertWindowsPrivatePaths(entries.map(name => path.join(dir, name)))
   const results: ManualClient[] = []
   for (const name of entries.sort()) {
     const filename = path.join(dir, name)
     try {
       const stat = await fs.lstat(filename)
-      if (!stat.isFile() || stat.uid !== directory.uid || (stat.mode & 0o027) !== 0 || stat.size > 16_384) {
+      if (!stat.isFile() || (!windows && (stat.uid !== directory.uid || (stat.mode & 0o027) !== 0)) || (windows && stat.nlink !== 1) || stat.size > 16_384) {
         throw new Error('Unsafe OAuth client registry file')
       }
       const data = JSON.parse(await fs.readFile(filename, 'utf8')) as ManualClient
@@ -80,7 +83,8 @@ export async function createManualClient(dir: string, name: string, uri: string,
   const registry = await fs.realpath(dir)
   if (location === registry || location.startsWith(`${registry}${path.sep}`)) throw new Error('Never store the secret inside the client registry')
   const outputDir = await fs.stat(location)
-  if (outputDir.uid !== process.getuid?.() || (outputDir.mode & 0o077) !== 0) {
+  if (process.platform === 'win32') assertWindowsPrivatePaths([location])
+  else if (outputDir.uid !== process.getuid?.() || (outputDir.mode & 0o077) !== 0) {
     throw new Error('Use a private credential output directory owned by the operator')
   }
   if ((await listManualClients(registry)).length >= CLIENT_LIMIT) throw new Error('OAuth client registry is full')
@@ -95,7 +99,8 @@ export async function createManualClient(dir: string, name: string, uri: string,
   const temp = path.join(registry, `.${clientId}.tmp`)
   try {
     await fs.writeFile(temp, JSON.stringify(record) + '\n', { mode: 0o640, flag: 'wx' })
-    await fs.chmod(temp, 0o640)
+    if (process.platform === 'win32') assertWindowsPrivatePaths([temp, output])
+    else await fs.chmod(temp, 0o640)
     await fs.link(temp, fileFor(registry, clientId))
   } catch (err) {
     await fs.unlink(output).catch(() => {})
@@ -137,7 +142,8 @@ export async function rotateManualClient(dir: string, id: string, uri: string, o
       throw new Error('Never store the secret inside the client registry')
     }
     const outputDir = await fs.lstat(location)
-    if (!outputDir.isDirectory() || outputDir.uid !== process.getuid?.() || (outputDir.mode & 0o077) !== 0) {
+    if (process.platform === 'win32') assertWindowsPrivatePaths([location])
+    if (!outputDir.isDirectory() || (process.platform !== 'win32' && (outputDir.uid !== process.getuid?.() || (outputDir.mode & 0o077) !== 0))) {
       throw new Error('Use a private credential output directory owned by the operator')
     }
     const destination = path.join(location, path.basename(output))
@@ -156,7 +162,7 @@ export async function rotateManualClient(dir: string, id: string, uri: string, o
       const credentials = await fs.open(destination, 'wx', 0o600)
       ownsOutput = true
       try {
-        await credentials.chmod(0o600)
+        if (process.platform !== 'win32') await credentials.chmod(0o600)
         await credentials.writeFile(JSON.stringify({ name: prior.clientName, redirect_uri: uri, client_id: id, client_secret: secret }, null, 2) + '\n')
         await credentials.sync()
       } finally {
@@ -166,15 +172,16 @@ export async function rotateManualClient(dir: string, id: string, uri: string, o
       ownsStage = true
       try {
         const stat = await stage.stat()
-        if (stat.uid !== registryFileStat.uid || stat.gid !== registryFileStat.gid) {
+        if (process.platform !== 'win32' && (stat.uid !== registryFileStat.uid || stat.gid !== registryFileStat.gid)) {
           await stage.chown(registryFileStat.uid, registryFileStat.gid)
         }
-        await stage.chmod(registryFileStat.mode & 0o777)
+        if (process.platform !== 'win32') await stage.chmod(registryFileStat.mode & 0o777)
         await stage.writeFile(JSON.stringify(record) + '\n')
         await stage.sync()
       } finally {
         await stage.close()
       }
+      if (process.platform === 'win32') assertWindowsPrivatePaths([temp, destination])
       await fs.rename(temp, registryFile)
     } catch (err) {
       if (ownsOutput) await fs.unlink(destination).catch(() => {})

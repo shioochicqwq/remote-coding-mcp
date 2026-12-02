@@ -1,6 +1,7 @@
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
+import { assertWindowsPrivatePaths, ensureWindowsPrivateDirectory } from '../platform/windows-acl.js'
 import {
   CLIENT_ID,
   createManualClient,
@@ -175,10 +176,11 @@ export async function findClientSecret(
   }
   for (const candidate of candidates) {
     try {
+      if (process.platform === 'win32') assertWindowsPrivatePaths([candidate])
       const fd = fs.openSync(candidate, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
       try {
         const st = fs.fstatSync(fd)
-        if (!st.isFile() || st.uid !== currentUid() || (st.mode & 0o777) !== 0o600 || st.size > 16_384) continue
+        if (!st.isFile() || (process.platform === 'win32' ? st.nlink !== 1 : st.uid !== currentUid() || (st.mode & 0o777) !== 0o600) || st.size > 16_384) continue
         const buffer = Buffer.alloc(16_385)
         const bytes = fs.readSync(fd, buffer)
         if (bytes > 16_384) continue
@@ -200,10 +202,11 @@ export async function findClientSecret(
 /** Safely read `client_secret` from an owner-only 0600 credential JSON file (never logs it). */
 export function readClientSecretValue(secretFile: string, expectedClientId?: string): string | null {
   try {
+    if (process.platform === 'win32') assertWindowsPrivatePaths([secretFile])
     const fd = fs.openSync(secretFile, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
     try {
       const st = fs.fstatSync(fd)
-      if (!st.isFile() || st.uid !== currentUid() || (st.mode & 0o777) !== 0o600 || st.size > 16_384) return null
+      if (!st.isFile() || (process.platform === 'win32' ? st.nlink !== 1 : st.uid !== currentUid() || (st.mode & 0o777) !== 0o600) || st.size > 16_384) return null
       const buffer = Buffer.alloc(16_385)
       const bytes = fs.readSync(fd, buffer)
       if (bytes > 16_384) return null
@@ -231,6 +234,7 @@ export function validateClientName(name: string): string {
 
 function privateOutputDirectory(layout: Layout, target: string): void {
   const directory = path.dirname(target)
+  if (process.platform === 'win32') { ensureWindowsPrivateDirectory(directory); return }
   if (!statOrNull(directory)) {
     if (!isRoot() && (isSystemPath(directory) || isSystemPath(layout.etc))) {
       throw new CliError(`Cannot create ${directory} without root.`, 'Re-run with sudo.')
@@ -295,7 +299,7 @@ export async function createClient(options: {
   if (typeof record.client_id !== 'string' || typeof record.client_secret !== 'string') {
     throw new CliError(`The credential file ${outputFile} is malformed; revoke any partially created client.`)
   }
-  fs.chmodSync(outputFile, 0o600)
+  if (process.platform !== 'win32') fs.chmodSync(outputFile, 0o600)
   return {
     clientId: record.client_id,
     clientName: typeof record.name === 'string' ? record.name : name,

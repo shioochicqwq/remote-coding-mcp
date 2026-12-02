@@ -509,6 +509,7 @@ export interface ConfigureHttpsStepOptions {
   output: Output
   existingPublicUrl?: string
   isDarwin?: boolean
+  allowPublicMacos?: boolean
   caddyfilePath?: string
   runFn?: typeof run
   whichFn?: (cmd: string) => string | null
@@ -808,6 +809,14 @@ export async function runConfigureHttpsStep(options: ConfigureHttpsStepOptions):
     return {
       method: 'existing', publicUrl, domain: null, notes: ['Termux uses a manually managed HTTPS proxy or tunnel.'],
       action: { kind: 'instructions', lines: [`Forward to http://127.0.0.1:${port}; do not expose the HTTP listener directly.`] },
+    }
+  }
+  if (isDarwin && options.allowPublicMacos) {
+    const publicUrl = await askOrigin('Fixed HTTPS origin (configure your own TLS proxy/tunnel)', existingOrigin ?? `http://127.0.0.1:${port}`)
+    return {
+      method: 'existing', publicUrl, domain: null,
+      notes: ['macOS uses a manually managed fixed origin. Full access is not a sandbox.'],
+      action: { kind: 'instructions', lines: [`Forward to http://127.0.0.1:${port}; never expose the HTTP listener directly.`] },
     }
   }
   if (isDarwin) {

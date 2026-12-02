@@ -34,6 +34,10 @@ export interface ServerConfig {
   allowProtectedBranchPush: boolean
   execBackend: ExecBackend
   allowUnsandboxedExec: boolean
+  /** Explicit operator opt-in to public HTTPS for the unsandboxed macOS LaunchAgent. */
+  allowPublicMacos?: boolean
+  /** Explicit native Windows single-user OAuth; actual ACLs checked before serving. */
+  allowWindowsOAuth?: boolean
   deploymentProfile: 'development' | 'preview' | 'isolated'
   workspaceDir: string
   podmanImage: string
@@ -95,7 +99,17 @@ export function assertSafeStartup(config: ServerConfig, platform: NodeJS.Platfor
     throw new Error('Native Termux requires EXEC_BACKEND=local and explicit ALLOW_UNSANDBOXED_EXEC=1; no supported kernel sandbox is available.')
   }
   if (platform === 'win32' && (config.deploymentProfile !== 'development' || config.authMode === 'oauth21')) {
-    throw new Error('Native Windows is an experimental development target with bearer or no authentication. Use WSL2 for OAuth and service profiles.')
+    if (!config.allowWindowsOAuth || config.deploymentProfile !== 'isolated' || config.authMode !== 'oauth21' ||
+        config.execBackend !== 'local' || !config.allowUnsandboxedExec || !config.oauthClientRegistry ||
+        config.runtimeProvider !== 'native' || config.enabledRuntimeProviders.some(id => id !== 'native') || config.modelBrokerSocket) {
+      throw new Error('Native Windows is an experimental development target unless opting in to the single-user native OAuth profile (ALLOW_WINDOWS_OAUTH=1); use WSL2 for sandbox isolation.')
+    }
+    const dirs = [config.dataDir, config.workspaceDir, config.oauthClientRegistry]
+    const normalized = dirs.map(dir => path.win32.normalize(dir).toLowerCase())
+    if (dirs.some(dir => !/^[A-Za-z]:\\/.test(dir) || path.win32.normalize(dir) !== dir || dir === path.win32.parse(dir).root) ||
+        normalized.some((dir, i) => normalized.some((other, j) => i !== j && (dir === other || other.startsWith(dir + '\\'))))) {
+      throw new Error('Windows OAuth requires separate canonical local-drive directories.')
+    }
   }
   if (config.modelBrokerSocket) assertModelBrokerSocketPath(config.modelBrokerSocket)
   const containerBindAllowed = platform === 'linux' && parseBoolEnv('ALLOW_CONTAINER_BIND', false) &&
@@ -111,7 +125,10 @@ export function assertSafeStartup(config: ServerConfig, platform: NodeJS.Platfor
     throw new Error('PUBLIC_BASE_URL must be a canonical HTTPS origin (or HTTP loopback for local use).')
   }
   if (platform === 'darwin' && !isLoopbackHost(publicUrl.hostname)) {
-    throw new Error('Native macOS is local only; PUBLIC_BASE_URL must use loopback.')
+    if (!config.allowPublicMacos || config.deploymentProfile !== 'isolated' || config.authMode !== 'oauth21' ||
+        config.execBackend !== 'local' || !config.allowUnsandboxedExec || !config.oauthClientRegistry) {
+      throw new Error('Native macOS is local only unless explicitly opting in to public HTTPS with a manual OAuth registry and full access (ALLOW_PUBLIC_MACOS=1).')
+    }
   }
   if (config.deploymentProfile === 'development') {
     if (!isLoopbackHost(publicUrl.hostname)) throw new Error('Development mode is local only.')
@@ -152,7 +169,14 @@ export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig 
   const port = parseIntEnv('PORT', 3100, 1)
   const authority = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host
   const publicBaseUrl = (process.env.PUBLIC_BASE_URL ?? `http://${authority}:${port}`).replace(/\/+$/, '')
-  const dataDir = path.resolve(process.env.DATA_DIR ?? (process.platform === 'android' ? path.join(os.homedir(), '.local', 'share', 'remote-coding-mcp', 'var', 'control') : '/var/lib/remote-coding-mcp'))
+  const defaultDataDir = process.platform === 'win32'
+    ? path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'remote-coding-mcp', 'var', 'control')
+    : process.platform === 'darwin'
+      ? path.join(os.homedir(), 'Library', 'Application Support', 'remote-coding-mcp', 'var', 'control')
+      : process.platform === 'android'
+        ? path.join(os.homedir(), '.local', 'share', 'remote-coding-mcp', 'var', 'control')
+        : '/var/lib/remote-coding-mcp'
+  const dataDir = path.resolve(process.env.DATA_DIR ?? defaultDataDir)
   const allowedRepos = (process.env.ALLOWED_REPOS ?? '')
     .split(',')
     .map((s) => s.trim())
@@ -234,6 +258,8 @@ export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig 
     allowProtectedBranchPush: parseBoolEnv('ALLOW_PROTECTED_BRANCH_PUSH', false),
     execBackend,
     allowUnsandboxedExec: parseBoolEnv('ALLOW_UNSANDBOXED_EXEC', false),
+    allowPublicMacos: parseBoolEnv('ALLOW_PUBLIC_MACOS', false),
+    allowWindowsOAuth: parseBoolEnv('ALLOW_WINDOWS_OAUTH', false),
     deploymentProfile: profile,
     workspaceDir,
     podmanImage: process.env.PODMAN_IMAGE ?? 'docker.io/library/node:22-bookworm',

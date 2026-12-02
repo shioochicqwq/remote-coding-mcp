@@ -100,6 +100,9 @@ export async function runServiceAction(action: ServiceAction, argv: readonly str
     )
     return 0
   }
+  if (process.platform === 'win32' || process.platform === 'android') {
+    throw new CliError('Foreground mode does not install a system service.', 'Run rcm serve to start; press Ctrl+C in its terminal to stop. Restart by running it again.')
+  }
   requireServiceRoot(layout, action)
   const systemctl = await requireSystemctl()
   const result = await run(systemctl, [action, `${layout.unitName}.service`], { timeoutMs: 60_000 })
@@ -207,21 +210,22 @@ export async function runStatus(argv: readonly string[]): Promise<number> {
   const installed = installedVersion(layout)
   const isDarwin = process.platform === 'darwin'
   const ldStatus = isDarwin ? await getLaunchdStatus(LAUNCHD_LABEL) : null
-  const show = isDarwin ? null : await systemctlShow(layout.unitName)
+  const foreground = process.platform === 'win32' || process.platform === 'android'
+  const show = isDarwin || foreground ? null : await systemctlShow(layout.unitName)
   const health = await fetchHealth(env.port)
   const storage = [storageUsage('data', env.dataDir), storageUsage('workspaces', env.workspaceDir)]
   const unitInstalled = isDarwin ? Boolean(ldStatus?.installed) : Boolean(show?.ok && show.fields.LoadState !== 'not-found')
-  const active = isDarwin
+  const active = foreground ? (health.health?.ok && health.health.service === 'remote-coding-mcp' ? 'active' : 'unknown') : isDarwin
     ? (ldStatus?.running ? 'active' : (ldStatus?.state ?? 'unknown'))
     : (show?.ok ? show.fields.ActiveState ?? 'unknown' : 'unknown')
-  const sub = isDarwin
+  const sub = foreground ? 'foreground' : isDarwin
     ? (ldStatus?.state ?? 'unknown')
     : (show?.ok ? show.fields.SubState ?? 'unknown' : 'unknown')
-  const enabled = isDarwin
+  const enabled = foreground ? 'not-applicable' : isDarwin
     ? (ldStatus?.loaded ? 'loaded' : 'unloaded')
     : (show?.ok ? show.fields.UnitFileState ?? 'unknown' : 'unknown')
-  const running = isDarwin ? Boolean(ldStatus?.running) : Boolean(show?.ok && isServiceRunning(show.fields))
-  const unitName = isDarwin ? LAUNCHD_LABEL : layout.unitName
+  const running = foreground ? Boolean(health.health?.ok && health.health.service === 'remote-coding-mcp') : isDarwin ? Boolean(ldStatus?.running) : Boolean(show?.ok && isServiceRunning(show.fields))
+  const unitName = foreground ? 'foreground' : isDarwin ? LAUNCHD_LABEL : layout.unitName
   const unitPid = isDarwin ? (ldStatus?.pid !== null && ldStatus?.pid !== undefined ? String(ldStatus.pid) : null) : (show?.fields.MainPID ?? null)
   const healthReportsFullAccess = health.status === 200 && health.health?.execBackend === 'local'
   const fullAccess = health.status === 200 && health.health ? healthReportsFullAccess : isFullAccess(env)
@@ -268,7 +272,9 @@ export async function runStatus(argv: readonly string[]): Promise<number> {
     return 0
   }
 
-  const serviceLine = !unitInstalled
+  const serviceLine = foreground
+    ? (running ? 'Local RCM health responds (foreground mode)' : 'Not confirmed running (run "rcm serve")')
+    : !unitInstalled
     ? `Not installed (run "${isDarwin ? 'rcm setup --full-access' : 'sudo rcm setup'}")`
     : running && health.status === 200
       ? `Running (Verified locally on ${env.host}:${env.port}${summary.unit.pid ? `, pid ${summary.unit.pid}` : ''})`
@@ -339,6 +345,10 @@ export async function runLogs(argv: readonly string[]): Promise<number> {
     const text = readLaunchdLogs(env.dataDir, lines)
     if (text) output.line(text)
     else output.line(`No launchd log entries found under ${env.dataDir}/logs.`)
+    return 0
+  }
+  if (process.platform === 'win32' || process.platform === 'android') {
+    output.line('Foreground mode: service output is in the terminal running rcm serve; no system journal.')
     return 0
   }
   const journalctl = which('journalctl')

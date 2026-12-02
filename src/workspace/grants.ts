@@ -2,6 +2,7 @@ import crypto from 'node:crypto'
 import { constants } from 'node:fs'
 import fs from 'node:fs/promises'
 import path from 'node:path'
+import { assertWindowsPrivatePaths } from '../platform/windows-acl.js'
 import { CLIENT_ID, listManualClients } from '../auth/client-registry.js'
 import type { WorkspaceRecord } from './store.js'
 
@@ -21,7 +22,8 @@ function validIds(workspace: WorkspaceIdentity, clientId: string): workspace is 
 
 async function checkedRegistry(registryDir: string) {
   const stat = await fs.lstat(registryDir)
-  if (!stat.isDirectory() || (stat.mode & 0o027) !== 0) throw new Error('Unsafe OAuth client registry permissions.')
+  if (process.platform === 'win32') assertWindowsPrivatePaths([registryDir])
+  if (!stat.isDirectory() || (process.platform !== 'win32' && (stat.mode & 0o027) !== 0)) throw new Error('Unsafe OAuth client registry permissions.')
   return stat
 }
 
@@ -33,10 +35,15 @@ export async function hasWorkspaceGrant(registryDir: string, workspace: Workspac
   if (!validIds(workspace, clientId)) return false
   try {
     const registry = await checkedRegistry(registryDir)
-    const handle = await fs.open(grantPath(registryDir, workspace.id, clientId), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+    const target = grantPath(registryDir, workspace.id, clientId)
+    if (process.platform === 'win32') {
+      await fs.lstat(target)
+      assertWindowsPrivatePaths([target])
+    }
+    const handle = await fs.open(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
     try {
       const stat = await handle.stat()
-      if (!stat.isFile() || stat.uid !== registry.uid || stat.gid !== registry.gid || (stat.mode & 0o027) !== 0 || stat.size > 256) return false
+      if (!stat.isFile() || (process.platform === 'win32' ? stat.nlink !== 1 : stat.uid !== registry.uid || stat.gid !== registry.gid || (stat.mode & 0o027) !== 0) || stat.size > 256) return false
       const raw = await handle.readFile('utf8')
       return raw === `${workspace.principal}\n`
     } finally {
@@ -51,7 +58,7 @@ export async function hasWorkspaceGrant(registryDir: string, workspace: Workspac
 export async function setWorkspaceGrant(registryDir: string, workspace: WorkspaceIdentity, clientId: string, grant: boolean): Promise<boolean> {
   if (!validIds(workspace, clientId)) throw new Error('A manual OAuth-owned workspace and a different client ID are required.')
   const registry = await checkedRegistry(registryDir)
-  if (registry.uid !== process.getuid?.()) throw new Error('Workspace grants must be managed by the OAuth registry owner.')
+  if (process.platform !== 'win32' && registry.uid !== process.getuid?.()) throw new Error('Workspace grants must be managed by the OAuth registry owner.')
   const target = grantPath(registryDir, workspace.id, clientId)
   if (!grant) {
     try {
@@ -71,8 +78,11 @@ export async function setWorkspaceGrant(registryDir: string, workspace: Workspac
   try {
     await handle.writeFile(`${workspace.principal}\n`)
     const stat = await handle.stat()
-    if (stat.gid !== registry.gid) await handle.chown(registry.uid, registry.gid)
-    await handle.chmod(0o640)
+    if (process.platform === 'win32') assertWindowsPrivatePaths([temporary])
+    else {
+      if (stat.gid !== registry.gid) await handle.chown(registry.uid, registry.gid)
+      await handle.chmod(0o640)
+    }
     try {
       await fs.link(temporary, target)
       return true
