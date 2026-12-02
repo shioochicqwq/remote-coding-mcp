@@ -165,7 +165,7 @@ stage_sources() {
     done < <(git -C "$ROOT" ls-files -z --cached --others --exclude-standard)
   else
     log "not a git checkout; staging the build inputs only"
-    for path in package.json package-lock.json tsconfig.json tsconfig.web.json scripts src tests web; do
+    for path in package.json package-lock.json tsconfig.json src tests; do
       [[ -e "$ROOT/$path" ]] || die "missing build input: $path"
       mkdir -p "$SRC/$(dirname "$path")"
       cp -a "$ROOT/$path" "$SRC/$path"
@@ -205,9 +205,6 @@ build_tree
 
 [[ -f "$PKG/dist/src/index.js" ]] || die "build did not produce dist/src/index.js"
 [[ -f "$PKG/dist/src/cli/index.js" ]] || die "build did not produce dist/src/cli/index.js"
-[[ -f "$PKG/dist/web/index.html" ]] || die "build did not produce dist/web/index.html"
-[[ -f "$PKG/dist/web/styles.css" ]] || die "build did not produce dist/web/styles.css"
-[[ -f "$PKG/dist/web/assets/app.js" ]] || die "build did not produce dist/web/assets/app.js"
 [[ -f "$ROOT/bin/rcm.mjs" ]] || die "bin/rcm.mjs is missing from the checkout"
 
 SERVICE_VERSION="$(
@@ -308,9 +305,6 @@ ARCHIVE_LIST="$WORK/archive-list"
 tar -tzf "$OUT_DIR/$ARTIFACT" > "$ARCHIVE_LIST"
 grep -qx './bin/rcm.mjs' "$ARCHIVE_LIST" || die "packaged archive is missing ./bin/rcm.mjs"
 grep -qx './dist/src/cli/index.js' "$ARCHIVE_LIST" || die "packaged archive is missing ./dist/src/cli/index.js"
-grep -qx './dist/web/index.html' "$ARCHIVE_LIST" || die "packaged archive is missing ./dist/web/index.html"
-grep -qx './dist/web/styles.css' "$ARCHIVE_LIST" || die "packaged archive is missing ./dist/web/styles.css"
-grep -qx './dist/web/assets/app.js' "$ARCHIVE_LIST" || die "packaged archive is missing ./dist/web/assets/app.js"
 grep -qx './MANIFEST' "$ARCHIVE_LIST" || die "packaged archive is missing ./MANIFEST"
 
 CHECK_DIR="$WORK/verify"
