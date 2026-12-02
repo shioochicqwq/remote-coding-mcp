@@ -138,6 +138,11 @@
 - 运行时清单的取消勾选会移除使运行时隐式启用的路径，自动及手动路径均检查服务身份可访问性；不以管理员身份启动外部 harness。
 - HTTPS 向导保留已有 origin（含非默认端口）；在更换运行中服务的 origin 前备份配置，重启和健康检查必须通过，失败回滚后重新验健康。保留交互终端显示 Gemini 接入凭证及既有 Caddy 确认行为。本轮不发布、不部署。
 
+## 2026-12-02 — v0.5.0：Termux 实验支持与全访问受控依赖
+
+- 纳入 PR #18 的 Termux/Android 源码安装路径、前台 `rcm serve`、平台探测与文档，以及 PR #21 的 full-access 依赖代理。
+- 版本升到 `0.5.0` 供部署时以自报版本确认切换。主机级临时设置（GitHub token 权限、`DEPENDENCY_ALLOW_HOSTS`）只写入 `/etc/remote-coding-mcp/isolated.env` 与凭证文件，不进仓库。
+
 ## 2026-12-02 — 全访问后端的受控依赖安装
 
 - `exec(network="dependencies")` 不再要求 bubblewrap 后端：完整访问模式复用同一代理、白名单、限额与套接字清理，改由宿主进程绑定回环 TCP 桥并把 `HTTP(S)_PROXY`/`npm_config_*` 注入作业环境。
