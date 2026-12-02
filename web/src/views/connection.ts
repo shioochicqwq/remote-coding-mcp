@@ -40,10 +40,10 @@ function isConfigured(status: StatusDto): boolean {
 
 function renderStatusReadout(status: StatusDto): HTMLElement {
   const milestones = status.milestones
-  const histBadge = milestones.isHistorical ? badge('Historical', 'warn') : null
 
-  const milestoneCell = (label: string, timestamp: string | null) => {
+  const milestoneCell = (label: string, timestamp: string | null, freshFlag?: boolean) => {
     const achieved = Boolean(timestamp)
+    const isHist = achieved && (freshFlag === undefined ? milestones.isHistorical : !freshFlag)
     return el(
       'div',
       { className: 'status-cell' },
@@ -51,8 +51,8 @@ function renderStatusReadout(status: StatusDto): HTMLElement {
       el(
         'div',
         { className: 'status-value' },
-        badge(achieved ? 'Observed' : 'Not yet', achieved ? (milestones.isHistorical ? 'warn' : 'info') : 'neutral'),
-        achieved && histBadge ? badge('Historical', 'warn') : null,
+        badge(achieved ? 'Observed' : 'Not yet', achieved ? (isHist ? 'warn' : 'info') : 'neutral'),
+        isHist ? badge('Historical', 'warn') : null,
       ),
       el('div', { className: 'status-meta' }, achieved ? formatTimestamp(timestamp) : 'Waiting for client'),
     )
@@ -99,9 +99,9 @@ function renderStatusReadout(status: StatusDto): HTMLElement {
       el('div', { className: 'status-value' }, badge(reachableText, reachableTone)),
       el('div', { className: 'status-meta' }, status.endpoint.url ? 'HTTPS endpoint' : 'No public endpoint'),
     ),
-    milestoneCell('OAuth Authorized', milestones.oauthAuthorizedAt),
-    milestoneCell('MCP Initialized', milestones.mcpInitializedAt),
-    milestoneCell('Tools Listed', milestones.toolsListedAt),
+    milestoneCell('OAuth Authorized', milestones.oauthAuthorizedAt, milestones.oauthAuthorizedFresh),
+    milestoneCell('MCP Initialized', milestones.mcpInitializedAt, milestones.mcpInitializedFresh),
+    milestoneCell('Tools Listed', milestones.toolsListedAt, milestones.toolsListedFresh),
   )
 }
 

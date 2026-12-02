@@ -87,12 +87,12 @@ export function createFixtureUiAdapter(options: FixtureAdapterOptions = {}): UiB
     mode: 'fixture',
 
     async getCapabilities(): Promise<CapabilitiesDto> {
-      const supportsNativeOAuth = platform !== 'win32'
+      const supportsNativeOAuth = ['linux', 'darwin', 'android', 'win32'].includes(platform)
       const platformNotices = [
         'Fixture demo mode is active: all host side effects are disabled and simulated in memory.',
       ]
-      if (!supportsNativeOAuth) {
-        platformNotices.push('Windows native OAuth is blocked until Windows ACL permission checks are implemented.')
+      if (platform === 'win32') {
+        platformNotices.push('Native Windows Quick Connect is experimental, runs without a kernel sandbox (Full Access), and requires explicit Windows experimental opt-in. Use WSL2 for sandboxed mode.')
       }
       return {
         mode: 'fixture',
@@ -318,6 +318,12 @@ export function createFixtureUiAdapter(options: FixtureAdapterOptions = {}): UiB
         return {
           status: 400,
           body: { error: 'Explicit consent for unsandboxed full-access execution is required (consentUnsandboxed: true).', code: 'consent_required' },
+        }
+      }
+      if (plan.requiredConsents.consentExperimentalWindows && !req.consentExperimentalWindows) {
+        return {
+          status: 400,
+          body: { error: 'Explicit consent for experimental native Windows Quick Connect is required (consentExperimentalWindows: true).', code: 'consent_required' },
         }
       }
       if (plan.rebind.requiresExplicitRebind && !req.confirmRebind) {

@@ -144,6 +144,10 @@ export function mountApp(root: HTMLElement): void {
           void actions.loadClients()
         }
       },
+      onTelemetry: () => {
+        void actions.refreshStatus()
+        void actions.loadClients()
+      },
     })
   }
 
@@ -341,6 +345,7 @@ export function mountApp(root: HTMLElement): void {
           planLoading: false,
           consentPublicAccess: false,
           consentUnsandboxed: false,
+          consentExperimentalWindows: false,
           confirmRebind: false,
         })
         return true
@@ -359,6 +364,7 @@ export function mountApp(root: HTMLElement): void {
           ...buildPlanRequest(store),
           consentPublicAccess: wizard.consentPublicAccess,
           consentUnsandboxed: wizard.consentUnsandboxed,
+          consentExperimentalWindows: wizard.consentExperimentalWindows,
           confirmRebind: wizard.confirmRebind,
         }
         const res = await api.startConnection(req)

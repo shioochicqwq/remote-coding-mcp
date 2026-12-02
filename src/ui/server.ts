@@ -3,6 +3,7 @@ import http, { type IncomingMessage, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import path from 'node:path'
 import type { Layout } from '../cli/layout.js'
+import type { QuickSessionHooks } from '../cli/quick-controller.js'
 import { createRealUiAdapter, type UiBackendAdapter } from './adapters.js'
 import { createFixtureUiAdapter } from './fixtures.js'
 import { OperationTracker } from './operations.js'
@@ -120,6 +121,8 @@ export interface StartUiServerOptions {
   sessionTtlMs?: number
   bootstrapToken?: string
   sseHeartbeatMs?: number
+  sessionHooks?: QuickSessionHooks
+  quickBaseDir?: string
 }
 
 export interface RunningUiServer {
@@ -134,7 +137,14 @@ export interface RunningUiServer {
 
 export async function startUiServer(options: StartUiServerOptions): Promise<RunningUiServer> {
   const mode: UiMode = options.adapter?.mode ?? options.mode ?? 'real'
-  const adapter = options.adapter ?? (mode === 'fixture' ? createFixtureUiAdapter() : createRealUiAdapter(options.layout))
+  const adapter =
+    options.adapter ??
+    (mode === 'fixture'
+      ? createFixtureUiAdapter()
+      : createRealUiAdapter(options.layout, {
+          sessionHooks: options.sessionHooks,
+          quickBaseDir: options.quickBaseDir,
+        }))
   const security = new UiSecurityManager({
     sessionTtlMs: options.sessionTtlMs,
     bootstrapToken: options.bootstrapToken,
@@ -159,6 +169,11 @@ export async function startUiServer(options: StartUiServerOptions): Promise<Runn
   const unsubscribeTracker = tracker.subscribe((operation) => {
     broadcastSse('operation', { mode, operation })
   })
+  const unsubscribeAdapter = adapter.subscribeEvents
+    ? adapter.subscribeEvents((eventName, data) => {
+        broadcastSse(eventName, data)
+      })
+    : () => {}
 
   const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     if (closing) {
@@ -372,7 +387,9 @@ export async function startUiServer(options: StartUiServerOptions): Promise<Runn
       const cancelMatch = /^\/api\/v1\/operations\/([^/]+)\/cancel$/.exec(pathname)
       if (cancelMatch) {
         const opId = decodeURIComponent(cancelMatch[1]!)
-        const cancelled = tracker.cancel(opId)
+        const cancelled = adapter.cancelOperation
+          ? await adapter.cancelOperation(opId, tracker)
+          : tracker.cancel(opId)
         if (!cancelled) {
           sendJson(res, 404, { error: 'Operation not found.' })
           return
@@ -424,7 +441,9 @@ export async function startUiServer(options: StartUiServerOptions): Promise<Runn
     if (closing) return
     closing = true
     unsubscribeTracker()
+    unsubscribeAdapter()
     tracker.cancelAll()
+    await adapter.close?.()
     for (const client of sseClients) {
       if (!client.writableEnded) client.end()
     }

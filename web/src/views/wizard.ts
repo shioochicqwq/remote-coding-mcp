@@ -498,12 +498,14 @@ function renderStep4PrepareStart(state: AppState, actions: AppActions): HTMLElem
   const opRunning = op?.status === 'running'
   const opSucceeded = op?.status === 'succeeded' && op.kind === 'connection.start'
 
-  const needsUnsandboxedConsent = plan?.securityMode === 'full-access'
+  const needsUnsandboxedConsent = Boolean(plan?.requiredConsents?.consentUnsandboxed ?? plan?.securityMode === 'full-access')
+  const needsWindowsConsent = Boolean(plan?.requiredConsents?.consentExperimentalWindows)
   const needsRebindConsent = Boolean(plan?.rebind.requiresExplicitRebind)
   const canStart =
     Boolean(plan?.valid) &&
     wiz.consentPublicAccess &&
     (!needsUnsandboxedConsent || wiz.consentUnsandboxed) &&
+    (!needsWindowsConsent || wiz.consentExperimentalWindows) &&
     (!needsRebindConsent || wiz.confirmRebind) &&
     !wiz.starting &&
     !opRunning
@@ -600,6 +602,23 @@ function renderStep4PrepareStart(state: AppState, actions: AppActions): HTMLElem
                   null,
                   el('div', { className: 'form-label' }, 'I accept unsandboxed Full Access execution on this host'),
                   el('div', { className: 'form-hint' }, 'Workspace commands will execute without bubblewrap isolation.'),
+                ),
+              )
+            : null,
+          needsWindowsConsent
+            ? el(
+                'label',
+                { className: 'checkbox-row' },
+                el('input', {
+                  type: 'checkbox',
+                  checked: wiz.consentExperimentalWindows,
+                  onChange: (e) => actions.updateWizard({ consentExperimentalWindows: (e.target as HTMLInputElement).checked }),
+                }),
+                el(
+                  'div',
+                  null,
+                  el('div', { className: 'form-label' }, 'I accept experimental native Windows Quick Connect'),
+                  el('div', { className: 'form-hint' }, 'Runs without kernel isolation using Windows ACL checks; use WSL2 for sandboxed mode.'),
                 ),
               )
             : null,
@@ -866,8 +885,21 @@ function renderStep5PairClient(state: AppState, actions: AppActions): HTMLElemen
             el(
               'div',
               { className: 'status-value' },
-              badge(status.milestones.oauthAuthorizedAt ? 'Observed' : 'Waiting', milestoneBadge(Boolean(status.milestones.oauthAuthorizedAt), status.milestones.isHistorical)),
-              status.milestones.oauthAuthorizedAt && status.milestones.isHistorical ? badge('Historical', 'warn') : null,
+              badge(
+                status.milestones.oauthAuthorizedAt ? 'Observed' : 'Waiting',
+                milestoneBadge(
+                  Boolean(status.milestones.oauthAuthorizedAt),
+                  status.milestones.oauthAuthorizedFresh === undefined
+                    ? status.milestones.isHistorical
+                    : !status.milestones.oauthAuthorizedFresh,
+                ),
+              ),
+              status.milestones.oauthAuthorizedAt &&
+              (status.milestones.oauthAuthorizedFresh === undefined
+                ? status.milestones.isHistorical
+                : !status.milestones.oauthAuthorizedFresh)
+                ? badge('Historical', 'warn')
+                : null,
             ),
             el('div', { className: 'status-meta' }, formatTimestamp(status.milestones.oauthAuthorizedAt)),
           ),
@@ -878,8 +910,21 @@ function renderStep5PairClient(state: AppState, actions: AppActions): HTMLElemen
             el(
               'div',
               { className: 'status-value' },
-              badge(status.milestones.mcpInitializedAt ? 'Observed' : 'Waiting', milestoneBadge(Boolean(status.milestones.mcpInitializedAt), status.milestones.isHistorical)),
-              status.milestones.mcpInitializedAt && status.milestones.isHistorical ? badge('Historical', 'warn') : null,
+              badge(
+                status.milestones.mcpInitializedAt ? 'Observed' : 'Waiting',
+                milestoneBadge(
+                  Boolean(status.milestones.mcpInitializedAt),
+                  status.milestones.mcpInitializedFresh === undefined
+                    ? status.milestones.isHistorical
+                    : !status.milestones.mcpInitializedFresh,
+                ),
+              ),
+              status.milestones.mcpInitializedAt &&
+              (status.milestones.mcpInitializedFresh === undefined
+                ? status.milestones.isHistorical
+                : !status.milestones.mcpInitializedFresh)
+                ? badge('Historical', 'warn')
+                : null,
             ),
             el('div', { className: 'status-meta' }, formatTimestamp(status.milestones.mcpInitializedAt)),
           ),
@@ -890,8 +935,21 @@ function renderStep5PairClient(state: AppState, actions: AppActions): HTMLElemen
             el(
               'div',
               { className: 'status-value' },
-              badge(status.milestones.toolsListedAt ? 'Observed' : 'Waiting', milestoneBadge(Boolean(status.milestones.toolsListedAt), status.milestones.isHistorical)),
-              status.milestones.toolsListedAt && status.milestones.isHistorical ? badge('Historical', 'warn') : null,
+              badge(
+                status.milestones.toolsListedAt ? 'Observed' : 'Waiting',
+                milestoneBadge(
+                  Boolean(status.milestones.toolsListedAt),
+                  status.milestones.toolsListedFresh === undefined
+                    ? status.milestones.isHistorical
+                    : !status.milestones.toolsListedFresh,
+                ),
+              ),
+              status.milestones.toolsListedAt &&
+              (status.milestones.toolsListedFresh === undefined
+                ? status.milestones.isHistorical
+                : !status.milestones.toolsListedFresh)
+                ? badge('Historical', 'warn')
+                : null,
             ),
             el('div', { className: 'status-meta' }, formatTimestamp(status.milestones.toolsListedAt)),
           ),

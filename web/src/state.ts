@@ -40,6 +40,7 @@ export interface WizardState {
   planError: string | null
   consentPublicAccess: boolean
   consentUnsandboxed: boolean
+  consentExperimentalWindows: boolean
   confirmRebind: boolean
   starting: boolean
   startError: string | null
@@ -139,6 +140,7 @@ export function createInitialState(): AppState {
       planError: null,
       consentPublicAccess: false,
       consentUnsandboxed: false,
+      consentExperimentalWindows: false,
       confirmRebind: false,
       starting: false,
       startError: null,

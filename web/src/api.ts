@@ -54,11 +54,11 @@ export type ProviderGroup = 'temporary' | 'stable' | 'advanced'
 export type ProviderId =
   | 'auto'
   | 'cloudflare-quick'
-  | 'tunnl-temp'
+  | 'tunnl'
   | 'localhost-run'
   | 'tunnl-stable'
   | 'ngrok'
-  | 'tailscale-funnel'
+  | 'tailscale'
   | 'cloudflare-named'
   | 'custom'
 
@@ -151,6 +151,10 @@ export interface StatusDto {
     toolsListedAt: string | null
     lastSeenAt: string | null
     isHistorical: boolean
+    sessionStartedAt?: string | null
+    oauthAuthorizedFresh?: boolean
+    mcpInitializedFresh?: boolean
+    toolsListedFresh?: boolean
   }
   currentOperationId: string | null
   error: string | null
@@ -265,6 +269,11 @@ export interface ConnectionPlanResponse {
   securityMode: 'sandboxed' | 'full-access'
   requiresConsent: boolean
   consentReasons: string[]
+  requiredConsents: {
+    consentPublicAccess: boolean
+    consentUnsandboxed: boolean
+    consentExperimentalWindows: boolean
+  }
   clientPreset: {
     id: string
     label: string
@@ -285,6 +294,7 @@ export interface ConnectionPlanResponse {
 export interface ConnectionStartRequest extends ConnectionPlanRequest {
   consentPublicAccess?: boolean
   consentUnsandboxed?: boolean
+  consentExperimentalWindows?: boolean
   confirmRebind?: boolean
 }
 
@@ -435,6 +445,7 @@ export class ApiClient {
     onOpen?: () => void
     onError?: () => void
     onOperation: (payload: OperationDto) => void
+    onTelemetry?: () => void
   }): EventSource {
     const source = new EventSource('/api/v1/events', { withCredentials: true })
     source.addEventListener('ready', () => {
@@ -447,6 +458,9 @@ export class ApiClient {
       } catch {
         // Ignore malformed frame
       }
+    })
+    source.addEventListener('telemetry', () => {
+      handlers.onTelemetry?.()
     })
     source.onerror = () => {
       handlers.onError?.()

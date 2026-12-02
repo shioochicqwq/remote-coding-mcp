@@ -5,6 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { resolveLayout } from '../src/cli/layout.js'
+import type { QuickSessionHooks } from '../src/cli/quick-controller.js'
 import { planUiStartup, validateUiPort } from '../src/cli/ui.js'
 import { listWorkspaceSummaries } from '../src/cli/workspace.js'
 import { createRealUiAdapter } from '../src/ui/adapters.js'
@@ -243,7 +244,7 @@ test('connections/plan enforces same-origin rebind rule, changed temporary host 
   }
 })
 
-test('platform feature gating blocks Windows native OAuth and requires consent for unsandboxed full-access', async () => {
+test('platform feature gating on win32 requires experimental Windows + full-access consent and gates unsupported providers', async () => {
   const { root, layout } = await makeTempLayout('rcm-ui-api-win32-')
   const winAdapter = createRealUiAdapter(layout, {
     platform: 'win32',
@@ -259,8 +260,18 @@ test('platform feature gating blocks Windows native OAuth and requires consent f
     })
     assert.equal(capsRes.status, 200)
     const caps = JSON.parse(capsRes.body) as CapabilitiesDto
-    assert.equal(caps.supportsNativeOAuth, false)
-    assert.ok(caps.providers.every((p) => p.availability === 'unavailable'))
+    assert.equal(caps.supportsNativeOAuth, true)
+    assert.equal(caps.operations.start, true)
+    assert.equal(caps.operations.stop, true)
+    assert.equal(caps.operations.cancel, true)
+    assert.deepEqual(
+      caps.clientPresets.map((p) => p.id),
+      ['gemini', 'claude', 'codex', 'cursor', 'chatgpt'],
+    )
+    const tailscale = caps.providers.find((p) => p.id === 'tailscale')
+    assert.equal(tailscale?.availability, 'unavailable')
+    const custom = caps.providers.find((p) => p.id === 'custom')
+    assert.equal(custom?.availability, 'available')
 
     const planRes = await apiRequest(ui.port, {
       method: 'POST',
@@ -273,26 +284,30 @@ test('platform feature gating blocks Windows native OAuth and requires consent f
       body: { provider: 'custom', customUrl: 'https://win.example.test', repos: 'octocat/hello-world' },
     })
     const plan = JSON.parse(planRes.body) as ConnectionPlanResponse
-    assert.equal(plan.valid, false)
-    assert.ok(plan.warnings.some((w) => w.code === 'windows-native-oauth-blocked' && w.severity === 'block'))
-  } finally {
-    await ui.close()
-    await fs.rm(root, { recursive: true, force: true })
-  }
-})
+    assert.equal(plan.valid, true)
+    assert.equal(plan.securityMode, 'full-access')
+    assert.equal(plan.requiredConsents.consentPublicAccess, true)
+    assert.equal(plan.requiredConsents.consentUnsandboxed, true)
+    assert.equal(plan.requiredConsents.consentExperimentalWindows, true)
+    assert.ok(plan.warnings.some((w) => w.code === 'experimental-windows-opt-in'))
 
-test('real mode returns honest 501 unavailable for pending PR #23 start/stop (never fakes green)', async () => {
-  const { root, layout } = await makeTempLayout('rcm-ui-api-real501-')
-  const realAdapter = createRealUiAdapter(layout, {
-    platform: 'linux',
-    fetchHealthFn: async () => ({ health: null, status: null, error: 'offline', rawBody: '' }),
-  })
-  const ui = await startUiServer({ layout, adapter: realAdapter })
-  try {
-    const { cookie, csrfToken } = await authenticate(ui)
+    // Unsupported provider on win32 (tailscale) is blocked in plan
+    const blockedPlanRes = await apiRequest(ui.port, {
+      method: 'POST',
+      path: '/api/v1/connections/plan',
+      headers: {
+        Origin: `http://127.0.0.1:${ui.port}`,
+        Cookie: cookie,
+        'X-RCM-CSRF': csrfToken,
+      },
+      body: { provider: 'tailscale', repos: 'octocat/hello-world' },
+    })
+    const blockedPlan = JSON.parse(blockedPlanRes.body) as ConnectionPlanResponse
+    assert.equal(blockedPlan.valid, false)
+    assert.ok(blockedPlan.warnings.some((w) => w.code === 'provider-unsupported-platform' && w.severity === 'block'))
 
-    // Missing unsandboxed consent -> 400
-    const noConsent = await apiRequest(ui.port, {
+    // Missing consentExperimentalWindows -> 400
+    const missingWinConsent = await apiRequest(ui.port, {
       method: 'POST',
       path: '/api/v1/connections/start',
       headers: {
@@ -300,6 +315,122 @@ test('real mode returns honest 501 unavailable for pending PR #23 start/stop (ne
         Cookie: cookie,
         'X-RCM-CSRF': csrfToken,
       },
+      body: {
+        provider: 'custom',
+        customUrl: 'https://win.example.test',
+        repos: 'octocat/hello-world',
+        securityMode: 'full-access',
+        consentPublicAccess: true,
+        consentUnsandboxed: true,
+        consentExperimentalWindows: false,
+      },
+    })
+    assert.equal(missingWinConsent.status, 400)
+  } finally {
+    await ui.close()
+    await fs.rm(root, { recursive: true, force: true })
+  }
+})
+
+test('real mode wires QuickSessionController: consent, SSE progression, fresh vs historic telemetry, revealSecret, stop & cancel lock release', async () => {
+  const { root, layout } = await makeTempLayout('rcm-ui-api-real-ctrl-')
+  const quickBaseDir = path.join(root, 'quick')
+  const testGithubToken = ['ghp_', 'RealControllerTestToken1234567890ab'].join('')
+
+  let gateClosed = false
+  let tunnelClosed = false
+  let serverClosed = false
+  let nowMs = Date.parse('2026-12-03T10:00:00.000Z')
+  let telemetryState = {
+    oauth_authorized_at: '2026-12-01T08:00:00.000Z',
+    mcp_initialized_at: null as string | null,
+    tools_listed_at: null as string | null,
+    last_seen_at: '2026-12-01T08:00:00.000Z',
+    last_provider: 'native',
+    last_client_name: 'Gemini',
+  }
+
+  const makeHooks = (opts: { hangTunnel?: boolean } = {}): QuickSessionHooks => ({
+    isRoot: () => false,
+    which: (cmd) => (cmd === 'bwrap' || cmd === 'cloudflared' || cmd === 'ssh' ? `/usr/bin/${cmd}` : null),
+    now: () => nowMs,
+    preflightRetries: 0,
+    preflightDelayMs: 5,
+    telemetryPollMs: 15,
+    startQuickGate: async () => ({
+      port: 41234,
+      sessionId: 'sess-test-1',
+      setTarget: () => {},
+      close: async () => {
+        gateClosed = true
+      },
+    }),
+    startProvider: async ({ signal }) => {
+      let resolveExit!: (v: { code: number | null; signal: string | null }) => void
+      const exited = new Promise<{ code: number | null; signal: string | null }>((resolve) => {
+        resolveExit = resolve
+      })
+      const originPromise = opts.hangTunnel
+        ? new Promise<string>((_, reject) => {
+            signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
+          })
+        : Promise.resolve('https://real-test-tunnel.trycloudflare.com')
+      return {
+        origin: originPromise,
+        exited,
+        close: async () => {
+          tunnelClosed = true
+          resolveExit({ code: 0, signal: null })
+        },
+      }
+    },
+    startServer: async () => ({
+      port: 41235,
+      telemetry: {
+        getClientStatus: async () => ({
+          ...telemetryState,
+          client_id: 'mock',
+        }),
+      },
+      close: async () => {
+        serverClosed = true
+      },
+    }),
+    verifyPublicEndpoint: async () => ({
+      ok: true,
+      origin: 'https://real-test-tunnel.trycloudflare.com',
+      reachable: true,
+      tlsValid: true,
+      health: null,
+      summary: 'Public OAuth endpoint verified',
+      checks: [],
+      nextSteps: [],
+    }),
+    checkGateSession: async () => true,
+  })
+
+  const realAdapter = createRealUiAdapter(layout, {
+    platform: 'linux',
+    quickBaseDir,
+    sessionHooks: makeHooks(),
+    fetchHealthFn: async () => ({ health: null, status: null, error: 'offline', rawBody: '' }),
+    resolveGithubTokenFn: async () => ({ token: testGithubToken, source: 'environment' }),
+  })
+  const ui = await startUiServer({ layout, adapter: realAdapter, sseHeartbeatMs: 5000 })
+
+  try {
+    const { cookie, csrfToken } = await authenticate(ui)
+    const authHeaders = {
+      Origin: `http://127.0.0.1:${ui.port}`,
+      Cookie: cookie,
+      'X-RCM-CSRF': csrfToken,
+    }
+
+    // 1. Missing unsandboxed consent -> 400
+    const noConsent = await apiRequest(ui.port, {
+      method: 'POST',
+      path: '/api/v1/connections/start',
+      headers: authHeaders,
       body: {
         provider: 'auto',
         repos: 'octocat/hello-world',
@@ -310,38 +441,193 @@ test('real mode returns honest 501 unavailable for pending PR #23 start/stop (ne
     })
     assert.equal(noConsent.status, 400)
 
-    // With consent -> honest 501 unavailable in real mode
-    const startReal = await apiRequest(ui.port, {
+    // 2. Open SSE stream and start real Quick Connect session
+    const ssePromise = new Promise<string>((resolve, reject) => {
+      const req = http.request(
+        {
+          host: '127.0.0.1',
+          port: ui.port,
+          path: '/api/v1/events',
+          headers: { Host: `127.0.0.1:${ui.port}`, Cookie: cookie },
+        },
+        (res) => {
+          let buf = ''
+          const timer = setTimeout(() => {
+            req.destroy()
+            reject(new Error(`Timed out waiting for SSE ready/succeeded. Got:\n${buf}`))
+          }, 5000)
+          res.on('data', (chunk) => {
+            buf += chunk.toString('utf8')
+            if (buf.includes('"status":"succeeded"') && buf.includes('"stage":"ready"')) {
+              clearTimeout(timer)
+              req.destroy()
+              resolve(buf)
+            }
+          })
+        },
+      )
+      req.on('error', (err) => {
+        if ((err as NodeJS.ErrnoException).code !== 'ECONNRESET') reject(err)
+      })
+      req.end()
+    })
+
+    const startRes = await apiRequest(ui.port, {
       method: 'POST',
       path: '/api/v1/connections/start',
-      headers: {
-        Origin: `http://127.0.0.1:${ui.port}`,
-        Cookie: cookie,
-        'X-RCM-CSRF': csrfToken,
-      },
+      headers: authHeaders,
       body: {
-        provider: 'auto',
+        provider: 'cloudflare-quick',
+        repos: 'octocat/hello-world',
+        securityMode: 'sandboxed',
+        clientPreset: 'gemini',
+        consentPublicAccess: true,
+      },
+    })
+    assert.equal(startRes.status, 202, `expected 202, got ${startRes.status}: ${startRes.body}`)
+    const started = JSON.parse(startRes.body) as OperationDto
+    assert.equal(started.mode, 'real')
+    assert.equal(started.operation.status, 'running')
+
+    const sseBuf = await ssePromise
+    assert.match(sseBuf, /starting-gate/)
+    assert.match(sseBuf, /starting-tunnel/)
+    assert.match(sseBuf, /preflight/)
+    assert.match(sseBuf, /"stage":"ready"/)
+    assert.equal(sseBuf.includes(testGithubToken), false)
+
+    // 3. Status shows live tunnel + historic (not fresh) prior OAuth timestamp
+    const statusBeforeRes = await apiRequest(ui.port, { path: '/api/v1/status', headers: { Cookie: cookie } })
+    assert.equal(statusBeforeRes.status, 200)
+    const statusBefore = JSON.parse(statusBeforeRes.body) as {
+      tunnel: string
+      handshake: string
+      endpoint: { url: string | null }
+      milestones: { isHistorical: boolean; oauthAuthorizedFresh?: boolean }
+    }
+    assert.equal(statusBefore.tunnel, 'ready')
+    assert.equal(statusBefore.endpoint.url, 'https://real-test-tunnel.trycloudflare.com')
+    assert.equal(statusBefore.handshake, 'historical')
+    assert.equal(statusBefore.milestones.isHistorical, true)
+    assert.equal(statusBefore.milestones.oauthAuthorizedFresh, false)
+    assert.equal(statusBeforeRes.body.includes(testGithubToken), false)
+
+    // 4. Advance telemetry with fresh timestamps (>= sessionStarted) and verify status updates
+    const freshTs = new Date(nowMs + 5000).toISOString()
+    telemetryState = {
+      oauth_authorized_at: freshTs,
+      mcp_initialized_at: freshTs,
+      tools_listed_at: freshTs,
+      last_seen_at: freshTs,
+      last_provider: 'native',
+      last_client_name: 'Gemini',
+    }
+    await new Promise((r) => setTimeout(r, 60))
+    const statusFreshRes = await apiRequest(ui.port, { path: '/api/v1/status', headers: { Cookie: cookie } })
+    const statusFresh = JSON.parse(statusFreshRes.body) as {
+      handshake: string
+      milestones: { isHistorical: boolean; toolsListedFresh?: boolean }
+    }
+    assert.equal(statusFresh.handshake, 'tools-listed')
+    assert.equal(statusFresh.milestones.isHistorical, false)
+    assert.equal(statusFresh.milestones.toolsListedFresh, true)
+
+    // 5. Clients lists active Quick Connect client (no secret) and revealSecret returns it with Cache-Control: no-store
+    const clientsRes = await apiRequest(ui.port, { path: '/api/v1/clients', headers: { Cookie: cookie } })
+    assert.equal(clientsRes.status, 200)
+    const clientsData = JSON.parse(clientsRes.body) as { clients: Array<{ clientId: string; hasRevealableSecret: boolean }> }
+    assert.ok(clientsData.clients.length >= 1)
+    const activeClient = clientsData.clients[0]!
+    assert.equal(activeClient.hasRevealableSecret, true)
+
+    const revealRes = await apiRequest(ui.port, {
+      method: 'POST',
+      path: `/api/v1/clients/${encodeURIComponent(activeClient.clientId)}/reveal`,
+      headers: authHeaders,
+      body: {},
+    })
+    assert.equal(revealRes.status, 200)
+    assert.equal(revealRes.headers['cache-control'], 'no-store')
+    const revealed = JSON.parse(revealRes.body) as { clientId: string; clientSecret: string; demo: boolean }
+    assert.equal(revealed.clientId, activeClient.clientId)
+    assert.ok(revealed.clientSecret.length >= 16)
+    assert.equal(revealed.demo, false)
+    // Verify secret never leaked into status, clients, or SSE stream
+    assert.equal(statusFreshRes.body.includes(revealed.clientSecret), false)
+    assert.equal(clientsRes.body.includes(revealed.clientSecret), false)
+    assert.equal(sseBuf.includes(revealed.clientSecret), false)
+
+    // 6. Stop requires confirm: true, then stops cleanly and releases active.lock
+    const stopNoConfirm = await apiRequest(ui.port, {
+      method: 'POST',
+      path: '/api/v1/connections/stop',
+      headers: authHeaders,
+      body: { confirm: false },
+    })
+    assert.equal(stopNoConfirm.status, 400)
+
+    const stopRes = await apiRequest(ui.port, {
+      method: 'POST',
+      path: '/api/v1/connections/stop',
+      headers: authHeaders,
+      body: { confirm: true },
+    })
+    assert.equal(stopRes.status, 200)
+    const stoppedOp = JSON.parse(stopRes.body) as OperationDto
+    assert.equal(stoppedOp.operation.status, 'succeeded')
+    assert.equal(gateClosed, true)
+    assert.equal(tunnelClosed, true)
+    assert.equal(serverClosed, true)
+
+    // active.lock must be released
+    await assert.rejects(() => fs.stat(path.join(quickBaseDir, 'active.lock')), /ENOENT/)
+  } finally {
+    await ui.close()
+  }
+
+  // 7. Verify cancel of in-flight start aborts controller and releases active.lock
+  const cancelAdapter = createRealUiAdapter(layout, {
+    platform: 'linux',
+    quickBaseDir,
+    sessionHooks: makeHooks({ hangTunnel: true }),
+    fetchHealthFn: async () => ({ health: null, status: null, error: 'offline', rawBody: '' }),
+    resolveGithubTokenFn: async () => ({ token: testGithubToken, source: 'environment' }),
+  })
+  const ui2 = await startUiServer({ layout, adapter: cancelAdapter })
+  try {
+    const { cookie, csrfToken } = await authenticate(ui2)
+    const authHeaders = {
+      Origin: `http://127.0.0.1:${ui2.port}`,
+      Cookie: cookie,
+      'X-RCM-CSRF': csrfToken,
+    }
+    const startRes = await apiRequest(ui2.port, {
+      method: 'POST',
+      path: '/api/v1/connections/start',
+      headers: authHeaders,
+      body: {
+        provider: 'cloudflare-quick',
         repos: 'octocat/hello-world',
         securityMode: 'sandboxed',
         consentPublicAccess: true,
       },
     })
-    assert.equal(startReal.status, 501)
-    assert.match(startReal.body, /PR #23|unavailable/i)
+    assert.equal(startRes.status, 202)
+    const started = JSON.parse(startRes.body) as OperationDto
+    await new Promise((r) => setTimeout(r, 30))
 
-    const stopReal = await apiRequest(ui.port, {
+    const cancelRes = await apiRequest(ui2.port, {
       method: 'POST',
-      path: '/api/v1/connections/stop',
-      headers: {
-        Origin: `http://127.0.0.1:${ui.port}`,
-        Cookie: cookie,
-        'X-RCM-CSRF': csrfToken,
-      },
-      body: { confirm: true },
+      path: `/api/v1/operations/${started.operation.id}/cancel`,
+      headers: authHeaders,
+      body: {},
     })
-    assert.equal(stopReal.status, 501)
+    assert.equal(cancelRes.status, 200)
+    const cancelled = JSON.parse(cancelRes.body) as OperationDto
+    assert.equal(cancelled.operation.status, 'cancelled')
+    await assert.rejects(() => fs.stat(path.join(quickBaseDir, 'active.lock')), /ENOENT/)
   } finally {
-    await ui.close()
+    await ui2.close()
     await fs.rm(root, { recursive: true, force: true })
   }
 })

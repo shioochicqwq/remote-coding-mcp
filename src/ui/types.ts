@@ -1,3 +1,5 @@
+import type { TunnelProviderId } from '../cli/tunnel-provider.js'
+
 /**
  * Strict allowlisted DTO contracts for the local-only RCM WebUI management controller.
  * Never add raw env maps, secret hashes, credential file paths, or private keys here.
@@ -51,16 +53,7 @@ export interface OperationState {
 
 export type ProviderGroup = 'temporary' | 'stable' | 'advanced'
 
-export type ProviderId =
-  | 'auto'
-  | 'cloudflare-quick'
-  | 'tunnl-temp'
-  | 'localhost-run'
-  | 'tunnl-stable'
-  | 'ngrok'
-  | 'tailscale-funnel'
-  | 'cloudflare-named'
-  | 'custom'
+export type ProviderId = TunnelProviderId
 
 export type ProviderAvailability = 'available' | 'unavailable' | 'demo_only'
 
@@ -151,6 +144,10 @@ export interface StatusDto {
     toolsListedAt: string | null
     lastSeenAt: string | null
     isHistorical: boolean
+    sessionStartedAt?: string | null
+    oauthAuthorizedFresh?: boolean
+    mcpInitializedFresh?: boolean
+    toolsListedFresh?: boolean
   }
   currentOperationId: string | null
   error: string | null
@@ -265,6 +262,11 @@ export interface ConnectionPlanResponse {
   securityMode: 'sandboxed' | 'full-access'
   requiresConsent: boolean
   consentReasons: string[]
+  requiredConsents: {
+    consentPublicAccess: boolean
+    consentUnsandboxed: boolean
+    consentExperimentalWindows: boolean
+  }
   clientPreset: {
     id: string
     label: string
@@ -285,7 +287,12 @@ export interface ConnectionPlanResponse {
 export interface ConnectionStartRequest extends ConnectionPlanRequest {
   consentPublicAccess?: boolean
   consentUnsandboxed?: boolean
+  consentExperimentalWindows?: boolean
   confirmRebind?: boolean
+  credentialsFile?: string
+  sshKey?: string
+  ngrokToken?: string
+  githubToken?: string
 }
 
 export interface OperationDto {
