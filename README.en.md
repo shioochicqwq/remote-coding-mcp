@@ -17,6 +17,10 @@ Gemini App / MCP Client
  Isolated Workspaces + GitHub
 ```
 
+## Quick tryout (no domain required)
+
+With Git, ripgrep, Node.js and cloudflared installed, run `rcm quick` as a regular Linux user (or `node bin/rcm.mjs quick` after a source build). Choose repositories and GitHub credentials; get a temporary HTTPS hostname and Gemini OAuth settings without a Cloudflare account. Linux uses bubblewrap by default; Termux requires explicit `--full-access`. Experimental foreground session; reconnect after restart, with persistent workspaces.
+
 ## One-Command Setup
 
 On a Linux (`x86_64` / `arm64`, `systemd`) host, run one command and let the interactive CLI handle the rest:

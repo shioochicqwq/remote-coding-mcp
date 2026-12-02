@@ -20,6 +20,38 @@ Target: a single Debian/Ubuntu host with an unprivileged service user, `bubblewr
 
 Python is not required, and pip is not validated inside the sandbox.
 
+## Quick Connect (experimental, no domain)
+
+Install cloudflared from the official distribution or your trusted OS package
+manager. Install Git, ripgrep, Node.js and bubblewrap on Linux. After installing
+or building RCM, run as a regular user (never sudo):
+
+```bash
+rcm quick
+# or, with existing GitHub authentication:
+rcm quick --repos owner/repo
+# Termux only, with explicit acceptance of unsandboxed execution:
+rcm quick --full-access
+```
+
+Use `gh auth login`, an explicit `--github-token-file`, or enter the token
+through the hidden prompt. No GitHub token is saved by Quick Connect.
+The isolated Quick profile lives at `~/.local/share/remote-coding-mcp/quick`,
+separate from the installed service. It keeps the workspace and registry
+identity across launches, but rotates OAuth credentials every launch. The
+temporary credentials are removed on normal exit. Ctrl+C stops the server
+and tunnel; a tunnel exit ends the session rather than changing its OAuth
+issuer silently. If a crash leaves an active.lock, verify the previous
+process has stopped before removing that file.
+
+The Quick Tunnel hostname is assigned by Cloudflare and is not stable. The
+public gate forwards only MCP, OAuth discovery/exchange and health routes.
+No management endpoint is exposed. Cloudflare Quick Tunnels have no uptime
+guarantee, cap in-flight requests at 200 and do not support SSE. Use a
+fixed named tunnel for ongoing production use. Native macOS and Windows
+Quick Connect require follow-up platform validation. Live Cloudflare and
+Gemini handshake validation is pending.
+
 ## Native Termux (experimental)
 
 Use the current Termux packages and a checkout under the app's private HOME, not
