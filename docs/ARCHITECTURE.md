@@ -97,9 +97,10 @@ The broker never reads the worker's Git configuration, refs, object directory, o
 ## OAuth principals
 
 - The unit of authorization is the client registration (`rcm_<24 hex>`), not an individual user. The server never has an end-user identity.
-- Each workspace record stores the principal that created it. In `isolated` mode, `requireWorkspace` checks that the principal matches and that the workspace ID and checkout path have the expected shape. A foreign workspace is reported exactly like a missing one.
-- Jobs resolve to their workspace, so job access follows workspace ownership.
-- A grant without the write scope registers only tools with `readOnlyHint: true`.
+- Each workspace records its owner (the creating client). In `isolated` mode access requires a matching owner or an administrator's explicit grant for that workspace and client, plus canonical workspace ID/path and repository checks. Unshared workspaces are reported exactly like missing ones.
+- Sharing uses the same checkout, branch, workspace ID, and runtime binding. It does not transfer ownership or the client's MCP session. New jobs record the initiating client: logs, stdin, and cancellation require both that identity and current workspace access. Legacy jobs remain visible only to the owner. `call_model` remains owner-only.
+- OAuth scopes still apply: a token without `mcp:write` only sees tools with `readOnlyHint: true`. Support for sharing does not add MCP tools or grant clients the ability to re-share.
+- File mutations, online Git operations, and runtime jobs contend on the workspace ID, never the Client ID. Busy operations can be rejected with a retry message, not run in parallel.
 - With `OAUTH_CLIENT_REGISTRY` set there is no dynamic registration endpoint and no consent form. The registry stores only a SHA-256 hash of each client secret and must be service-readable but service-immutable.
 
 ## Where limits are enforced
@@ -139,4 +140,4 @@ Retention limits for this path come from the environment, not the env file: `WOR
 
 ## Restart and failure model
 
-All durable state is the JSON files under `DATA_DIR/state` plus the workspace checkouts. There is no database and no in-memory session affinity: every MCP request builds a fresh server and transport, so a client may reconnect without losing workspace state. A restart marks running jobs `interrupted` and leaves workspaces intact. A failed sandbox startup check at boot stops the service rather than serving unsandboxed tools.
+Durable state includes the JSON files under `DATA_DIR/state`, the workspace checkouts, and manual client and sharing records in the OAuth registry. There is no database and no in-memory session affinity: every MCP request builds a fresh server and transport, so a client may reconnect without losing workspace state. A restart marks running jobs `interrupted` and leaves workspaces intact. A failed sandbox startup check at boot stops the service rather than serving unsandboxed tools.

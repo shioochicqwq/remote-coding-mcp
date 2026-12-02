@@ -20,6 +20,9 @@ import {
 } from './util.js'
 import { loadServerEnv } from './serverenv.js'
 import { lookupUser } from './probe.js'
+import { CLIENT_ID } from '../auth/client-registry.js'
+import { setWorkspaceGrant, WORKSPACE_ID } from '../workspace/grants.js'
+import { StateStore } from '../workspace/store.js'
 
 interface WorkspaceRecord {
   id?: unknown
@@ -45,7 +48,11 @@ export function workspaceHelp(): string {
     'Usage:',
     '  rcm workspace list [--json]',
     '  rcm workspace clean [--yes] [--all] [--force] [--json]',
+    '  rcm workspace share <workspace-id> <oauth-client-id> [--yes] [--json]',
+    '  rcm workspace unshare <workspace-id> <oauth-client-id> [--yes] [--json]',
     '',
+    'share/unshare require a manual OAuth registry and its administrator. Ownership stays unchanged.',
+    'Sharing grants checkout access, not access to another client’s job logs or stdin.',
     'list  reads the control-plane state (DATA_DIR/state/workspaces.json).',
     'clean previews deletion first. Workspaces outside WORKSPACE_DIR are always refused,',
     'and workspaces with uncommitted git changes are refused unless --force is given.',
@@ -100,7 +107,40 @@ export async function runWorkspace(argv: readonly string[]): Promise<number> {
   }
   if (subcommand === 'list') return runWorkspaceList(rest)
   if (subcommand === 'clean') return runWorkspaceClean(rest)
-  throw new CliError(`Unknown workspace subcommand "${subcommand}".`, 'Use: rcm workspace list|clean')
+  if (subcommand === 'share' || subcommand === 'unshare') return runWorkspaceGrant(subcommand, rest)
+  throw new CliError(`Unknown workspace subcommand "${subcommand}".`, 'Use: rcm workspace list|clean|share|unshare')
+}
+
+async function runWorkspaceGrant(action: 'share' | 'unshare', argv: readonly string[]): Promise<number> {
+  const parsed = parseFlags(argv, { ...LAYOUT_FLAGS, yes: 'boolean', json: 'boolean', help: 'boolean' })
+  if (booleanFlag(parsed.flags, 'help')) {
+    console.log(workspaceHelp())
+    return 0
+  }
+  const [workspaceId, clientId] = parsed.positional
+  if (!workspaceId || !clientId || parsed.positional.length !== 2 || !WORKSPACE_ID.test(workspaceId) || !CLIENT_ID.test(clientId)) {
+    throw new CliError(`Usage: rcm workspace ${action} <workspace-id> <oauth-client-id> [--yes]`)
+  }
+  const layout = layoutFromFlags(parsed.flags)
+  const env = loadServerEnv(layout)
+  if (!env.envFileReadable || env.profile !== 'isolated' || env.authMode !== 'oauth21' || !env.values.OAUTH_CLIENT_REGISTRY) {
+    throw new CliError('Workspace sharing requires the isolated profile and its manual OAuth registry.')
+  }
+  const ws = await new StateStore(env.dataDir).getWorkspace(workspaceId)
+  if (!ws || ws.id !== workspaceId || ws.checkoutDir !== path.join(env.workspaceDir, workspaceId, 'checkout')) {
+    throw new CliError('Workspace not found or its checkout is not in the configured workspace directory.')
+  }
+  const grant = action === 'share'
+  const confirmed = await confirmAction(
+    `${grant ? 'Grant checkout access to' : 'Revoke checkout access from'} client ${clientId} for ${workspaceId}?`,
+    booleanFlag(parsed.flags, 'yes'),
+  )
+  if (!confirmed) return 1
+  const changed = await setWorkspaceGrant(env.clientsDir, ws, clientId, grant)
+  const output = createOutput(booleanFlag(parsed.flags, 'json'))
+  if (output.json) output.jsonOut({ ok: true, changed, workspace_id: workspaceId, client_id: clientId, shared: grant })
+  else output.line(`${workspaceId}: ${clientId} ${grant ? 'has shared access' : 'no longer has shared access'}${changed ? '' : ' (unchanged)'}.`)
+  return 0
 }
 
 async function runWorkspaceList(argv: readonly string[]): Promise<number> {

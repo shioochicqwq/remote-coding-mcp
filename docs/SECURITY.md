@@ -16,7 +16,7 @@ The initial revision of this server ran `exec` in the control-plane process's id
 
 1. **Execution.** Every command, file operation, and workspace Git invocation runs under `bubblewrap`: new user, PID, IPC, UTS and cgroup namespaces, no network namespace, all capabilities dropped, `--die-with-parent`, read-only `/usr` runtime, bounded `/tmp` and `/dev/shm`, and `no-new-privileges`. Only the selected checkout is mounted writable. The control plane's state directory is not mounted.
 2. **Git publication.** The worker produces a pack of reachable objects for a captured commit. The broker imports it into a private bare repository with its own clean configuration (no system/global config, no hooks, no replace objects, strict `fsck`, bounded size and object count), verifies ancestry against the recorded base, and pushes one ref to exactly one server-assigned branch. The credential exists only in the broker's single credentialed transport child, via `--config-env` for the exact canonical repository URL, with redirects disabled. Force-push, tags, submodules, and protected branches are refused.
-3. **Authorization.** The OAuth client registration is the principal. Workspace and job ownership is checked on every call, and "not yours" is reported the same as "does not exist". Read-only scopes cannot register write tools.
+3. **Authorization.** The OAuth client registration is the principal. Workspace access defaults to the owner and can be granted to another registered client for that checkout by the manual OAuth registry administrator only. Job logs and controls remain private to the job initiator. Unauthorised and nonexistent objects return the same error; a grant does not elevate read-only OAuth scopes.
 4. **OAuth.** Strict redirect parsing (exact scheme/host/port, no userinfo, no fragment, no pre-bound callback parameters), one-time approval bound to client, callback, scope and PKCE challenge, `client_secret_basic`/`client_secret_post` verification on code exchange, refresh and revocation, hashed storage of secrets and tokens, bounded clients/codes/grants, unknown-state fail-closed behavior, and rate limiting on enrollment.
 5. **Input handling.** Authentication precedes body parsing; request bodies, connections, headers and timeouts are bounded; internal exception text is not reflected. File tools are bounded and resumable; edits are atomic and size-limited; job logs are capped and report discarded bytes explicitly.
 
@@ -34,7 +34,7 @@ The initial revision of this server ran `exec` in the control-plane process's id
 
 Fixed in this repository: unsandboxed execution, credentialed push from worker metadata, pre-authentication body parsing, prefix-based redirect matching, unverified client secrets, ignored scopes, plaintext token storage, unbounded reads/greps/logs, and the mismatched build entry point.
 
-Deferred by design: multi-tenant object-level authorization beyond per-client isolation, incremental Git baselines for very large repositories, dependency installation inside the sandbox, and per-request attestation of the OAuth client.
+Deferred by design: general multi-tenant roles and delegated sharing beyond administrator-managed workspace grants, incremental Git baselines for very large repositories, dependency installation inside the sandbox, and per-request attestation of the OAuth client.
 
 ## Clarifications for 0.2.0
 
