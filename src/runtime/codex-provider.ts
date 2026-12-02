@@ -246,7 +246,7 @@ export class CodexAppServerProvider implements RuntimeProvider {
 
     const initResult = (await this.sendRequest(
       'initialize',
-      { clientInfo: { name: 'remote-coding-mcp', version: '0.5.0' }, capabilities: {} },
+      { clientInfo: { name: 'remote-coding-mcp', version: '0.5.1' }, capabilities: {} },
       CONTROL_RPC_TIMEOUT_MS,
     )) as { userAgent?: string }
     if (typeof initResult?.userAgent === 'string') {
