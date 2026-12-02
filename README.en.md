@@ -17,6 +17,10 @@ Gemini App / MCP Client
  Isolated Workspaces + GitHub
 ```
 
+## Quick tryout (no domain required)
+
+With Git, ripgrep, Node.js and cloudflared installed, run `rcm quick` as a regular user (or `node bin/rcm.mjs quick` after a source build). Choose repositories, GitHub credentials, and a temporary tunnel without an account or a stable provider (Tunnl.gg Stable, ngrok, Tailscale Funnel, an existing Cloudflare Named Tunnel, or custom proxy). Stable addresses retain OAuth across restarts; temporary addresses require reconnecting. Linux uses bubblewrap by default; Termux/macOS require explicit `--full-access`, and Windows also requires `--experimental-windows`. Native desktop connections are experimental; use `rcm quick --list-providers` for platform availability. Experimental foreground session; see the [deployment guide](docs/DEPLOYMENT.md#quick-connect-experimental).
+
 ## One-Command Setup
 
 On a Linux (`x86_64` / `arm64`, `systemd`) host, run one command and let the interactive CLI handle the rest:
@@ -34,7 +38,7 @@ The installer verifies the release archive's SHA-256 checksum and runs the wizar
 5. **Gemini OAuth credentials & service** — Registers or reuses the Gemini OAuth client, writes `0600` secret files, and starts the `systemd` service.
 6. **Live connection confirmation** — Watches server handshake telemetry and confirms the moment Gemini connects and authorizes (pass `--no-wait` to skip).
 
-> To view, verify, or rotate your Gemini connection details later, run `sudo rcm connect` at any time (add `--verify` to probe the public endpoint).
+> Run `sudo rcm connect` to view or rotate connection details. Select another client with `--client chatgpt` (or `claude`, `cursor`, `codex`). Use `rcm connect --check --runtime native` for a read-only endpoint and route preflight without creating credentials.
 
 ## Key Capabilities & Security Model
 
@@ -71,10 +75,10 @@ For maintenance and lower-level commands (`rcm logs`, `rcm update`, `rcm uninsta
 | --- | --- | --- | --- |
 | **Linux (`x86_64` / `arm64`)** | Official one-line release tarball (`install.sh`) | `systemd` + `bubblewrap` sandbox (production default) | Debian / Ubuntu recommended; distro dependency hints also cover Fedora, Arch, and Alpine |
 | **Windows (WSL2)** | Linux one-line release tarball inside WSL2 | `systemd` + `bubblewrap` (with user namespaces enabled) | Recommended inside a Debian / Ubuntu WSL2 distro |
-| **macOS** | Build from source (no release tarball) | Experimental `launchd` user agent + `--full-access` | Loopback / trusted single-operator host only; no `bubblewrap` sandbox |
+| **macOS** | Source build or experimental portable archive (CI validation pending) | Experimental `launchd` user agent + `--full-access` | Loopback by default; explicit fixed HTTPS opt-in (`--allow-public-macos`) for trusted single operator, no sandbox; native CI pending |
 | **Docker Compose** | Build from source (`deploy/compose.yaml`) | Local development mode (Bearer token auth) | Intended for local dev verification; no `bubblewrap` isolation |
 | **Android (Termux)** | Source installer (`bash scripts/install-termux.sh`) | Foreground `rcm serve` + explicit `--full-access` (experimental) | No kernel sandbox; trusted single operator only, device validation pending |
-| **Windows (native)** | Build from source (no release tarball) | Local dev via Git Bash (`node bin/rcm.mjs dev`) | Local development only; no `systemd` or `bubblewrap` sandbox |
+| **Windows (native)** | Source build or experimental portable archive (CI validation pending) | Git Bash preferred; foreground `rcm serve` | Experimental single-user OAuth (`--experimental-windows --full-access`); no sandbox, Windows ACL verification required; native validation pending |
 
 ## Documentation
 
@@ -88,3 +92,7 @@ Detailed guides and references live in `docs/`:
 - [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md) — Install, sandbox, OAuth, TLS, and network diagnostics
 - [`docs/REUSE-DECISION.md`](docs/REUSE-DECISION.md) — External coding harness evaluation and reuse decision log
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`SECURITY.md`](SECURITY.md) · [`LICENSE`](LICENSE)
+
+## Acknowledgments
+
+The macOS / Windows native support and portable distribution design draws on the cross-platform process lifecycle, user-level startup and tunnel connectivity approaches of [ssesweb/chatgpt-local-control-mcp](https://github.com/ssesweb/chatgpt-local-control-mcp). RCM uses an independent implementation and retains its own OAuth, authorization and execution boundaries.

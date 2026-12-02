@@ -10,7 +10,7 @@ export const LAUNCHD_LABEL = 'io.rcm.server'
 // Only known service settings are copied; credentials are opened from private files by the server.
 const SERVICE_ENV_KEYS = new Set<string>([
   ...MANAGED_ENV_KEYS,
-  'PATH', 'RCM_SHELL', 'MODEL_BROKER_SOCKET', 'ALLOW_IMAGE_CONTENT',
+  'PATH', 'ALLOW_PUBLIC_MACOS', 'RCM_SHELL', 'MODEL_BROKER_SOCKET', 'ALLOW_IMAGE_CONTENT',
   'RUNTIME_PROVIDER', 'RUNTIME_TOOL_MODE', 'RUNTIME_INSTALL_PATH', 'RUNTIME_PRESET',
   'ENABLED_RUNTIME_PROVIDERS', 'PI_INSTALL_PATH', 'CODEX_INSTALL_PATH', 'DSH_INSTALL_PATH',
   'DSH_CLI_PATH', 'DSH_PARETO_PATH', 'DSH_NODE_PATH',
@@ -20,7 +20,7 @@ const SERVICE_ENV_KEYS = new Set<string>([
 
 export function renderLaunchdEnvironment(values: Record<string, string>, credentialsDir: string, nodeSearchPath?: string): Record<string, string> {
   return {
-    PATH: nodeSearchPath || '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin',
+    PATH: [...new Set([...(nodeSearchPath || '').split(':').filter(Boolean), '/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin', '/usr/sbin', '/sbin'])].join(':'),
     ...Object.fromEntries(Object.entries(values).filter(([key]) => SERVICE_ENV_KEYS.has(key))),
     CREDENTIALS_DIRECTORY: credentialsDir,
     ALLOW_CONTAINER_BIND: '0',
@@ -111,6 +111,8 @@ export function renderLaunchdPlist(options: LaunchdPlistOptions): string {
     runAtLoad ? '  <true/>' : '  <false/>',
     '  <key>KeepAlive</key>',
     keepAlive ? '  <true/>' : '  <false/>',
+    '  <key>ThrottleInterval</key>',
+    '  <integer>10</integer>',
     '  <key>StandardOutPath</key>',
     `  <string>${escapeXml(options.stdoutLog)}</string>`,
     '  <key>StandardErrorPath</key>',

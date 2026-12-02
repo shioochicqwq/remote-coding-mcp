@@ -4,6 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { formatInstallHint } from './deps.js'
+import type { RuntimeProviderId } from '../runtime/provider.js'
 import type { Layout } from './layout.js'
 import { lookupUser } from './probe.js'
 import { normalizeDomain, renderCaddyConfig, renderCloudflaredConfig } from './proxy.js'
@@ -27,7 +28,7 @@ import {
 export type HttpsSetupMethod = 'caddy' | 'cloudflared' | 'existing' | 'manual'
 
 export interface EndpointCheckItem {
-  id: 'healthz' | 'oauth-protected-resource' | 'oauth-authorization-server' | 'mcp-unauthorized'
+  id: 'healthz' | 'oauth-protected-resource' | 'oauth-authorization-server' | 'mcp-unauthorized' | 'runtime-available'
   label: string
   ok: boolean
   status: 'pass' | 'fail' | 'unreachable'
@@ -51,6 +52,7 @@ export interface PublicEndpointVerification {
 export interface VerifyPublicEndpointOptions {
   httpRequestFn?: typeof httpRequest
   timeoutMs?: number
+  runtime?: RuntimeProviderId | null
 }
 
 const TLS_ERROR_PATTERN = /CERT|TLS|SSL|SELF_SIGNED|ALTNAME|DEPTH_ZERO|UNABLE_TO_VERIFY|ERR_TLS/i
@@ -66,12 +68,16 @@ export async function verifyPublicEndpoint(
   rawOrigin: string,
   options: VerifyPublicEndpointOptions = {},
 ): Promise<PublicEndpointVerification> {
-  const origin = rawOrigin.trim().replace(/\/+$/, '')
-  const req = options.httpRequestFn ?? httpRequest
+  let origin = rawOrigin.trim().replace(/\/+$/, '')
+  const request = options.httpRequestFn ?? httpRequest
+  // Discovery is origin-bound. A redirect is a configuration failure, not a successful probe.
+  const req: typeof httpRequest = (url, opts) => request(url, { ...opts, redirects: 0 })
+  const mcpPath = options.runtime ? `/mcp/${options.runtime}` : '/mcp'
   const timeoutMs = options.timeoutMs ?? 8_000
 
   let parsedUrl: URL
   try {
+    origin = validatePublicUrl(origin)
     parsedUrl = new URL(origin)
   } catch {
     const failedCheck: EndpointCheckItem = {
@@ -79,7 +85,7 @@ export async function verifyPublicEndpoint(
       label: 'Health check (/healthz)',
       ok: false,
       status: 'fail',
-      detail: `Invalid origin URL "${rawOrigin}"`,
+      detail: 'Invalid endpoint origin.',
       hint: 'Set PUBLIC_BASE_URL to a canonical HTTPS origin such as https://mcp.example.com.',
     }
     return {
@@ -89,7 +95,7 @@ export async function verifyPublicEndpoint(
       tlsValid: false,
       health: null,
       checks: [failedCheck],
-      summary: `Invalid endpoint origin "${rawOrigin}"`,
+      summary: 'Invalid endpoint origin.',
       nextSteps: ['Run "rcm config" to update your network endpoint.', 'Run "rcm doctor" to re-verify.'],
     }
   }
@@ -147,7 +153,7 @@ export async function verifyPublicEndpoint(
           ok: true,
           status: 'pass',
           httpStatus: res.status,
-          detail: `OK (version ${parsed.version ?? 'unknown'}${certNote})`,
+          detail: `OK (version ${parsed.version && /^[0-9A-Za-z.+-]{1,80}$/.test(parsed.version) ? parsed.version : 'unknown'}${certNote})`,
         })
       }
     }
@@ -277,9 +283,21 @@ export async function verifyPublicEndpoint(
     })
   }
 
-  // 4. Unauthorized POST /mcp -> expect 401 + WWW-Authenticate
+  // An unauthenticated challenge alone cannot distinguish a disabled static harness.
+  // The live health response must also advertise the selected provider.
+  if (options.runtime) {
+    const providers = health?.raw.enabled_runtime_providers
+    const available = Array.isArray(providers) && providers.includes(options.runtime)
+    checks.push({
+      id: 'runtime-available', label: 'Selected runtime', ok: available,
+      status: available ? 'pass' : 'fail',
+      detail: available ? `Live service advertises ${options.runtime}` : `Live service does not advertise ${options.runtime}`,
+      ...(available ? {} : { hint: 'Enable the runtime and restart the service; verify the proxy points to the correct instance.' }),
+    })
+  }
+  // 4. Unauthorized POST to the actual selected MCP path -> expect 401 + WWW-Authenticate
   try {
-    const res = await req(`${origin}/mcp`, {
+    const res = await req(`${origin}${mcpPath}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }),
@@ -291,7 +309,7 @@ export async function verifyPublicEndpoint(
     if (res.status === 401 && metadata === `${origin}/.well-known/oauth-protected-resource`) {
       checks.push({
         id: 'mcp-unauthorized',
-        label: 'MCP auth challenge (POST /mcp)',
+        label: `MCP auth challenge (POST ${mcpPath})`,
         ok: true,
         status: 'pass',
         httpStatus: res.status,
@@ -300,7 +318,7 @@ export async function verifyPublicEndpoint(
     } else if (res.status === 401) {
       checks.push({
         id: 'mcp-unauthorized',
-        label: 'MCP auth challenge (POST /mcp)',
+        label: `MCP auth challenge (POST ${mcpPath})`,
         ok: false,
         status: 'fail',
         httpStatus: res.status,
@@ -310,11 +328,11 @@ export async function verifyPublicEndpoint(
     } else {
       checks.push({
         id: 'mcp-unauthorized',
-        label: 'MCP auth challenge (POST /mcp)',
+        label: `MCP auth challenge (POST ${mcpPath})`,
         ok: false,
         status: 'fail',
         httpStatus: res.status,
-        detail: `POST /mcp returned HTTP ${res.status} (expected 401)`,
+        detail: `POST ${mcpPath} returned HTTP ${res.status} (expected 401)`,
         hint: 'Do not place Cloudflare Access, a browser/JS challenge, or basic auth in front of /mcp* or /oauth/*.',
       })
     }
@@ -324,11 +342,11 @@ export async function verifyPublicEndpoint(
     if (isTlsErr) tlsValid = false
     checks.push({
       id: 'mcp-unauthorized',
-      label: 'MCP auth challenge (POST /mcp)',
+      label: `MCP auth challenge (POST ${mcpPath})`,
       ok: false,
       status: isTlsErr ? 'fail' : 'unreachable',
       detail: isTlsErr ? `TLS validation failed (${described})` : `Unreachable (${described})`,
-      hint: 'Verify DNS, TLS, and proxy routing for POST /mcp.',
+      hint: `Verify DNS, TLS, and proxy routing for POST ${mcpPath}.`,
     })
   }
 
@@ -492,6 +510,7 @@ export interface ConfigureHttpsStepOptions {
   output: Output
   existingPublicUrl?: string
   isDarwin?: boolean
+  allowPublicMacos?: boolean
   caddyfilePath?: string
   runFn?: typeof run
   whichFn?: (cmd: string) => string | null
@@ -791,6 +810,14 @@ export async function runConfigureHttpsStep(options: ConfigureHttpsStepOptions):
     return {
       method: 'existing', publicUrl, domain: null, notes: ['Termux uses a manually managed HTTPS proxy or tunnel.'],
       action: { kind: 'instructions', lines: [`Forward to http://127.0.0.1:${port}; do not expose the HTTP listener directly.`] },
+    }
+  }
+  if (isDarwin && options.allowPublicMacos) {
+    const publicUrl = await askOrigin('Fixed HTTPS origin (configure your own TLS proxy/tunnel)', existingOrigin ?? `http://127.0.0.1:${port}`)
+    return {
+      method: 'existing', publicUrl, domain: null,
+      notes: ['macOS uses a manually managed fixed origin. Full access is not a sandbox.'],
+      action: { kind: 'instructions', lines: [`Forward to http://127.0.0.1:${port}; never expose the HTTP listener directly.`] },
     }
   }
   if (isDarwin) {

@@ -229,7 +229,7 @@ export class JobManager {
         if (this.config.execBackend === 'local') {
           // Full access keeps host networking, so this is an opt-in constrained path for package
           // managers (proxy environment), not a network boundary.
-          bridge = await startEgressBridge({ socketPath: egress.socketPath })
+          bridge = await startEgressBridge({ socketPath: egress.socketPath, port: 0 })
         }
       }
       const stdinOpen = input.stdinOpen === true

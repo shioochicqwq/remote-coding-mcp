@@ -20,6 +20,84 @@ Target: a single Debian/Ubuntu host with an unprivileged service user, `bubblewr
 
 Python is not required, and pip is not validated inside the sandbox.
 
+## Quick Connect (experimental)
+
+Install Git, ripgrep, Node.js, bubblewrap (Linux), and your chosen tunnel CLI
+from its official distribution. Run as a regular user, never sudo:
+
+```bash
+rcm quick
+# temporary automatic fallback (CF -> Tunnl.gg -> localhost.run)
+rcm quick --provider auto --repos owner/repo
+# stable SSH URL; link a dedicated SSH key to your Tunnl.gg account first
+rcm quick --provider tunnl-stable --ssh-key "$HOME/.ssh/rcm_tunnl"
+# ngrok automatically uses the account's dev domain; prompts for its agent token
+rcm quick --provider ngrok
+# signed-in Tailscale device; Funnel must be enabled
+rcm quick --provider tailscale
+# Termux and macOS require explicitly accepting full access
+rcm quick --full-access
+# Windows native (experimental; non-elevated user)
+rcm quick --experimental-windows --full-access
+# Other client presets and read-only provider detection
+rcm quick --client chatgpt --provider ngrok
+rcm quick --list-providers --json
+```
+
+The wizard defaults to Automatic (temporary) and lists providers supported on the current OS. Windows currently offers Cloudflare Quick/Named, ngrok and custom HTTPS; its Automatic mode uses Cloudflare Quick only. macOS also offers SSH providers; managed Tailscale Funnel is gated until desktop lifecycle validation. Use a custom HTTPS endpoint for other tunnels. All native desktop Quick Connect paths are experimental. Windows checks private native ACLs before using any credentials or starting OAuth. macOS Quick Connect's explicit full-access consent is the public HTTPS opt-in. Linux retains its sandbox default.
+Missing executables get provider-specific official installation guidance; RCM
+does not download or execute unverified binaries or elevate privileges.
+SSH providers use strict host-key verification. Before using them, verify and
+trust the provider host key following its documentation. For Tunnl.gg Stable,
+run `ssh -t -i KEY -o IdentitiesOnly=yes link@proxy.tunnl.gg` and follow the
+one-time account-linking instructions. An encrypted key may be used via an
+already-unlocked local SSH agent. For ngrok, provide a private
+`--ngrok-token-file` or `NGROK_AUTHTOKEN` instead of the hidden prompt when
+automating restarts. Ngrok inspection is disabled. Tailscale requires a signed-in
+device with Funnel enabled and no existing Serve/Funnel configuration; RCM
+will not overwrite or reset other routes.
+
+For a locally managed Cloudflare Named Tunnel, authorize and provision it once:
+
+```bash
+cloudflared tunnel login
+cloudflared tunnel create rcm
+cloudflared tunnel route dns rcm mcp.example.com
+rcm quick --provider cloudflare-named --origin https://mcp.example.com --credentials-file "$HOME/.cloudflared/TUNNEL_UUID.json"
+```
+
+The command generates its own temporary ingress configuration; it does not
+overwrite DNS records or other tunnel configs. Account login, DNS creation,
+and the tunnel credential are operator-managed for now. With an existing
+reverse proxy, use `rcm quick --provider custom --origin https://mcp.example.com
+--port 3101` and forward to that loopback gate. All providers are experimental
+and require live end-to-end verification.
+
+Use `gh auth login`, an explicit `--github-token-file`, or enter the token
+through the hidden prompt. Quick Connect does not save the GitHub token.
+Its private state lives under `~/.local/share/remote-coding-mcp/quick` on Linux/Termux, `~/Library/Application Support/remote-coding-mcp/quick` on macOS, and `%LOCALAPPDATA%/remote-coding-mcp/quick` on Windows. Each explicitly selected provider has its own profile (auto and CF Quick share one); non-Gemini client presets have their own profiles as well. Changing a preset/provider does not migrate existing workspaces. Workspaces persist within that profile. Temporary profiles
+rotate OAuth credentials every launch. Stable profiles retain their
+client ID, secret and issuer when origin and callback are unchanged.
+If the stable origin or callback changes, use `--rebind` explicitly to
+rotate the credentials and then reconnect the MCP client. Never silently
+change an active OAuth issuer. Stable managed providers retry process exits
+at the same origin; a changed hostname or exhausted retries ends the session.
+Auto fallback is used only during initial tunnel allocation, before binding
+OAuth, and only among temporary providers. It does not silently migrate an
+existing binding or workspaces to a different provider.
+
+The public gate forwards only MCP, OAuth discovery/exchange and health routes.
+A per-session response marker verifies the public endpoint routes to the
+actual local instance. Ctrl+C stops the foreground server and managed tunnel.
+If a crash leaves active.lock, verify the previous process stopped before
+removing it. Cloudflare Quick Tunnels have no uptime guarantee, cap in-flight
+requests at 200 and do not support SSE. Other free providers also have
+limits; a stable URL does not guarantee uptime. Native macOS and Windows require live tunnel and logged-in desktop validation.
+
+Provider documentation: [Cloudflare](https://developers.cloudflare.com/tunnel/),
+[Tunnl.gg](https://tunnl.gg/docs), [localhost.run](https://localhost.run/docs/),
+[ngrok](https://ngrok.com/docs/start), [Tailscale Funnel](https://tailscale.com/docs/reference/tailscale-cli/funnel).
+
 ## Native Termux (experimental)
 
 Use the current Termux packages and a checkout under the app's private HOME, not
@@ -78,9 +156,9 @@ Offline / local tarball install (e.g., preview builds built from source):
 
 ```bash
 npm ci && npm run build
-npm run build:release -- --version 0.5.0 --with-node
+npm run build:release -- --version 0.5.1 --with-node
 sudo bash scripts/install.sh \
-  --tarball release-artifacts/remote-coding-mcp-0.5.0-linux-x64.tar.gz \
+  --tarball release-artifacts/remote-coding-mcp-0.5.1-linux-x64.tar.gz \
   --sha256sums release-artifacts/SHA256SUMS
 ```
 
@@ -101,7 +179,9 @@ On a systemd host, change a single setting with `sudo rcm config [github|repos|e
 
 ### Other platforms and local development
 
-- **macOS (`launchd`, experimental, trusted local host only)**: install `git`, `ripgrep`, and `node` with Homebrew, build from source, and run setup under your login user (without `sudo`):
+Native macOS / Windows CI builds a portable tar.gz / ZIP using `npm run build:desktop`, with production dependencies only, launchers and SHA-256 sidecar. These archives require a locally installed Node.js >=20.19, Git and ripgrep; there is no Electron, browser bundle or administrator install. Extract to a stable directory, run `./rcm version`, then use the platform-specific setup below. The artifacts are CI previews until native verification succeeds.
+
+- **macOS (`launchd`, experimental, trusted single-operator host)**: install `git`, `ripgrep`, and `node` with Homebrew, build from source, and run setup under your login user (without `sudo`):
   ```bash
   brew install git ripgrep node
   git clone https://github.com/shioochicqwq/remote-coding-mcp.git && cd remote-coding-mcp
@@ -109,7 +189,24 @@ On a systemd host, change a single setting with `sudo rcm config [github|repos|e
   node bin/rcm.mjs setup --non-interactive --port 3101 --public-url http://127.0.0.1:3101 --repos owner/repo --full-access --yes
   ```
   Manage the background agent with `node bin/rcm.mjs start|stop|restart|status|logs`.
-- **Windows / WSL2**: for isolated production mode, run inside **WSL2** (Debian/Ubuntu) using the Linux installer above. For native Windows local development, use Git Bash (`node bin/rcm.mjs dev --init` then `node bin/rcm.mjs dev`).
+  For cloud-hosted MCP clients, opt in to an externally managed fixed HTTPS origin:
+  ```bash
+  node bin/rcm.mjs setup --full-access --allow-public-macos --public-url https://mcp.example.com
+  ```
+  Use a trusted TLS reverse proxy or named tunnel to the selected loopback port;
+  do not publish the raw listener. Keep the same origin for OAuth. This is
+  explicit remote access to an unsandboxed login account, not Linux isolation.
+  Use a dedicated account/host and a narrowly scoped GitHub token. Re-pass the
+  flag when regenerating the LaunchAgent for a public endpoint.
+
+- **Windows / WSL2**: for isolated production mode, run inside **WSL2** (Debian/Ubuntu) using the Linux installer above. For native Windows, use Git Bash, install Node.js >=20.19, Git and ripgrep, then build from source or extract the experimental desktop ZIP to a stable local folder. From the package use `./rcm` (Git Bash) or `rcm.cmd` (cmd); from source use `node bin/rcm.mjs`:
+
+  ```bash
+  node bin/rcm.mjs setup --experimental-windows --full-access
+  node bin/rcm.mjs serve
+  ```
+
+  Run as a non-elevated user. Setup uses owner/SYSTEM-only native ACLs, rejects reparse points and unsafe existing directories, registers Gemini OAuth, and starts no Windows service. Connect via an existing fixed HTTPS proxy/tunnel targeting the loopback port. Reuse the configured origin across launches. There is no command sandbox, and native OAuth support is experimental pending non-elevated native validation; WSL2 remains the recommended isolated deployment. For local development use `node bin/rcm.mjs dev --init` then `node bin/rcm.mjs dev`. The management CLI defaults to `%LOCALAPPDATA%\remote-coding-mcp`; source dev mode can keep its separate checkout-local state. Native desktop CI covers Windows and macOS file/Git/shell/MCP smoke checks; it does not replace an actual logged-in desktop and tunnel test.
 - **Docker Compose (local development)**: create `.env` with `MCP_BEARER_TOKEN` (e.g. `openssl rand -hex 32`), `GITHUB_TOKEN`, and `ALLOWED_REPOS`, then run:
   ```bash
   docker compose -f deploy/compose.yaml up -d --build
@@ -143,7 +240,7 @@ Build on a trusted machine or on the host:
 ```bash
 npm ci --ignore-scripts
 npm run build
-scripts/build-release.sh --version 0.5.0   # optional: verified tarball + SHA256SUMS
+scripts/build-release.sh --version 0.5.1   # optional: verified tarball + SHA256SUMS
 ```
 
 Install into a root-owned, versioned directory. The service never writes to it:

@@ -1,6 +1,6 @@
 {
   "name": "remote-coding-mcp",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Self-hosted MCP server providing persistent, sandboxed remote coding workspaces backed by GitHub, with a manual OAuth client registry.",
   "type": "module",
   "private": true,
@@ -17,6 +17,7 @@
     "start": "node dist/src/index.js",
     "test": "npm run build && node --test dist/tests/*.test.js",
     "verify:mcp": "npm run build && node dist/tests/verify-mcp-compat.js",
+    "build:desktop": "npm run build && node scripts/build-desktop-release.mjs",
     "build:release": "bash scripts/build-release.sh",
     "measure:tools": "node scripts/measure-tools.mjs"
   },

@@ -17,6 +17,10 @@ Gemini App / MCP Client
  Isolated Workspaces + GitHub
 ```
 
+## 快速体验（无需域名）
+
+安装 Git、ripgrep、Node.js 和 cloudflared 后，以普通用户运行 `rcm quick`（或源码构建后运行 `node bin/rcm.mjs quick`）。首次配置仓库与 GitHub 凭据，选择免注册的临时隧道，或 Tunnl.gg Stable / ngrok / Tailscale Funnel 等固定地址方案；也支持已有 Cloudflare 命名隧道及自定义反代。固定地址重启时保留 OAuth 绑定，临时地址则需重新接入。Linux 默认使用 bubblewrap；Termux/macOS 需显式 `--full-access`，Windows 另需 `--experimental-windows`。桌面连接尚待原生验证；使用 `rcm quick --list-providers` 查看本机支持的入口。实验性前台体验，详见 [部署指南](docs/DEPLOYMENT.md#quick-connect-experimental)。
+
 ## 一键安装
 
 在 Linux（`x86_64` / `arm64`，`systemd`）主机上运行一条命令，剩余配置全部交给交互式 CLI：
@@ -34,7 +38,7 @@ curl -fsSL https://raw.githubusercontent.com/shioochicqwq/remote-coding-mcp/main
 5. **Gemini OAuth 凭证与服务启动** — 注册或复用 Gemini OAuth 客户端、写入 `0600` 受保护机密文件并启动 `systemd` 服务。
 6. **实时连接确认** — 轮询服务端握手遥测，当你在 Gemini App 中完成添加与授权后立即确认连通（可用 `--no-wait` 跳过）。
 
-> 如需跳过或稍后查看/轮换 Gemini 接入信息，随时运行 `sudo rcm connect`（加 `--verify` 可同时检测公网端点）。
+> 随时运行 `sudo rcm connect` 查看或轮换接入信息。使用 `--client chatgpt`（或 `claude`、`cursor`、`codex`）选择其他客户端；`rcm connect --check --runtime native` 仅检查公网端点和目标路由，不创建凭据。
 
 ## 核心能力与安全模型
 
@@ -71,10 +75,10 @@ curl -fsSL https://raw.githubusercontent.com/shioochicqwq/remote-coding-mcp/main
 | --- | --- | --- | --- |
 | **Linux（`x86_64` / `arm64`）** | 官方一键发布包（`install.sh`） | `systemd` + `bubblewrap` 沙箱（默认生产模式） | 推荐 Debian / Ubuntu；也支持 Fedora、Arch、Alpine 依赖引导 |
 | **Windows（WSL2）** | WSL2 内运行 Linux 一键发布包 | `systemd` + `bubblewrap`（需开启用户命名空间） | 推荐在 Debian / Ubuntu WSL2 发行版中部署 |
-| **macOS** | 从源码构建（无官方 tarball） | `launchd` 用户代理 + `--full-access`（实验性） | 仅限本地环回与可信单人主机，无 `bubblewrap` 沙箱 |
+| **macOS** | 源码构建或实验性便携包（CI 验证中） | `launchd` 用户代理 + `--full-access`（实验性） | 默认仅环回；可信单用户可显式开启固定 HTTPS 公网接入（`--allow-public-macos`），无沙箱，待原生 CI 验证 |
 | **Docker Compose** | 从源码构建（`deploy/compose.yaml`） | 容器内本地开发模式（Bearer Token 认证） | 面向本地开发验证，不含 `bubblewrap` 隔离 |
 | **Android（Termux）** | 从源码安装（`bash scripts/install-termux.sh`） | `rcm serve` 前台运行 + 显式 `--full-access`（实验性） | 无内核沙箱，仅限可信单用户；尚需真机验证 |
-| **Windows（原生）** | 从源码构建（无官方 tarball） | Git Bash 本地开发（`node bin/rcm.mjs dev`） | 仅用于本地开发，无 `systemd` / `bubblewrap` 沙箱 |
+| **Windows（原生）** | 源码构建或实验性便携包（CI 验证中） | Git Bash 优先；`rcm serve` 前台运行 | 实验性单用户 OAuth（`--experimental-windows --full-access`）；无沙箱，必须通过 Windows ACL 检查，待真机验证 |
 
 ## 进阶文档
 
@@ -88,3 +92,7 @@ curl -fsSL https://raw.githubusercontent.com/shioochicqwq/remote-coding-mcp/main
 - [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md) — 安装、沙箱、OAuth、TLS 与网络排障
 - [`docs/REUSE-DECISION.md`](docs/REUSE-DECISION.md) — 外部编码 harness 复用评估与决策记录
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`SECURITY.md`](SECURITY.md) · [`LICENSE`](LICENSE)
+
+## 致谢
+
+macOS / Windows 原生适配与便携发行的设计参考了 [ssesweb/chatgpt-local-control-mcp](https://github.com/ssesweb/chatgpt-local-control-mcp) 的跨平台进程管理、用户级启动和隧道接入思路。RCM 保持独立实现与自身的 OAuth、权限和执行边界。

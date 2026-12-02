@@ -317,8 +317,17 @@ export class OAuthService {
       isAllowedRedirectUri(uri, this.allowDevelopmentRedirects)
   }
 
+  // Windows performs native descriptor checks through a child process. Share
+  // the in-flight scan, but never retain it across requests after completion.
+  private windowsRegistryScan?: ReturnType<typeof listManualClients>
+
+  private readManualClients(registry: string) {
+    if (process.platform !== 'win32') return listManualClients(registry)
+    return this.windowsRegistryScan ??= listManualClients(registry).finally(() => { this.windowsRegistryScan = undefined })
+  }
+
   private async readState(): Promise<OAuthState> {
-    const manualClients = this.config.oauthClientRegistry ? await listManualClients(this.config.oauthClientRegistry) : undefined
+    const manualClients = this.config.oauthClientRegistry ? await this.readManualClients(this.config.oauthClientRegistry) : undefined
     try {
       const file = await fs.open(this.stateFile, 'r')
       try {
