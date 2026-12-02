@@ -22,7 +22,7 @@ export const MAIN_USAGE = [
   'Usage: rcm <command> [options]',
   '',
   'Getting started:',
-  '  setup                 interactive 5-step setup wizard (or --non-interactive with flags)',
+  '  setup                 interactive 6-step setup wizard (or --non-interactive with flags)',
   '  connect               register or reuse the Gemini OAuth client and show connection details',
   '  status                concise overview of service, endpoint, GitHub, runtime, Gemini & workspaces',
   '  doctor [--json]       read-only diagnostics with reasons, impact and next steps',

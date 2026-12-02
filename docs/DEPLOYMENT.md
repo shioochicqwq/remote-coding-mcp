@@ -8,12 +8,12 @@ Target: a single Debian/Ubuntu host with an unprivileged service user, `bubblewr
 
 | Requirement | Why |
 |---|---|
-| Debian/Ubuntu on x86-64 or arm64 | The sandbox launcher uses Linux namespaces. Windows and macOS hosts are not supported. |
+| Linux (`x86_64` or `arm64`, Debian/Ubuntu recommended) with `systemd` | Official release tarballs and the `bubblewrap` sandbox launcher require Linux namespaces and `systemd`. For macOS, Windows/WSL2, or Docker Compose, see [Other platforms and local development](#other-platforms-and-local-development). |
 | Root or `sudo` | Creates a service user, a mount unit, and a systemd unit. |
 | `bubblewrap` ≥ 0.12 | The sandbox launcher. |
 | `git` ≥ 2.40, `ripgrep`, `ca-certificates` | Workspace Git, `grep`, and HTTPS to GitHub. |
 | Unprivileged user namespaces enabled | `bwrap` needs `clone(CLONE_NEWUSER)`. |
-| Node.js ≥ 20.19 | Runtime. A release carries its own `bin/node`. |
+| Node.js ≥ 20.19 | Runtime (used unless the release archive was built with `--with-node`). |
 | `curl`, `tar`, `sha256sum` | The installer downloads and verifies the release archive. |
 | A GitHub credential scoped to the repositories you will expose | The server holds it in the control plane. |
 | A hostname you control, or a Cloudflare Tunnel | MCP clients require HTTPS. |
@@ -29,7 +29,7 @@ curl -fsSL https://raw.githubusercontent.com/shioochicqwq/remote-coding-mcp/main
 
 The script verifies the arch, root, and prerequisites (offering distro-appropriate installs for missing `git`, `ripgrep`, `bubblewrap`, or Node.js ≥ 20.19), downloads `remote-coding-mcp-<version>-linux-<arch>.tar.gz` and `SHA256SUMS` from the GitHub release, verifies the checksum, extracts into `<prefix>/releases/<version>`, and points `<prefix>/isolated-current` at it. It then runs `bin/rcm.mjs setup`:
 
-- From a terminal, the script runs the setup CLI shipped in the selected archive; it reattaches `/dev/tty` when stdin is piped from `curl`. A release containing the 5-step wizard covers environment and sandbox checks → GitHub and `ALLOWED_REPOS` → coding runtime and isolation → HTTPS endpoint → Gemini OAuth client and systemd service. Older stable archives do not gain the wizard or `rcm connect` just by using the installer from `main`.
+- From a terminal, the script runs the setup CLI shipped in the selected archive; it reattaches `/dev/tty` when stdin is piped from `curl`. A release containing the 6-step wizard covers environment & dependency check → GitHub authentication & `ALLOWED_REPOS` → coding runtimes & isolation → HTTPS endpoint & live verification → Gemini OAuth client & systemd service → live Gemini connection confirmation (pass `--no-wait` to skip the Step 6 wait). Older stable archives do not gain the wizard or `rcm connect` just by using the installer from `main`.
 - Without a terminal, it stops after installing and prints the release path plus the `rcm setup` command to run.
 - With `--no-setup`, it installs the release without running `rcm setup`. Use the exact follow-up command it prints: the PATH launcher needs a supported `node` on PATH, while the printed command can use the verified bundled Node.
 - With `--non-interactive`, `rcm setup` never prompts and requires `--port`, `--public-url`, and `--repos`.
@@ -55,7 +55,7 @@ curl -fsSL https://raw.githubusercontent.com/shioochicqwq/remote-coding-mcp/main
 
 A non-interactive run installs the service, so a GitHub credential must resolve: `--github-token-file`, an existing `<etc>/github-token`, `GITHUB_TOKEN`, or `gh auth token`. Set up the token file as `0600` root before running.
 
-`install.sh` flags: `--version V`, `--tarball PATH`, `--sha256sums PATH`, `--prefix DIR`, `--non-interactive`, `--no-setup`, `--yes`, `--full-access`, `--sandboxed`, `--help`. It forwards `--etc`, `--var`, `--data`, `--port`, `--public-url`, `--repos`, `--github-token-file`, `--client-name`, `--client-redirect`, `--client-out`, `--no-service`, `--unit-dir`, and `--unit-name` to `rcm setup`. Unknown flags are rejected.
+`install.sh` flags: `--version V`, `--tarball PATH`, `--sha256sums PATH`, `--prefix DIR`, `--non-interactive`, `--no-setup`, `--yes`, `--full-access`, `--sandboxed`, `--no-wait`, `--help`. It forwards `--etc`, `--var`, `--data`, `--port`, `--public-url`, `--repos`, `--github-token-file`, `--client-name`, `--client-redirect`, `--client-out`, `--no-service`, `--no-wait`, `--unit-dir`, and `--unit-name` to `rcm setup`. Unknown flags are rejected.
 
 On a systemd host, change a single setting with `sudo rcm config [github|repos|endpoint|runtime|gemini|advanced]`. On macOS, rerun `rcm setup` as the logged-in user to regenerate the LaunchAgent and its credential files.
 
@@ -103,7 +103,7 @@ Build on a trusted machine or on the host:
 ```bash
 npm ci --ignore-scripts
 npm run build
-scripts/build-release.sh --version 0.2.0   # optional: verified tarball + SHA256SUMS
+scripts/build-release.sh --version 0.3.0   # optional: verified tarball + SHA256SUMS
 ```
 
 Install into a root-owned, versioned directory. The service never writes to it:

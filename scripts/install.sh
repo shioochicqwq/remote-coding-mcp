@@ -41,7 +41,7 @@ Usage: install.sh [options] [-- setup-options]
 Any other supported options are forwarded verbatim to "rcm setup", for example:
   --etc DIR  --var DIR  --data DIR  --port N  --public-url URL  --repos LIST
   --github-token-file FILE  --client-name NAME  --client-redirect URI
-  --client-out FILE  --no-service
+  --client-out FILE  --no-service  --no-wait  --sandboxed
 EOF
 }
 
@@ -495,10 +495,10 @@ OS_NAME="$(uname -s)"
 case "$OS_NAME" in
   Linux) ;;
   Darwin)
-    die "install.sh is for Linux systemd hosts. On macOS, install from source or npm and run 'rcm dev' (or 'rcm setup --full-access' as your normal user)."
+    die "install.sh is for Linux systemd hosts. On macOS, build from source (see docs/DEPLOYMENT.md) and run 'node bin/rcm.mjs dev' (or 'node bin/rcm.mjs setup --full-access' as your normal user)."
     ;;
   *)
-    die "unsupported OS: ${OS_NAME} (install.sh targets Linux; see README for Windows/WSL2 and Docker)"
+    die "unsupported OS: ${OS_NAME} (install.sh targets Linux; see docs/DEPLOYMENT.md for Windows/WSL2 and Docker)"
     ;;
 esac
 
