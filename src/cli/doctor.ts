@@ -1,3 +1,4 @@
+import { assertWindowsPrivatePaths, assertWindowsPrivateFile } from '../platform/windows-acl.js'
 import fs from 'node:fs'
 import path from 'node:path'
 import { isMountPoint, type Layout, installedVersion } from './layout.js'
@@ -72,6 +73,25 @@ function mergeStatus(current: CheckStatus, next: CheckStatus): CheckStatus {
 export async function runDoctor(layout: Layout, options: DoctorOptions = {}): Promise<DoctorReport> {
   const env = loadServerEnv(layout)
   const checks: Check[] = []
+  if (process.platform === 'win32') {
+    const tools = await detectToolchain()
+    const health = await fetchHealth(env.port)
+    checks.push(checkRuntime(layout, tools, true))
+    checks.push(makeCheck('sandbox', 'execution isolation', 'WARN', 'Native Windows is full access, not a sandbox. Use WSL2 for isolated deployment.'))
+    const configured = env.values.ALLOW_WINDOWS_OAUTH === '1' && env.profile === 'isolated' && env.authMode === 'oauth21' && isFullAccess(env) && env.dataDir === layout.dataDir && env.workspaceDir === layout.workspaceDir && env.clientsDir === layout.clientsDir
+    checks.push(makeCheck('config', 'native Windows OAuth profile', configured ? 'PASS' : 'FAIL', configured ? 'Explicit single-user profile configured' : 'Run rcm setup --experimental-windows --full-access.'))
+    try {
+      assertWindowsPrivatePaths([layout.etc, layout.varRoot, layout.dataDir, layout.workspaceDir, layout.clientsDir, layout.clientSecretsDir])
+      for (const file of [layout.envFile, layout.githubTokenFile, layout.ownerPasswordFile]) assertWindowsPrivateFile(file)
+      checks.push(makeCheck('permissions', 'Windows ACLs', 'PASS', 'Configuration and credential roots pass native owner/SYSTEM ACL checks.'))
+    } catch {
+      checks.push(makeCheck('permissions', 'Windows ACLs', 'FAIL', 'Native ACL verification failed or configuration is missing. Run as a non-elevated user; do not bypass the ACL checks.'))
+    }
+    checks.push(makeCheck('foreground', 'foreground service', health.health?.ok && health.health.service === 'remote-coding-mcp' ? 'PASS' : 'WARN', health.health?.ok && health.health.service === 'remote-coding-mcp' ? 'Local RCM HTTP service responds' : 'Start with rcm serve; no system service is installed.'))
+    checks.push(await checkOauthEndpoints(env))
+    checks.push(await checkPublicUrl(env, layout))
+    return { ok: !checks.some(check => check.status === 'FAIL'), version: installedVersion(layout) ?? layout.version, checks }
+  }
   const tools = await detectToolchain()
   const isDarwin = process.platform === 'darwin'
   const isTermux = process.platform === 'android'
@@ -393,7 +413,11 @@ function checkConfiguration(layout: Layout, env: ReturnType<typeof loadServerEnv
   else {
     try {
       const base = validatePublicUrl(env.publicBaseUrl)
-      if (isDarwin && !isLoopbackHostname(new URL(base).hostname)) problems.push('The macOS LaunchAgent requires a loopback PUBLIC_BASE_URL')
+      if (isDarwin && !isLoopbackHostname(new URL(base).hostname)) {
+        if (env.values.ALLOW_PUBLIC_MACOS !== '1' || !fullAccess || env.authMode !== 'oauth21' || !env.values.OAUTH_CLIENT_REGISTRY) {
+          problems.push('Public macOS requires explicit ALLOW_PUBLIC_MACOS=1, full access and a manual OAuth registry')
+        } else warnings.push('Public macOS full-access service; trusted single operator only')
+      }
     } catch (error) {
       problems.push(error instanceof CliError ? error.message : String(error))
     }

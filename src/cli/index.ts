@@ -24,6 +24,7 @@ export const MAIN_USAGE = [
   '',
   'Getting started:',
   '  setup                 interactive 6-step setup wizard (or --non-interactive with flags)',
+  '  quick                 temporary or fixed HTTPS tunnel + Gemini OAuth (foreground)',
   '  connect               register or reuse the Gemini OAuth client and show connection details',
   '  status                concise overview of service, endpoint, GitHub, runtime, Gemini & workspaces',
   '  doctor [--json]       read-only diagnostics with reasons, impact and next steps',
@@ -40,7 +41,7 @@ export const MAIN_USAGE = [
   '  workspace list|clean|share|unshare        inspect, clean, or share workspace checkouts',
   '  model setup|status|test                   configure, inspect and probe the model broker',
   '  proxy init <caddy|cloudflared|tailscale>  generate HTTPS reverse-proxy config snippets',
-  '  serve                                    start configured OAuth service in foreground (Termux)',
+  '  serve                                    start configured OAuth service in foreground (Termux / experimental Windows)',
   '  dev [--init]                              start local dev server with .env loading',
   '  start|stop|restart                        control the systemd / launchd service directly',
   '  version                                   print CLI, Node and release information',
@@ -128,6 +129,7 @@ export async function main(argv: readonly string[]): Promise<number> {
     }
     if (command === 'version' || command === '--version' || command === '-v') return await runVersion(rest)
     if (command === 'setup') return await runSetup(rest)
+    if (command === 'quick') return await (await import('./quick.js')).runQuick(rest)
     if (command === 'connect') return await runConnect(rest)
     if (command === 'config') return await runConfig(rest)
     if (command === 'serve') return await runServe(rest)
