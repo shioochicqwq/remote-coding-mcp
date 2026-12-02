@@ -1,4 +1,5 @@
-import { execFileSync } from 'node:child_process'
+import { execFile, execFileSync, type ExecFileSyncOptionsWithStringEncoding } from 'node:child_process'
+import { promisify } from 'node:util'
 import fs from 'node:fs'
 import path from 'node:path'
 
@@ -14,7 +15,7 @@ $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $sid = $identity.User
 $system = [Security.Principal.SecurityIdentifier]::new('S-1-5-18')
 $principal = [Security.Principal.WindowsPrincipal]::new($identity)
-if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Run as a non-elevated Windows user.' }
+if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { [Console]::WriteLine('RCM_ACL_ELEVATED'); exit 0 }
 foreach ($p in $req.paths) {
   $full = [IO.Path]::GetFullPath($p)
   if ($full -notmatch '^[A-Za-z]:\\') { throw 'Local drive path required.' }
@@ -57,23 +58,56 @@ export function windowsAclCommand(paths: readonly string[], initialize = false):
   return Buffer.from(SCRIPT.replace('__REQUEST__', request), 'utf16le').toString('base64')
 }
 
-export function assertWindowsPrivatePaths(paths: readonly string[], initialize = false): void {
+const execWindowsPowerShell = promisify(execFile)
+
+function windowsAclInvocation(paths: readonly string[], initialize: boolean) {
   if (process.platform !== 'win32') throw new Error('Windows ACL verification is only supported on Windows.')
   if (!paths.length || paths.some(p => !/^[A-Za-z]:\\/.test(p) || p.slice(2).includes(':') || path.win32.normalize(p) !== p || p.split('\\').some(part => /[. ]$/.test(part)))) throw new Error('Canonical local Windows paths required.')
-  // Avoid PATH search / PowerShell profile code. No credential data is passed.
   const root = process.env.SystemRoot
   if (!root || !/^[A-Za-z]:\\/.test(root)) throw new Error('Windows SystemRoot unavailable.')
   const exe = path.join(root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
-  // Batch at most eight paths: Windows has a command line length limit.
-  for (let i = 0; i < paths.length; i += 8) {
-    const batch = paths.slice(i, i + 8)
-    const result = execFileSync(exe, ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', windowsAclCommand(batch, initialize)], {
-      encoding: 'utf8', timeout: 20_000, maxBuffer: 64 * 1024, windowsHide: true,
-      env: { SystemRoot: root, WINDIR: root, PATH: path.join(root, 'System32'), TEMP: process.env.TEMP, TMP: process.env.TMP },
-      stdio: ['ignore', 'pipe', 'pipe'],
-    })
-    if (result.trim() !== 'RCM_ACL_OK') throw new Error('Windows ACL verification failed.')
+  // Windows PowerShell needs the logon directories and native module search paths
+  // even with profiles disabled. Do not pass RCM, OAuth or GitHub credentials.
+  const env: NodeJS.ProcessEnv = {
+    SystemRoot: root, WINDIR: root, PATH: path.join(root, 'System32'),
+    ComSpec: path.join(root, 'System32', 'cmd.exe'),
+    PSModulePath: path.join(path.dirname(exe), 'Modules'),
   }
+  for (const key of ['ProgramFiles', 'ProgramData', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'HOMEDRIVE', 'HOMEPATH', 'TEMP', 'TMP']) {
+    if (process.env[key]) env[key] = process.env[key]
+  }
+  const args: string[][] = []
+  for (let i = 0; i < paths.length;) {
+    let count = Math.min(8, paths.length - i)
+    let encoded = windowsAclCommand(paths.slice(i, i + count), initialize)
+    // Leave headroom for executable/flags within CreateProcess's UTF-16 limit.
+    while (encoded.length > 30_000 && count > 1) encoded = windowsAclCommand(paths.slice(i, i + --count), initialize)
+    if (encoded.length > 30_000) throw new Error('Windows ACL path is too long.')
+    args.push(['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded])
+    i += count
+  }
+  const options: ExecFileSyncOptionsWithStringEncoding = {
+    cwd: root, encoding: 'utf8', timeout: 30_000, maxBuffer: 64 * 1024, windowsHide: true, env,
+  }
+  return { exe, args, options }
+}
+
+function checkAclResult(result: string): void {
+  if (result.trim() === 'RCM_ACL_ELEVATED') throw new Error('Run as a non-elevated Windows user.')
+  if (result.trim() !== 'RCM_ACL_OK') throw new Error('Windows ACL verification failed.')
+}
+
+export function assertWindowsPrivatePaths(paths: readonly string[], initialize = false): void {
+  const { exe, args, options } = windowsAclInvocation(paths, initialize)
+  for (const batch of args) {
+    checkAclResult(execFileSync(exe, batch, { ...options, stdio: ['ignore', 'pipe', 'pipe'] }))
+  }
+}
+
+// Request-path checks must not block Node's event loop on the OS process.
+export async function assertWindowsPrivatePathsAsync(paths: readonly string[]): Promise<void> {
+  const { exe, args, options } = windowsAclInvocation(paths, false)
+  for (const batch of args) checkAclResult((await execWindowsPowerShell(exe, batch, options)).stdout)
 }
 
 /** Protect only a newly created empty directory. Existing ACLs are checked, not rewritten. */

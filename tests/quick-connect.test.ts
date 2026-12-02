@@ -158,17 +158,20 @@ test('Quick gate end-to-end OAuth preflight, PKCE token exchange and authenticat
     runtimeProvider: 'native', runtimeToolMode: 'compatible', enabledRuntimeProviders: ['native'],
     modelBrokerSocket: '', allowProtectedBranchPush: false,
   }))
-  gate.setTarget(server.port)
+  gate.setTarget(server.port, { discoveryOnly: true })
   const preflight = await verifyPublicEndpoint(origin, { timeoutMs: 3000 })
   assert.equal(preflight.ok, true, JSON.stringify(preflight.checks))
   assert.equal((await fetch(origin + '/healthz')).headers.get('x-rcm-quick-session'), gate.sessionId)
   assert.equal((await fetch(origin + '/internal/connection-status')).status, 404)
   const verifier = randomBytes(32).toString('base64url')
-  const auth = await fetch(origin + '/oauth/authorize?' + new URLSearchParams({
+  const authUrl = origin + '/oauth/authorize?' + new URLSearchParams({
     client_id: id, redirect_uri: callback, response_type: 'code',
     code_challenge: createHash('sha256').update(verifier).digest('base64url'),
     code_challenge_method: 'S256', state: 'fixture',
-  }), { redirect: 'manual' })
+  })
+  assert.equal((await fetch(authUrl, { redirect: 'manual' })).status, 503)
+  gate.setTarget(server.port)
+  const auth = await fetch(authUrl, { redirect: 'manual' })
   assert.equal(auth.status, 302)
   const code = new URL(auth.headers.get('location')!).searchParams.get('code')!
   const tokenResponse = await fetch(origin + '/oauth/token', { method: 'POST', body: new URLSearchParams({

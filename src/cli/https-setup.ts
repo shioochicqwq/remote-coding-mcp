@@ -68,7 +68,7 @@ export async function verifyPublicEndpoint(
   rawOrigin: string,
   options: VerifyPublicEndpointOptions = {},
 ): Promise<PublicEndpointVerification> {
-  const origin = rawOrigin.trim().replace(/\/+$/, '')
+  let origin = rawOrigin.trim().replace(/\/+$/, '')
   const request = options.httpRequestFn ?? httpRequest
   // Discovery is origin-bound. A redirect is a configuration failure, not a successful probe.
   const req: typeof httpRequest = (url, opts) => request(url, { ...opts, redirects: 0 })
@@ -77,14 +77,15 @@ export async function verifyPublicEndpoint(
 
   let parsedUrl: URL
   try {
-    parsedUrl = new URL(validatePublicUrl(origin))
+    origin = validatePublicUrl(origin)
+    parsedUrl = new URL(origin)
   } catch {
     const failedCheck: EndpointCheckItem = {
       id: 'healthz',
       label: 'Health check (/healthz)',
       ok: false,
       status: 'fail',
-      detail: `Invalid origin URL "${rawOrigin}"`,
+      detail: 'Invalid endpoint origin.',
       hint: 'Set PUBLIC_BASE_URL to a canonical HTTPS origin such as https://mcp.example.com.',
     }
     return {
@@ -94,7 +95,7 @@ export async function verifyPublicEndpoint(
       tlsValid: false,
       health: null,
       checks: [failedCheck],
-      summary: `Invalid endpoint origin "${rawOrigin}"`,
+      summary: 'Invalid endpoint origin.',
       nextSteps: ['Run "rcm config" to update your network endpoint.', 'Run "rcm doctor" to re-verify.'],
     }
   }
@@ -152,7 +153,7 @@ export async function verifyPublicEndpoint(
           ok: true,
           status: 'pass',
           httpStatus: res.status,
-          detail: `OK (version ${parsed.version ?? 'unknown'}${certNote})`,
+          detail: `OK (version ${parsed.version && /^[0-9A-Za-z.+-]{1,80}$/.test(parsed.version) ? parsed.version : 'unknown'}${certNote})`,
         })
       }
     }

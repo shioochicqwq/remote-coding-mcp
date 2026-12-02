@@ -279,17 +279,11 @@ export async function runQuick(argv: readonly string[]): Promise<number> {
       void current.exited.then(() => { if (tunnel === current) { tunnelExited = true; gate?.setTarget(null) } })
     }
     observe(tunnel)
-    const sessionStarted = Date.now()
-    const binding = stable
-      ? await issueStableClient(root, layout.clientsDir, origin, redirect, booleanFlag(parsed.flags, 'rebind'), client.label)
-      : { clientId: await issueQuickClient(layout.clientsDir, secretFile, redirect, client.label), secretFile, reused: false }
-    const { clientId } = binding
-    secretFile = binding.secretFile
     const { startRemoteCodingServer } = await import('../server.js')
     server = await startRemoteCodingServer({ ...config, publicBaseUrl: origin })
     if (abort.signal.aborted) return 0
     if (tunnelExited) throw new CliError('Quick Tunnel exited during startup.')
-    gate.setTarget(server.port)
+    gate.setTarget(server.port, { discoveryOnly: true })
     // The hostname banner can precede edge readiness. Retry bounded, credential-free discovery.
     const check = async () => {
       const verification = await verifyPublicEndpoint(origin, { timeoutMs: 2500 })
@@ -305,6 +299,15 @@ export async function runQuick(argv: readonly string[]): Promise<number> {
     renderEndpointVerification(verification, output)
     if (tunnelExited) throw new CliError('Quick Tunnel exited during verification.')
     if (!verification.ok || !ours) throw new CliError('Tunnel did not pass public OAuth preflight or points to another instance.')
+    const sessionStarted = Date.now()
+    const binding = stable
+      ? await issueStableClient(root, layout.clientsDir, origin, redirect, booleanFlag(parsed.flags, 'rebind'), client.label)
+      : { clientId: await issueQuickClient(layout.clientsDir, secretFile, redirect, client.label), secretFile, reused: false }
+    const { clientId } = binding
+    secretFile = binding.secretFile
+    if (abort.signal.aborted) return 0
+    if (tunnelExited) throw new CliError('Quick Tunnel exited during client setup.')
+    gate.setTarget(server.port)
     output.line('')
     output.line(`MCP URL:       ${origin}/mcp`)
     output.line(`Client ID:     ${clientId}`)

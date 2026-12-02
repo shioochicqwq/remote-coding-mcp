@@ -62,8 +62,10 @@ export async function startRemoteCodingServer(config: ServerConfig, options: {
     assertWindowsPrivatePaths([config.dataDir, config.workspaceDir, config.oauthClientRegistry])
     const state = path.join(config.dataDir, 'state')
     try {
-      const entries = await fs.readdir(state)
+      const info = await fs.lstat(state)
       assertWindowsPrivatePaths([state])
+      if (!info.isDirectory()) throw new Error('Windows state must be a private directory.')
+      const entries = await fs.readdir(state)
       for (const entry of entries) assertWindowsPrivateFile(path.join(state, entry))
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error

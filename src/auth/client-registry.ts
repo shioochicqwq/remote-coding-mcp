@@ -1,7 +1,7 @@
 import crypto from 'node:crypto'
 import fs from 'node:fs/promises'
 import path from 'node:path'
-import { assertWindowsPrivatePaths } from '../platform/windows-acl.js'
+import { assertWindowsPrivatePaths, assertWindowsPrivatePathsAsync } from '../platform/windows-acl.js'
 
 export const CLIENT_ID = /^rcm_[a-f0-9]{24}$/
 const CLIENT_HASH = /^[A-Za-z0-9_-]{43}$/
@@ -42,14 +42,14 @@ const fileFor = (dir: string, id: string) => path.join(dir, `${id}.json`)
 
 export async function listManualClients(dir: string): Promise<ManualClient[]> {
   const windows = process.platform === 'win32'
-  if (windows) assertWindowsPrivatePaths([dir])
+  if (windows) await assertWindowsPrivatePathsAsync([dir])
   const directory = await fs.lstat(dir)
   if (!directory.isDirectory() || (!windows && (directory.mode & 0o027) !== 0)) {
     throw new Error('Unsafe OAuth client registry permissions')
   }
   const entries = (await fs.readdir(dir)).filter(name => CLIENT_ID.test(name.slice(0, -5)) && name.endsWith('.json'))
   if (entries.length > CLIENT_LIMIT) throw new Error('OAuth client registry is full')
-  if (windows && entries.length) assertWindowsPrivatePaths(entries.map(name => path.join(dir, name)))
+  if (windows && entries.length) await assertWindowsPrivatePathsAsync(entries.map(name => path.join(dir, name)))
   const results: ManualClient[] = []
   for (const name of entries.sort()) {
     const filename = path.join(dir, name)
