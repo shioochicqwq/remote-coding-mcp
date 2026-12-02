@@ -120,6 +120,26 @@ test('full-access dependencies mode routes package managers through the allowlis
   assert.match(install.content[0].text, /RESULT true/)
 })
 
+test('two concurrent full-access dependency jobs use distinct loopback bridges', { timeout: 120_000 }, async (t) => {
+  const { call, workspaceId } = await fixture(t)
+  // The lease keeps one job per checkout, so concurrency is exercised across two workspaces.
+  const otherOpened = await call('open_workspace', { repository, task: 'deps fixture 2' })
+  assert.ok(!otherOpened.isError, otherOpened.content[0].text)
+  const otherId = (JSON.parse(otherOpened.content[0].text) as { workspace_id: string }).workspace_id
+  const command = `node -e "const u=new URL(process.env.HTTPS_PROXY);console.log('PORT',u.port)"`
+  const [first, second] = await Promise.all([
+    call('exec', { workspace_id: workspaceId, command, network: 'dependencies', sync_wait_ms: 20_000 }, 60_000),
+    call('exec', { workspace_id: otherId, command, network: 'dependencies', sync_wait_ms: 20_000 }, 60_000),
+  ])
+  const portOf = (result: { isError?: boolean; content: { text: string }[] }) => {
+    assert.ok(!result.isError, result.content[0].text)
+    return /PORT (\d+)/.exec(result.content[0].text)?.[1]
+  }
+  const ports = [portOf(first), portOf(second)]
+  assert.ok(ports.every((port) => port && port !== '8899'), `expected ephemeral ports, got ${ports.join(',')}`)
+  assert.notEqual(ports[0], ports[1])
+})
+
 test('dependencies mode fails closed without an allowlist, and stays off by default', async (t) => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'rcm-deps-empty-'))
   t.after(() => fs.rm(root, { recursive: true, force: true }))
