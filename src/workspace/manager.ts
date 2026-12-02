@@ -9,6 +9,7 @@ import path from 'node:path'
 import { isRepoAllowed, type ServerConfig } from '../config.js'
 import { StateStore, type JobRecord, type WorkspaceRecord } from './store.js'
 import { hasWorkspaceGrant, WORKSPACE_ID } from './grants.js'
+import { listManualClients } from '../auth/client-registry.js'
 import { GitBroker, type WorkerGit } from './git-broker.js'
 import { runSandbox } from '../runtime/sandbox-runner.js'
 
@@ -645,6 +646,11 @@ export class WorkspaceManager {
     if (ws.principal === principal) return 'owner'
     if (!isRepoAllowed(ws.repository, this.config.allowedRepos) || !this.config.oauthClientRegistry) return null
     try {
+      if (this.config.workspaceSharing === 'all') {
+        // Any registered client may use any workspace; unregistered principals stay isolated.
+        const clients = await listManualClients(this.config.oauthClientRegistry)
+        return clients.some((client) => client.clientId === principal) ? 'shared' : null
+      }
       return await hasWorkspaceGrant(this.config.oauthClientRegistry, ws, principal) ? 'shared' : null
     } catch {
       // Bad registry entries never widen access or disclose another client's workspaces.

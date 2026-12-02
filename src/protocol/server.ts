@@ -212,7 +212,7 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
     const handler: ToolHandler = async (args: z.infer<typeof callModelInput>, { signal }) => {
       try {
         const ws = await deps.workspaces.requireWorkspace(args.workspace_id, principal)
-        // Development's workspace lookup is not owner-scoped. Never treat ownerless records as owned.
+        // Model credentials stay tied to the workspace owner even when the checkout is shared.
         if (ws.principal !== principal) throw new Error('Workspace owner mismatch.')
       } catch {
         return textErr('Workspace not found or not accessible.')

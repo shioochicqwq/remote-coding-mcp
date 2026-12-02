@@ -51,7 +51,8 @@ export function workspaceHelp(): string {
     '  rcm workspace share <workspace-id> <oauth-client-id> [--yes] [--json]',
     '  rcm workspace unshare <workspace-id> <oauth-client-id> [--yes] [--json]',
     '',
-    'share/unshare require a manual OAuth registry and its administrator. Ownership stays unchanged.',
+    'WORKSPACE_SHARING=all (default) shares every workspace with every registered client;',
+    'WORKSPACE_SHARING=explicit requires share/unshare per workspace. Ownership stays unchanged.',
     'Sharing grants checkout access, not access to another client’s job logs or stdin.',
     'list  reads the control-plane state (DATA_DIR/state/workspaces.json).',
     'clean previews deletion first. Workspaces outside WORKSPACE_DIR are always refused,',
@@ -125,6 +126,13 @@ async function runWorkspaceGrant(action: 'share' | 'unshare', argv: readonly str
   const env = loadServerEnv(layout)
   if (!env.envFileReadable || env.profile !== 'isolated' || env.authMode !== 'oauth21' || !env.values.OAUTH_CLIENT_REGISTRY) {
     throw new CliError('Workspace sharing requires the isolated profile and its manual OAuth registry.')
+  }
+  const sharingMode = (env.values.WORKSPACE_SHARING ?? '').trim().toLowerCase() === 'explicit' ? 'explicit' : 'all'
+  if (sharingMode === 'all' && action === 'share') {
+    throw new CliError(
+      'Every registered client can already use every workspace (WORKSPACE_SHARING=all).',
+      'Set WORKSPACE_SHARING=explicit in isolated.env to manage per-workspace grants.',
+    )
   }
   const ws = await new StateStore(env.dataDir).getWorkspace(workspaceId)
   if (!ws || ws.id !== workspaceId || ws.checkoutDir !== path.join(env.workspaceDir, workspaceId, 'checkout')) {

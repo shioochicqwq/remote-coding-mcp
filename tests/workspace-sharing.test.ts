@@ -44,7 +44,7 @@ async function list(client: Client): Promise<string[]> {
   return workspaces.map(({ workspace_id }) => workspace_id).sort()
 }
 
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, sharing: 'all' | 'explicit' = 'explicit') {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'rcm-workspace-sharing-'))
   let server: RunningServer | undefined
   t.after(async () => {
@@ -72,7 +72,7 @@ async function fixture(t: TestContext) {
     allowedRepos: [repository], githubToken: 'fixture-unused', githubApiBaseUrl: 'https://api.github.com',
     allowProtectedBranchPush: false, modelBrokerSocket: '',
     runtimeProvider: 'native', runtimeToolMode: 'compatible', enabledRuntimeProviders: ['native'],
-    maxConcurrentJobs: 2, maxJobTimeoutMs: 20_000,
+    maxConcurrentJobs: 2, maxJobTimeoutMs: 20_000, workspaceSharing: sharing,
   }), { testLocalRemotes: new Map([[repository, bare]]) })
   server = app
 
@@ -137,7 +137,7 @@ test('host CLI uses the configured registry and applies idempotent grants withou
   assert.ok(record)
   const etc = path.join(root, 'etc')
   await fs.mkdir(etc, { mode: 0o700 })
-  await fs.writeFile(path.join(etc, 'isolated.env'), `DEPLOYMENT_PROFILE=isolated\nAUTH_MODE=oauth21\nDATA_DIR=${dataDir}\nWORKSPACE_DIR=${workspaceDir}\nOAUTH_CLIENT_REGISTRY=${registry}\n`, { mode: 0o600 })
+  await fs.writeFile(path.join(etc, 'isolated.env'), `DEPLOYMENT_PROFILE=isolated\nAUTH_MODE=oauth21\nWORKSPACE_SHARING=explicit\nDATA_DIR=${dataDir}\nWORKSPACE_DIR=${workspaceDir}\nOAUTH_CLIENT_REGISTRY=${registry}\n`, { mode: 0o600 })
   function cli(action: string, target: string, yes = true) {
     return spawnSync(process.execPath, [path.resolve('bin/rcm.mjs'), 'workspace', action, ws, target, '--etc', etc, '--json', ...(yes ? ['--yes'] : [])], {
       encoding: 'utf8', timeout: 5000, env: { HOME: root, PATH: process.env.PATH },
@@ -154,6 +154,34 @@ test('host CLI uses the configured registry and applies idempotent grants withou
     assert.deepEqual(await list(collaborator), action === 'share' ? [ws] : [])
   }
   assert.deepEqual(await store.getWorkspace(ws), record)
+})
+
+test('default sharing lets every registered client use a workspace while writes stay exclusive', { timeout: 30_000 }, async (t) => {
+  const { authorize } = await fixture(t, 'all')
+  const owner = await authorize('owner')
+  const other = await authorize('other')
+  const ws = await open(owner, 'default shared checkout')
+
+  // Both clients see and modify the same checkout without any grant file.
+  assert.deepEqual(await list(other), [ws])
+  assert.deepEqual(await list(owner), [ws])
+  ok(await owner.call('write', writeNote(ws, 'owner writes')))
+  assert.match(ok(await other.call('read', note(ws))), /^1\|owner writes$/m)
+  ok(await other.call('write', writeNote(ws, 'other writes')))
+  assert.match(ok(await owner.call('read', note(ws))), /^1\|other writes$/m)
+
+  // Exclusive writer still applies across clients.
+  const start = ok(await owner.call('exec', {
+    workspace_id: ws, command: 'cat', stdin_open: true, timeout_ms: 20_000, sync_wait_ms: 50,
+  }))
+  assert.match(start, /^status: running$/m)
+  const jobId = /^job_id: (\w+)$/m.exec(start)?.[1]
+  assert.ok(jobId)
+  denied(await other.call('write', writeNote(ws, 'blocked')), /active operation|busy|lease/i)
+  denied(await other.call('job_status', { job_id: jobId }), /job .* not found/i)
+  const done = ok(await owner.call('job_status', { job_id: jobId, close_stdin: true, wait_ms: 5_000 }))
+  assert.match(done, /^status: succeeded$/m)
+  ok(await other.call('write', writeNote(ws, 'after release')))
 })
 
 test('OAuth workspace sharing grants and revokes access to only the selected checkout', { timeout: 30_000 }, async (t) => {
