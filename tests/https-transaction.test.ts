@@ -201,6 +201,7 @@ test('config runtime switches default without dropping explicit providers or the
   const f = fixture(t)
   const oldPath = path.join(f.base, 'old-pi-sdk')
   const codexPath = path.join(f.base, 'new-codex.mjs')
+  fs.chmodSync(f.base, 0o755) // The test launcher must be traversable by the service identity.
   fs.writeFileSync(codexPath, '// Inspected as a regular file; never executed.\n')
   fs.writeFileSync(f.layout.envFile, originalEnv + [
     'DEPLOYMENT_PROFILE=isolated', 'EXEC_BACKEND=local', 'ALLOW_UNSANDBOXED_EXEC=1',
