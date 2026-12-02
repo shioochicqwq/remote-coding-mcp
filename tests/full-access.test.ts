@@ -94,7 +94,10 @@ test('full access runs host commands and publishes binary Git objects through th
     const job = await rpc('exec', { workspace_id, command: 'echo host-network-ok && test -z "${GITHUB_TOKEN:-}" && id -un' })
     assert.match(job.content[0].text, /status: succeeded/)
     assert.match(job.content[0].text, /host-network-ok/)
-    assert.equal((await rpc('exec', { workspace_id, command: 'true', network: 'dependencies' })).isError, true)
+    // Full access now offers the allowlisted dependency proxy instead of refusing the mode.
+    const depsJob = await rpc('exec', { workspace_id, command: 'true', network: 'dependencies' })
+    assert.equal(depsJob.isError, undefined, depsJob.content[0].text)
+    assert.match(depsJob.content[0].text, /status: succeeded/)
 
     const checkout = path.join(root, 'workspaces', workspace_id, 'checkout')
     const blob = Buffer.from(Array.from({ length: 256 }, (_, byte) => byte))
