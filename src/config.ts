@@ -36,6 +36,8 @@ export interface ServerConfig {
   allowUnsandboxedExec: boolean
   /** Explicit operator opt-in to public HTTPS for the unsandboxed macOS LaunchAgent. */
   allowPublicMacos?: boolean
+  /** Explicit native Windows single-user OAuth; actual ACLs checked before serving. */
+  allowWindowsOAuth?: boolean
   deploymentProfile: 'development' | 'preview' | 'isolated'
   workspaceDir: string
   podmanImage: string
@@ -97,7 +99,17 @@ export function assertSafeStartup(config: ServerConfig, platform: NodeJS.Platfor
     throw new Error('Native Termux requires EXEC_BACKEND=local and explicit ALLOW_UNSANDBOXED_EXEC=1; no supported kernel sandbox is available.')
   }
   if (platform === 'win32' && (config.deploymentProfile !== 'development' || config.authMode === 'oauth21')) {
-    throw new Error('Native Windows is an experimental development target with bearer or no authentication. Use WSL2 for OAuth and service profiles.')
+    if (!config.allowWindowsOAuth || config.deploymentProfile !== 'isolated' || config.authMode !== 'oauth21' ||
+        config.execBackend !== 'local' || !config.allowUnsandboxedExec || !config.oauthClientRegistry ||
+        config.runtimeProvider !== 'native' || config.enabledRuntimeProviders.some(id => id !== 'native') || config.modelBrokerSocket) {
+      throw new Error('Native Windows is an experimental development target unless opting in to the single-user native OAuth profile (ALLOW_WINDOWS_OAUTH=1); use WSL2 for sandbox isolation.')
+    }
+    const dirs = [config.dataDir, config.workspaceDir, config.oauthClientRegistry]
+    const normalized = dirs.map(dir => path.win32.normalize(dir).toLowerCase())
+    if (dirs.some(dir => !/^[A-Za-z]:\\/.test(dir) || path.win32.normalize(dir) !== dir || dir === path.win32.parse(dir).root) ||
+        normalized.some((dir, i) => normalized.some((other, j) => i !== j && (dir === other || other.startsWith(dir + '\\'))))) {
+      throw new Error('Windows OAuth requires separate canonical local-drive directories.')
+    }
   }
   if (config.modelBrokerSocket) assertModelBrokerSocketPath(config.modelBrokerSocket)
   const containerBindAllowed = platform === 'linux' && parseBoolEnv('ALLOW_CONTAINER_BIND', false) &&
@@ -247,6 +259,7 @@ export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig 
     execBackend,
     allowUnsandboxedExec: parseBoolEnv('ALLOW_UNSANDBOXED_EXEC', false),
     allowPublicMacos: parseBoolEnv('ALLOW_PUBLIC_MACOS', false),
+    allowWindowsOAuth: parseBoolEnv('ALLOW_WINDOWS_OAUTH', false),
     deploymentProfile: profile,
     workspaceDir,
     podmanImage: process.env.PODMAN_IMAGE ?? 'docker.io/library/node:22-bookworm',

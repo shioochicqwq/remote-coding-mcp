@@ -155,6 +155,7 @@ const SETUP_FLAGS = {
   'no-wait': 'boolean',
   'full-access': 'boolean',
   'allow-public-macos': 'boolean',
+  'experimental-windows': 'boolean',
   sandboxed: 'boolean',
   yes: 'boolean',
   json: 'boolean',
@@ -189,6 +190,7 @@ export function setupHelp(): string {
     '  --json                     print one JSON object (progress goes to stderr)',
     '',
     'Termux: setup requires explicit --full-access, runs as the current user, and prepares a foreground service (rcm serve).',
+    'Windows: --experimental-windows --full-access prepares a non-elevated OAuth foreground service (rcm serve).',
     'macOS: the LaunchAgent requires --full-access; loopback by default. --allow-public-macos explicitly permits a fixed HTTPS origin for trusted remote clients.',
     'It runs as the logged-in, non-root user; credentials and workspace jobs are not isolated.',
     'Defaults are under ~/Library/Application Support/remote-coding-mcp.',
@@ -670,6 +672,8 @@ export async function runSetup(argv: readonly string[]): Promise<number> {
     return 0
   }
   try {
+    if (process.platform === 'win32') return await (await import('./windows-setup.js')).runWindowsSetup(parsed, output)
+    if (booleanFlag(parsed.flags, 'experimental-windows')) throw new CliError('--experimental-windows is only for native Windows.')
     const result = await setupInner(parsed, output)
     if (json) {
       output.jsonOut({
@@ -757,7 +761,6 @@ async function setupInner(parsed: ParsedFlags, output: Output): Promise<SetupRes
   const nonInteractive = booleanFlag(flags, 'non-interactive')
   const isDarwin = process.platform === 'darwin'
   const isTermux = process.platform === 'android'
-  if (process.platform === 'win32') throw new CliError('Native Windows OAuth setup is not supported yet.', 'Use rcm dev for local testing or WSL2 for isolated OAuth service deployment.')
   const values: SetupValues = {
     prefix: stringFlag(flags, 'prefix'),
     etc: stringFlag(flags, 'etc'),

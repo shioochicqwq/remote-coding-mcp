@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process'
 import fs from 'node:fs/promises'
 import path from 'node:path'
+import { assertWindowsPrivatePaths } from '../platform/windows-acl.js'
 import { killProcessTree } from '../runtime/shell.js'
 
 export type WorkerGit = (
@@ -110,6 +111,12 @@ function trustedGit(
     GIT_CONFIG_GLOBAL: nullDevice, GIT_CONFIG_SYSTEM: nullDevice, GIT_CONFIG_NOSYSTEM: '1',
     GIT_CEILING_DIRECTORIES: path.dirname(root), GIT_TERMINAL_PROMPT: '0',
     GIT_ALLOW_PROTOCOL: opts.remote?.protocol ?? '',
+  }
+  if (isWin32) {
+    env.SystemRoot = process.env.SystemRoot
+    env.USERPROFILE = root
+    env.TEMP = root
+    env.TMP = root
   }
   const config = [
     '--no-replace-objects', '-c', `core.hooksPath=${nullDevice}`, '-c', 'credential.helper=',
@@ -227,7 +234,8 @@ export class GitBroker {
   private async staging<T>(callback: (dir: string) => Promise<T>): Promise<T> {
     await fs.mkdir(this.root, { mode: 0o700, recursive: true })
     const stat = await fs.lstat(this.root)
-    if (!stat.isDirectory() || (stat.mode & 0o077) !== 0 || stat.uid !== process.getuid?.()) {
+    if (process.platform === 'win32') assertWindowsPrivatePaths([this.root])
+    if (!stat.isDirectory() || (process.platform !== 'win32' && ((stat.mode & 0o077) !== 0 || stat.uid !== process.getuid?.()))) {
       throw new Error('Git broker root must be owner-only and owned by the broker.')
     }
     const dir = await fs.mkdtemp(path.join(this.root, 'transfer-'))

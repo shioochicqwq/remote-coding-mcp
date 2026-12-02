@@ -375,6 +375,12 @@ async function runHostWorkerGit(
       GIT_ALLOW_PROTOCOL: '',
       XDG_CONFIG_HOME: checkoutDir,
     }
+    if (isWin32) {
+      env.SystemRoot = process.env.SystemRoot
+      env.USERPROFILE = checkoutDir
+      env.TEMP = checkoutDir
+      env.TMP = checkoutDir
+    }
     const gitBin = androidBin ? path.join(androidBin, 'git') : isLinux ? '/usr/bin/git' : 'git'
     const proc = spawn(gitBin, ['--no-replace-objects', '-c', `core.hooksPath=${nullDevice}`, ...args], {
       cwd: checkoutDir, env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],

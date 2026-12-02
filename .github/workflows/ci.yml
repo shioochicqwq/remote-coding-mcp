@@ -41,8 +41,15 @@ jobs:
           cache: npm
       - run: npm ci --ignore-scripts
       - run: npm run build
-      - run: node --test dist/tests/cross-platform.test.js dist/tests/desktop-platform-policy.test.js dist/tests/desktop-native.test.js
+      - run: node --test dist/tests/cross-platform.test.js dist/tests/desktop-platform-policy.test.js dist/tests/desktop-native.test.js dist/tests/windows-oauth-native.test.js
       - run: node dist/tests/verify-mcp-compat.js
+      - name: Build portable desktop archive
+        run: npm run build:desktop
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rcm-desktop-${{ matrix.os }}
+          path: release-artifacts/*
+          if-no-files-found: error
 
   sandbox:
     # The live sandbox tests need bubblewrap and unprivileged user namespaces.

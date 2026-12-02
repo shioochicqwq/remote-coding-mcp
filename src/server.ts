@@ -1,3 +1,6 @@
+import fs from 'node:fs/promises'
+import path from 'node:path'
+import { assertWindowsPrivatePaths, assertWindowsPrivateFile } from './platform/windows-acl.js'
 import { randomBytes, webcrypto } from 'node:crypto'
 if (typeof globalThis.crypto === 'undefined') {
   Object.defineProperty(globalThis, 'crypto', { value: webcrypto })
@@ -53,6 +56,19 @@ export async function startRemoteCodingServer(config: ServerConfig, options: {
   testLocalRemotes?: ReadonlyMap<string, string>
 } = {}): Promise<RunningServer> {
   assertSafeStartup(config)
+  if (process.platform === 'win32' && config.authMode === 'oauth21') {
+    // Never treat the experimental opt-in as proof of filesystem security.
+    // The native OS check runs before state initialization or opening a socket.
+    assertWindowsPrivatePaths([config.dataDir, config.workspaceDir, config.oauthClientRegistry])
+    const state = path.join(config.dataDir, 'state')
+    try {
+      const entries = await fs.readdir(state)
+      assertWindowsPrivatePaths([state])
+      for (const entry of entries) assertWindowsPrivateFile(path.join(state, entry))
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+    }
+  }
   const publicUrl = new URL(config.publicBaseUrl)
   const store = new StateStore(config.dataDir)
   await store.init()
