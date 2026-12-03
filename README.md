@@ -2,96 +2,160 @@
 
 [中文](README.md) | [English](README.en.md)
 
-**把 Gemini（及兼容 MCP 的 AI 客户端）安全接入你自己的服务器或开发机，在隔离、可审计的持久化工作区中编写代码、运行测试并提交 PR。**
+**让 Gemini App 在你自己的电脑或服务器上编写代码、运行测试、管理 Git 工作区并提交 PR。**
 
-Remote Coding MCP（RCM）是一个自托管的远程编码 MCP 服务。它把代码工作区、GitHub 协作和多套编码执行层统一封装在受控边界内——内置零外部依赖的 **Native** 运行时（默认启用 Linux `bubblewrap` 沙箱），并支持按需接入 **Pi**、**Codex** 或 **DSH** 编码工具层。
+Remote Coding MCP（RCM）是一个自托管的远程编码 MCP 服务。无需在本机运行另一个 AI 模型，也无需购买服务器或域名即可开始体验。通过浏览器或 CLI 配置连接，之后由 Gemini App（或其他兼容 MCP 的客户端）调用你的开发环境。
 
-```text
-Gemini App / MCP Client
-          │  OAuth 2.1 + HTTPS
-          ▼
-  Remote Coding MCP (RCM)
-          │
-  Native / Pi / Codex / DSH
-          │
- Isolated Workspaces + GitHub
+- **连接**：本地 WebUI、CLI 向导、OAuth 2.1、多种 HTTPS 隧道。
+- **执行**：持久化工作区、文件工具、Shell、GitHub 协作，以及 Native / Pi / Codex / DSH 工具层。
+- **部署**：Linux 沙箱与长期服务，macOS、Windows、Termux 原生前台连接（实验性）。
+
+> 当前 main 已包含新版 WebUI 和 Quick Connect；GitHub 最新正式 Release（v0.3.0）尚未包含这些功能。体验新版请按下面的源码构建步骤操作。
+
+## 快速开始
+
+### 1. 安装与构建
+
+准备 Git、Node.js ≥ 20.19（含 npm）、ripgrep，以及选用的隧道程序。推荐首次体验安装 cloudflared；Linux 沙箱模式还需要 bubblewrap（`/usr/bin/bwrap`）。
+
+在普通用户终端中执行（Windows 推荐 Git Bash）：
+
+```bash
+git clone https://github.com/shioochicqwq/remote-coding-mcp.git
+cd remote-coding-mcp
+npm ci --ignore-scripts
+npm run build
 ```
 
-## 快速体验（无需域名）
+依赖安装参考：[Node.js](https://nodejs.org/en/download)、[ripgrep](https://github.com/BurntSushi/ripgrep#installation)、[cloudflared](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/)。Linux 推荐 Debian / Ubuntu；macOS 可使用 Homebrew，Windows 可使用 winget。
 
-安装 Git、ripgrep、Node.js 和 cloudflared 后，以普通用户运行 `rcm quick`（或源码构建后运行 `node bin/rcm.mjs quick`）。首次配置仓库与 GitHub 凭据，选择免注册的临时隧道，或 Tunnl.gg Stable / ngrok / Tailscale Funnel 等固定地址方案；也支持已有 Cloudflare 命名隧道及自定义反代。固定地址重启时保留 OAuth 绑定，临时地址则需重新接入。Linux 默认使用 bubblewrap；Termux/macOS 需显式 `--full-access`，Windows 另需 `--experimental-windows`。桌面连接尚待原生验证；使用 `rcm quick --list-providers` 查看本机支持的入口。实验性前台体验，详见 [部署指南](docs/DEPLOYMENT.md#quick-connect-experimental)。
+### 2. 启动 WebUI（推荐）
 
-## 一键安装
+```bash
+# Linux
+node bin/rcm.mjs ui
 
-在 Linux（`x86_64` / `arm64`，`systemd`）主机上运行一条命令，剩余配置全部交给交互式 CLI：
+# macOS / Termux（需要显式允许无沙箱执行）
+node bin/rcm.mjs ui --allow-full-access
+
+# Windows 原生（实验性，非管理员终端）
+node bin/rcm.mjs ui --experimental-windows --allow-full-access
+```
+
+打开终端显示的本地地址，输入五分钟内有效的一次性解锁码。在连接向导中：
+
+1. 检查本机环境，选择临时或固定地址的隧道。
+2. 配置 GitHub 凭据、仓库白名单及执行权限。可预先运行 `gh auth login`（需安装 GitHub CLI），或启动 UI 时传入 `--github-token-file FILE`，指向仅当前用户可读的 Token 文件。
+3. 确认配置，启动连接，等待 HTTPS 与 OAuth 预检完成。
+4. 获取 MCP URL、Client ID 和 Client Secret，在 Gemini App 中添加远程 MCP 服务并完成授权；页面会显示实际握手进度。
+
+WebUI 还提供工作区、运行时、客户端、日志及诊断页面。它与 CLI 共用 Quick Connect 控制器，**管理界面仅监听本机，不随 MCP 隧道公开**。
+
+无桌面环境可使用 `ui --no-open --port 3102`，通过 SSH 本地端口转发访问 `127.0.0.1:3102`。不要把管理端口直接暴露到公网。想先了解界面而不启动真实服务，可运行 `node bin/rcm.mjs ui --fixture`。
+
+### 3. 也可以直接用 CLI
+
+不需要浏览器管理界面时：
+
+```bash
+node bin/rcm.mjs quick
+```
+
+macOS / Termux 加上 `--full-access`；Windows 还需加 `--experimental-windows`。CLI 会引导隧道选择、仓库授权和凭据配置，最终给出 MCP 接入信息。
+
+指定其他客户端可用 `--client chatgpt`、`claude`、`codex` 或 `cursor`；默认是 Gemini。客户端实际 OAuth 回调地址不同时，使用 `--redirect-uri URI` 覆盖。保持运行终端，按 Ctrl+C 停止 Quick Connect。
+
+## 选择连接方式
+
+| 方式 | 自有域名 | 地址 | 使用场景 |
+| --- | --- | --- | --- |
+| Automatic / Cloudflare Quick | 不需要 | 临时 | 无账号快速体验 |
+| Tunnl.gg / localhost.run | 不需要 | 临时 | SSH 隧道备选 |
+| Tunnl.gg Stable / ngrok | 不需要 | 固定 | 已注册账号，日常使用 |
+| Tailscale Funnel | 不需要 | 固定 | 已登录设备，CLI 专用 |
+| Cloudflare Named | 需要 | 固定 | 已有域名及命名隧道 |
+| Custom HTTPS | 自备 HTTPS 入口 | 固定 | 已有反向代理或隧道 |
+
+运行 `node bin/rcm.mjs quick --list-providers` 查看当前平台支持及依赖情况。部分入口需预先授权或准备凭据；WebUI 的 ngrok、Tunnl.gg Stable、Cloudflare Named 分别支持终端选项 `--ngrok-token-file`、`--ssh-key`、`--credentials-file`。具体要求见[部署指南](docs/DEPLOYMENT.md#quick-connect-experimental)。
+
+临时地址适合试用，重启可能需要重新绑定。固定地址适合长期任务；地址、回调、仓库及执行授权等绑定条件不变时保留原有 OAuth 凭据。更改绑定条件需要显式重新授权。稳定地址不等于保证隧道持续在线。
+
+## 长期 Linux 服务部署
+
+需要开机自启动、持久运行及 Linux 沙箱时，使用 systemd 安装方案，而非一直保持 Quick Connect 终端开启。
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/shioochicqwq/remote-coding-mcp/main/scripts/install.sh | sudo bash
 ```
 
-安装脚本会校验发布包的 SHA-256，并启动**包内版本**的交互式向导。当前稳定版 `v0.3.0` 仍使用旧版向导；下列 **6 步流程**适用于包含该功能的后续发布包或从源码构建的 CLI：
+安装器校验发布包 SHA-256，默认安装 GitHub 最新正式 Release。新版源码可按[部署指南](docs/DEPLOYMENT.md#1-automated-install)构建并使用本地发布包。新版 `rcm setup` 提供环境检查、GitHub 授权、运行时选择、HTTPS 配置、OAuth 注册和握手确认的六步向导。
 
-1. **环境与依赖检查** — 检测系统依赖（Git、ripgrep、`bubblewrap`、Node.js ≥ `20.19.0`）与本地端口，按需引导安装。
-2. **GitHub 认证与仓库授权** — 自动复用本机 `gh` 登录或安全录入 Token，并选择允许操作的 `ALLOWED_REPOS` 白名单。
-3. **编码运行时探测与选择** — 探测本机可用的编码 harness（`Native`、`Pi`、`Codex`、`DSH`），并确认隔离策略。
-4. **域名与 HTTPS 入口** — 配置 Caddy、Cloudflare Tunnel 或已有反向代理，并自动校验公网 HTTPS 连通性。
-5. **Gemini OAuth 凭证与服务启动** — 注册或复用 Gemini OAuth 客户端、写入 `0600` 受保护机密文件并启动 `systemd` 服务。
-6. **实时连接确认** — 轮询服务端握手遥测，当你在 Gemini App 中完成添加与授权后立即确认连通（可用 `--no-wait` 跳过）。
+### 平台支持
 
-> 随时运行 `sudo rcm connect` 查看或轮换接入信息。使用 `--client chatgpt`（或 `claude`、`cursor`、`codex`）选择其他客户端；`rcm connect --check --runtime native` 仅检查公网端点和目标路由，不创建凭据。
+| 平台 | 安装 / 运行方式 | 隔离 |
+| --- | --- | --- |
+| Linux x86_64 / arm64 | 一键安装、源码、WebUI / Quick Connect | 默认 bubblewrap 沙箱 |
+| Windows WSL2 | Linux 安装方式 | bubblewrap（需支持用户命名空间） |
+| macOS | 源码或 CI 便携包；Quick Connect、launchd 用户服务 | 显式 Full Access，无内核沙箱 |
+| Windows 原生 | 源码或 CI ZIP；Quick Connect、`rcm serve` | 实验性 Full Access，ACL 校验，非管理员运行 |
+| Android Termux | 克隆仓库后运行 `bash scripts/install-termux.sh`；CLI 前台服务 | 实验性 Full Access |
+| Docker Compose | `deploy/compose.yaml` 本地开发 | Bearer Token 开发模式 |
 
-## 核心能力与安全模型
+macOS / Windows 原生 CI 与便携包构建已通过；实际公网隧道与 Windows 普通用户 OAuth 连接仍需验收。便携包目前是 CI 构建产物，尚非正式桌面发行版。Termux 尚需设备验证。
 
-- **持久化隔离工作区**：为每项任务克隆授权仓库并创建独立任务分支，支持跨会话恢复、并发安全与可控清理。
-- **多运行时编码层（Coding Runtimes）**：Runtime 决定文件读写、搜索、编辑与 Shell 执行层（推理模型仍由你的 Gemini App 决定）。支持 `/mcp` 默认路由、按运行时专属端点以及 `open_workspace(runtime_provider="auto")` 会话级动态挂载：
+## 编码工具与运行时
 
-  | Runtime | 端点 | 定位 | 隔离模式 |
-  | --- | --- | --- | --- |
-  | **Native** | `/mcp/native` | 内置工具层，零外部依赖，原子批量编辑与异步后台作业 | 默认支持 `isolated + bubblewrap` 沙箱（或显式 `full-access`） |
-  | **Pi** | `/mcp/pi` | 复用 Pi SDK 工具层，附带路径约束与环境清理 | 仅 `development` 或显式 `full-access` |
-  | **Codex** | `/mcp/codex` | 复用 `codex app-server` 执行命令，由 RCM 补充内置文件工具 | 仅 `development` 或显式 `full-access` |
-  | **DSH** | `/mcp/dsh` | 通过独立 stdio 桥接复用 DSH Pareto 编码工具（实验性） | 仅 `development` 或显式 `full-access` |
+```text
+Gemini App / MCP Client
+          │  OAuth 2.1 + HTTPS
+          ▼
+  Remote Coding MCP
+          │
+  Native / Pi / Codex / DSH
+          │
+ Persistent Workspaces + GitHub
+```
 
-- **服务端托管 GitHub 凭证**：GitHub Token 仅由受信任控制面通过 `systemd` 凭证持有，永不进入沙箱、工作区 `.git/config` 或工具输出；推送由服务端校验 Git 对象，强制拒绝推送受保护分支（如 `main`/`master`）与强推。
-- **显式沙箱授权**：默认 `isolated + bubblewrap` 模式下，Native 工作区默认断网（仅在 `exec(network="dependencies")` 时按次通过白名单代理访问包源）。启用外部运行时（`Pi` / `Codex` / `DSH`）必须显式确认 `full-access`，不会静默降级隔离级别。
-- **无敏感信息日志与受保护存储**：OAuth 客户端机密以 `0600` 权限落盘，注册表仅存哈希，运行日志与连接遥测均不记录 Token 或 Secret；访问范围严格受 `ALLOWED_REPOS` 白名单约束。
+Runtime 决定文件读写、搜索、编辑和命令执行方式，推理仍由 AI 客户端负责。Quick Connect 默认使用 Native；长期服务可以配置其他运行时。
 
-## 日常 CLI 命令
+| Runtime | MCP 端点 | 工具层 | 隔离 |
+| --- | --- | --- | --- |
+| **Native** | `/mcp/native` | 内置工具；原子批量编辑、后台任务、文件与图片读取 | Linux bubblewrap 或显式 Full Access |
+| **Pi** | `/mcp/pi` | Pi SDK 工具、路径约束、环境清理 | development / Full Access |
+| **Codex** | `/mcp/codex` | codex app-server 命令执行 + RCM 文件工具 | development / Full Access |
+| **DSH** | `/mcp/dsh` | 独立 stdio 桥接，复用 DSH Pareto 工具（实验性） | development / Full Access |
+
+支持默认 `/mcp`、专属运行时端点，以及 `open_workspace(runtime_provider="auto")` 的会话级动态挂载。
+
+Native 提供 `open_workspace`、`list_workspaces`、`read`、`grep`、`write`、`batch_edit`、`exec`、`job_status`、`push_branch` 和 GitHub Issue / PR / CI 等工具。工作区可跨会话恢复，授权共享时使用独占写锁。完整能力见[运行时文档](docs/RUNTIMES.md)。
+
+## 安全边界
+
+- 默认 Linux 沙箱将工作区与服务凭据隔离；任务默认断网，可通过 `exec(network="dependencies")` 按次访问允许的包源。Full Access 也支持受控依赖代理，但不构成网络隔离。
+- GitHub Token 由控制面管理，仓库访问受白名单约束；服务端 Git Broker 默认拒绝受保护分支推送和强推。OAuth 注册表保存机密哈希，机密文件使用 POSIX 权限或 Windows ACL 保护。
+- Full Access **不是沙箱**：远程任务拥有运行账户的文件、凭据及网络访问权限。只授权可信客户端，建议使用专用账户或设备。
+
+## 常用命令
+
+源码构建时将表中的 `rcm` 替换为 `node bin/rcm.mjs`；已安装的 Linux 系统服务管理命令通常需要 sudo，`ui` 和 `quick` 则必须以普通用户运行。
 
 | 命令 | 用途 |
 | --- | --- |
-| `sudo rcm setup` | 运行 6 步交互式安装与配置向导（支持 `--non-interactive` 自动化部署） |
-| `sudo rcm connect` | 查看、注册或轮换 Gemini OAuth 接入参数，并实时确认连接（支持 `--verify` / `--rotate` / `--runtime`） |
-| `sudo rcm config [section]` | 轻量交互式修改单项配置（`github` / `repos` / `endpoint` / `runtime` / `gemini` / `advanced`） |
-| `sudo rcm status` | 一览服务状态、公网端点、GitHub、运行时、Gemini 连接与工作区摘要 |
-| `sudo rcm doctor [--json]` | 只读健康诊断（运行时、沙箱、权限、GitHub、OAuth 与公网 TLS） |
-| `rcm runtime detect\|status\|use\|enable\|disable` | 探测、查看、切换、启用或禁用编码运行时 |
+| `rcm ui` | 启动本地 WebUI |
+| `rcm quick` | CLI 快速连接 |
+| `rcm setup` | 配置长期服务 |
+| `rcm connect --check` | 只读公网端点和 OAuth 预检 |
+| `rcm connect --client gemini` | 注册、查看或轮换已配置服务的 OAuth 接入信息 |
+| `rcm status` / `rcm doctor` | 服务状态与诊断 |
+| `rcm runtime detect` / `rcm runtime status` | 运行时探测与状态 |
 
-其他维护命令（`rcm logs`、`rcm update`、`rcm uninstall`、`rcm workspace`、`rcm client`、`rcm model`、`rcm proxy`、`rcm dev`）请运行 `rcm --help` 查看。
-
-## 平台支持
-
-| 平台 | 安装方式 | 服务与隔离模式 | 说明 |
-| --- | --- | --- | --- |
-| **Linux（`x86_64` / `arm64`）** | 官方一键发布包（`install.sh`） | `systemd` + `bubblewrap` 沙箱（默认生产模式） | 推荐 Debian / Ubuntu；也支持 Fedora、Arch、Alpine 依赖引导 |
-| **Windows（WSL2）** | WSL2 内运行 Linux 一键发布包 | `systemd` + `bubblewrap`（需开启用户命名空间） | 推荐在 Debian / Ubuntu WSL2 发行版中部署 |
-| **macOS** | 源码构建或实验性便携包（CI 验证中） | `launchd` 用户代理 + `--full-access`（实验性） | 默认仅环回；可信单用户可显式开启固定 HTTPS 公网接入（`--allow-public-macos`），无沙箱，待原生 CI 验证 |
-| **Docker Compose** | 从源码构建（`deploy/compose.yaml`） | 容器内本地开发模式（Bearer Token 认证） | 面向本地开发验证，不含 `bubblewrap` 隔离 |
-| **Android（Termux）** | 从源码安装（`bash scripts/install-termux.sh`） | `rcm serve` 前台运行 + 显式 `--full-access`（实验性） | 无内核沙箱，仅限可信单用户；尚需真机验证 |
-| **Windows（原生）** | 源码构建或实验性便携包（CI 验证中） | Git Bash 优先；`rcm serve` 前台运行 | 实验性单用户 OAuth（`--experimental-windows --full-access`）；无沙箱，必须通过 Windows ACL 检查，待真机验证 |
+更多配置、工作区维护、更新和卸载命令请运行 `rcm --help`。
 
 ## 进阶文档
 
-复杂场景与底层参考均已归档至 `docs/`：
-
-- [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) — 离线 `--tarball`、非交互自动化部署、Docker、macOS `launchd`、Windows/WSL2、反向代理与升级回滚
-- [`docs/RUNTIMES.md`](docs/RUNTIMES.md) — 多运行时架构、各端点工具清单、会话动态挂载与 DSH 桥接配置
-- [`docs/SECURITY.md`](docs/SECURITY.md) — 威胁模型、控制面隔离边界与残余风险
-- [`docs/MODELS.md`](docs/MODELS.md) — 可选 Model Broker（`call_model`）部署与密钥隔离
-- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — 控制面与执行面架构、工作区生命周期与 Git 对象交接
-- [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md) — 安装、沙箱、OAuth、TLS 与网络排障
-- [`docs/REUSE-DECISION.md`](docs/REUSE-DECISION.md) — 外部编码 harness 复用评估与决策记录
-- [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`SECURITY.md`](SECURITY.md) · [`LICENSE`](LICENSE)
+- [部署与升级](docs/DEPLOYMENT.md) · [运行时工具](docs/RUNTIMES.md) · [安全模型](docs/SECURITY.md)
+- [架构](docs/ARCHITECTURE.md) · [Model Broker](docs/MODELS.md) · [故障排查](docs/TROUBLESHOOTING.md)
+- [Harness 复用决策](docs/REUSE-DECISION.md) · [参与贡献](CONTRIBUTING.md) · [安全报告](SECURITY.md) · [MIT License](LICENSE)
 
 ## 致谢
 
