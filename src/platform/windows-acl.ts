@@ -10,12 +10,12 @@ import path from 'node:path'
  */
 const SCRIPT = String.raw`
 $ErrorActionPreference = 'Stop'
-$req = ConvertFrom-Json ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__REQUEST__')))
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $sid = $identity.User
 $system = [Security.Principal.SecurityIdentifier]::new('S-1-5-18')
 $principal = [Security.Principal.WindowsPrincipal]::new($identity)
 if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { [Console]::WriteLine('RCM_ACL_ELEVATED'); exit 0 }
+$req = ConvertFrom-Json ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__REQUEST__')))
 foreach ($p in $req.paths) {
   $full = [IO.Path]::GetFullPath($p)
   if ($full -notmatch '^[A-Za-z]:\\') { throw 'Local drive path required.' }

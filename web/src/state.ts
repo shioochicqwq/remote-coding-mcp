@@ -29,6 +29,7 @@ export interface WizardState {
   step: WizardStep
   provider: ProviderId
   customUrl: string
+  localPort: string
   repos: string
   wildcardMode: boolean
   securityMode: 'sandboxed' | 'full-access'
@@ -128,6 +129,7 @@ export function createInitialState(): AppState {
       step: 1,
       provider: 'auto',
       customUrl: '',
+      localPort: '',
       repos: '',
       wildcardMode: false,
       securityMode: 'sandboxed',

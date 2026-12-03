@@ -61,7 +61,12 @@ export function startTunnelProcess(options: TunnelProcessOptions): QuickTunnel {
     if (stopped) return
     child.kill('SIGTERM')
     const kill = setTimeout(() => { if (!stopped) child.kill('SIGKILL') }, 2_000)
-    try { await exited } finally { clearTimeout(kill) }
+    let deadline: ReturnType<typeof setTimeout> | undefined
+    try {
+      await Promise.race([exited, new Promise<never>((_, reject) => {
+        deadline = setTimeout(() => reject(new Error('Could not confirm tunnel process exit.')), 6000)
+      })])
+    } finally { clearTimeout(kill); clearTimeout(deadline) }
   })()
   const origin = new Promise<string>((resolve, reject) => {
     let done = false
@@ -70,7 +75,7 @@ export function startTunnelProcess(options: TunnelProcessOptions): QuickTunnel {
       done = true
       clearTimeout(timer)
       signal.removeEventListener('abort', abort)
-      if (error) { reject(error); void close() } else resolve(url!)
+      if (error) { reject(error); void close().catch(() => {}) } else resolve(url!)
     }
     const abort = () => finish(new Error('Quick tunnel cancelled.'))
     const timer = setTimeout(() => finish(new Error('Tunnel did not report a public origin; check provider authentication and outbound network.')), timeoutMs)

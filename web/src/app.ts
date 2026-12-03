@@ -1,4 +1,4 @@
-import { ApiClient, ApiError, type ConnectionPlanRequest, type ProviderId } from './api.js'
+import { ApiClient, ApiError, type ConnectionPlanRequest, type OperationState, type ProviderId } from './api.js'
 import { badge, clear, el, noticeBox } from './dom.js'
 import {
   AppStore,
@@ -36,10 +36,9 @@ function buildPlanRequest(store: AppStore): ConnectionPlanRequest {
     securityMode: wizard.securityMode,
     clientPreset: wizard.clientPreset || 'gemini',
   }
-  if (wizard.provider === 'custom' && wizard.customUrl.trim()) {
-    req.customUrl = wizard.customUrl.trim()
-    req.proposedOrigin = wizard.customUrl.trim()
-  }
+  if (wizard.customUrl.trim() && ['custom', 'cloudflare-named'].includes(wizard.provider)) req.customUrl = wizard.customUrl.trim()
+  else if (wizard.customUrl.trim() && ['ngrok', 'tunnl-stable', 'tailscale-funnel'].includes(wizard.provider)) req.proposedOrigin = wizard.customUrl.trim()
+  if (wizard.provider === 'custom' && /^\d+$/.test(wizard.localPort)) req.localPort = Number(wizard.localPort)
   if (wizard.useCustomRedirect && wizard.customRedirectUri.trim()) {
     req.redirectUri = wizard.customRedirectUri.trim()
   }
@@ -58,6 +57,11 @@ export function mountApp(root: HTMLElement): void {
   const store = new AppStore()
   let eventSource: { close: () => void } | null = null
   let sessionExpiry: ReturnType<typeof setTimeout> | undefined
+  let refreshTimer: ReturnType<typeof setTimeout> | undefined
+  let revealTimer: ReturnType<typeof setTimeout> | undefined
+  let statusVersion = 0
+  let clientVersion = 0
+  let planVersion = 0
 
   applyTheme(store.getState().theme)
 
@@ -72,6 +76,10 @@ export function mountApp(root: HTMLElement): void {
   const handleUnauthorized = (message?: string) => {
     clearTimeout(sessionExpiry)
     closeEvents()
+    clearTimeout(refreshTimer)
+    clearTimeout(revealTimer)
+    statusVersion++
+    clientVersion++
     api.clearCsrfToken()
     store.setState({
       auth: 'locked',
@@ -93,7 +101,7 @@ export function mountApp(root: HTMLElement): void {
   const syncWizardDefaults = () => {
     const { capabilities, status, wizard } = store.getState()
     const patch: Partial<typeof wizard> = {}
-    if (capabilities && !capabilities.supportsSandbox && wizard.securityMode === 'sandboxed') {
+    if (capabilities && (capabilities.mode === 'fixture' || capabilities.liveFullAccess) && !capabilities.supportsSandbox && wizard.securityMode === 'sandboxed') {
       patch.securityMode = 'full-access'
     }
     if (status) {
@@ -104,36 +112,49 @@ export function mountApp(root: HTMLElement): void {
           patch.repos = status.repoPolicy.repos.join(', ')
         }
       }
-      if (status.securityMode === 'sandboxed' || status.securityMode === 'full-access') {
+      if ((capabilities?.mode !== 'real' || capabilities.liveFullAccess) && (status.securityMode === 'sandboxed' || status.securityMode === 'full-access')) {
         patch.securityMode = status.securityMode
       }
     }
+    if (capabilities?.mode === 'real' && capabilities.liveFullAccess && !capabilities.supportsSandbox) patch.securityMode = 'full-access'
     if (capabilities && capabilities.providers.length > 0) {
       const current = capabilities.providers.find((p) => p.id === wizard.provider)
       if (!current || current.availability === 'unavailable') {
         patch.provider = pickInitialProvider(capabilities.providers)
       }
     }
-    if (Object.keys(patch).length > 0) {
-      store.updateWizard(patch)
+    if (Object.entries(patch).some(([key, value]) => wizard[key as keyof typeof wizard] !== value)) {
+      planVersion++
+      store.updateWizard({ ...patch, plan: null })
     }
   }
 
+  const applyOperation = (operation: OperationState) => {
+    const previous = store.getState().activeOperation
+    if (!previous || operation.generation > previous.generation || (operation.generation === previous.generation && operation.events.length >= previous.events.length && operation.updatedAt >= previous.updatedAt)) {
+      store.setState({ activeOperation: operation })
+    }
+  }
+  const refreshAfterEvent = () => {
+    clearTimeout(refreshTimer)
+    refreshTimer = setTimeout(() => {
+      if (store.getState().auth !== 'authenticated') return
+      void actions.refreshStatus()
+      void actions.loadClients()
+    }, 80)
+  }
   const openEvents = () => {
     closeEvents()
     eventSource = api.connectEvents({
-      onOpen: () => {
-        store.setState({ sseConnected: true })
-      },
+      onOpen: () => store.setState({ sseConnected: true }),
       onError: () => {
         store.setState({ sseConnected: false })
+        refreshAfterEvent()
       },
+      onStatus: refreshAfterEvent,
       onOperation: ({ operation }) => {
-        store.setState({ activeOperation: operation })
-        if (operation.status === 'succeeded' || operation.status === 'failed' || operation.status === 'cancelled') {
-          void actions.refreshStatus()
-          void actions.loadClients()
-        }
+        applyOperation(operation)
+        if (operation.status !== 'running') refreshAfterEvent()
       },
     })
   }
@@ -216,9 +237,11 @@ export function mountApp(root: HTMLElement): void {
     },
 
     async refreshStatus() {
+      const request = ++statusVersion
       try {
         const status = await api.getStatus()
-        store.setState({ status })
+        if (request !== statusVersion || store.getState().auth !== 'authenticated') return
+        store.setState({ status, ...(status.mode === 'real' && status.tunnel !== 'ready' ? { revealedSecrets: {} } : {}) })
       } catch (err) {
         const msg = handleApiError(err, 'Failed to refresh status.')
         store.setState({ actionError: msg })
@@ -257,9 +280,10 @@ export function mountApp(root: HTMLElement): void {
     },
 
     async loadClients() {
+      const request = ++clientVersion
       try {
         const clients = await api.getClients()
-        store.setState({ clients })
+        if (request === clientVersion && store.getState().auth === 'authenticated') store.setState({ clients })
       } catch (err) {
         const msg = handleApiError(err, 'Failed to load clients.')
         store.setState({ actionError: msg })
@@ -289,8 +313,9 @@ export function mountApp(root: HTMLElement): void {
         store.setState({
           stoppingConnection: false,
           stopConfirmOpen: false,
-          activeOperation: res.operation,
+          revealedSecrets: {},
         })
+        applyOperation(res.operation)
         await actions.refreshStatus()
       } catch (err) {
         const msg = handleApiError(err, 'Failed to stop connection.')
@@ -303,7 +328,11 @@ export function mountApp(root: HTMLElement): void {
       delete nextErrors[clientId]
       store.setState({ revealingClientId: clientId, revealErrors: nextErrors })
       try {
+        const route = store.getState().route
         const revealed = await api.revealClientSecret(clientId)
+        if (store.getState().auth !== 'authenticated' || store.getState().route !== route) return
+        clearTimeout(revealTimer)
+        revealTimer = setTimeout(() => store.setState({ revealedSecrets: {} }), 30_000)
         store.setState({
           revealingClientId: null,
           revealedSecrets: { ...store.getState().revealedSecrets, [clientId]: revealed },
@@ -324,13 +353,16 @@ export function mountApp(root: HTMLElement): void {
     },
 
     updateWizard(patch) {
+      if ('plan' in patch && patch.plan === null) planVersion++
       store.updateWizard(patch)
     },
 
     async runWizardPlan(): Promise<boolean> {
+      const request = ++planVersion
       store.updateWizard({ planLoading: true, planError: null, startError: null })
       try {
         const plan = await api.planConnection(buildPlanRequest(store))
+        if (request !== planVersion) { store.updateWizard({ planLoading: false }); return false }
         store.updateWizard({
           plan,
           planLoading: false,
@@ -348,6 +380,7 @@ export function mountApp(root: HTMLElement): void {
 
     async startWizardConnection() {
       const { wizard } = store.getState()
+      if (!wizard.plan?.valid) return
       store.updateWizard({ starting: true, startError: null })
       try {
         const req = {
@@ -357,7 +390,7 @@ export function mountApp(root: HTMLElement): void {
           confirmRebind: wizard.confirmRebind,
         }
         const res = await api.startConnection(req)
-        store.setState({ activeOperation: res.operation })
+        applyOperation(res.operation)
         store.updateWizard({ starting: false })
         await actions.refreshStatus()
       } catch (err) {
@@ -371,7 +404,8 @@ export function mountApp(root: HTMLElement): void {
       if (!op) return
       try {
         const res = await api.cancelOperation(op.id)
-        store.setState({ activeOperation: res.operation })
+        applyOperation(res.operation)
+        await actions.refreshStatus()
       } catch (err) {
         const msg = handleApiError(err, 'Failed to cancel operation.')
         store.updateWizard({ startError: msg })

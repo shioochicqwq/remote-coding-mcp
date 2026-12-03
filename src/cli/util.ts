@@ -3,6 +3,9 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import http from 'node:http'
+import dns from 'node:dns'
+import { isIP } from 'node:net'
+import { isBlockedAddress } from '../net/host-policy.js'
 import https from 'node:https'
 import path from 'node:path'
 import tls from 'node:tls'
@@ -595,10 +598,12 @@ export interface HttpOptions {
   timeoutMs?: number
   maxBytes?: number
   redirects?: number
+  signal?: AbortSignal
+  publicHttpsOnly?: boolean
 }
 
 export function httpRequest(rawUrl: string, options: HttpOptions = {}): Promise<HttpResponse> {
-  return requestOnce(rawUrl, options, options.redirects ?? 3)
+  return requestOnce(rawUrl, options, options.publicHttpsOnly ? 0 : options.redirects ?? 3)
 }
 
 function requestOnce(rawUrl: string, options: HttpOptions, redirectsLeft: number): Promise<HttpResponse> {
@@ -615,6 +620,11 @@ function requestOnce(rawUrl: string, options: HttpOptions, redirectsLeft: number
       reject(new HttpError(`Unsupported protocol: ${url.protocol}`, 'EINVALIDURL'))
       return
     }
+    const hostname = url.hostname.replace(/^\[|\]$/g, '')
+    if (options.publicHttpsOnly && (!secure || (url.port && url.port !== '443') || isIP(hostname) || url.username || url.password)) {
+      reject(new HttpError('Expected a public HTTPS DNS name on port 443.', 'EINVALIDURL'))
+      return
+    }
     const transport = secure ? https : http
     const headers: Record<string, string> = { ...(options.headers ?? {}) }
     if (options.body !== undefined && headers['Content-Length'] === undefined) {
@@ -623,11 +633,26 @@ function requestOnce(rawUrl: string, options: HttpOptions, redirectsLeft: number
     const timeoutMs = options.timeoutMs ?? 5000
     // Also enforce a wall-clock deadline (DNS and slowly streaming bodies
     // do not necessarily trigger a socket inactivity timeout).
-    const signal = AbortSignal.timeout(timeoutMs)
+    const deadline = AbortSignal.timeout(timeoutMs)
+    const signal = options.signal ? AbortSignal.any([options.signal, deadline]) : deadline
     const req = transport.request(
       {
         protocol: url.protocol,
-        hostname: url.hostname.replace(/^\[|\]$/g, ''),
+        hostname,
+        ...(options.publicHttpsOnly ? {
+          agent: false,
+          autoSelectFamily: false,
+          lookup: (name: string, _opts: dns.LookupOptions, cb: (err: NodeJS.ErrnoException | null, address: string, family: number) => void) => {
+            dns.lookup(name, { all: true }, (err, records) => {
+              if (err || !records.length || records.some(record => isBlockedAddress(record.address))) {
+                cb(err ?? new HttpError('The tunnel hostname did not resolve only to public addresses.', 'EPRIVATEADDR'), '', 0)
+                return
+              }
+              // Pass the checked IP directly to the socket; TLS still authenticates the hostname.
+              cb(null, records[0]!.address, records[0]!.family)
+            })
+          },
+        } : {}),
         port: url.port || (secure ? 443 : 80),
         path: `${url.pathname}${url.search}`,
         method: options.method ?? 'GET',
@@ -687,7 +712,8 @@ function requestOnce(rawUrl: string, options: HttpOptions, redirectsLeft: number
       req.destroy(new HttpError(`Timed out after ${timeoutMs} ms`, 'ETIMEDOUT'))
     })
     req.on('error', (error) => {
-      if (signal.aborted) reject(new HttpError(`Timed out after ${timeoutMs} ms`, 'ETIMEDOUT'))
+      if (deadline.aborted) reject(new HttpError(`Timed out after ${timeoutMs} ms`, 'ETIMEDOUT'))
+      else if (options.signal?.aborted) reject(new HttpError('Request cancelled.', 'ABORT_ERR'))
       else if (error instanceof HttpError) reject(error)
       else reject(new HttpError(errorMessage(error), (error as NodeJS.ErrnoException).code))
     })

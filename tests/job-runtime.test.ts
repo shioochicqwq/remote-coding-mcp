@@ -161,3 +161,28 @@ test('stdin_open enables pure piped stdin writes and EOF close without PTY', asy
 
   await assert.rejects(jobs.writeJobStdin({ jobId: interactive.job.id, stdin: 'late\n' }), /is not running/)
 })
+
+
+test('shutdown drains an admitted exec before it can spawn a late child', async (t) => {
+  const { jobs, ws, workspaces } = await fixture(t)
+  const requireWorkspace = workspaces.requireWorkspace.bind(workspaces)
+  let authorize!: () => void
+  let entered!: () => void
+  const wait = new Promise<void>(resolve => { authorize = resolve })
+  const paused = new Promise<void>(resolve => { entered = resolve })
+  let count = 0
+  t.mock.method(workspaces, 'requireWorkspace', async (id: string, principal?: string) => {
+    if (++count === 2) { entered(); await wait }
+    return requireWorkspace(id, principal)
+  })
+  const result = jobs.execCommand({ workspaceId: ws.id, command: 'echo should-not-run' })
+  const refused = assert.rejects(result, /shutting down/)
+  await paused
+  let shut = false
+  const shutdown = jobs.shutdown().then(() => { shut = true })
+  await delay(20)
+  assert.equal(shut, false)
+  authorize()
+  await Promise.all([refused, shutdown])
+  await assert.rejects(jobs.execCommand({ workspaceId: ws.id, command: 'echo should-not-run' }), /shutting down/)
+})

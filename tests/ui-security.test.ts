@@ -304,7 +304,7 @@ test('DNS rebinding Host, cross-origin Origin, proxy headers, CSRF, and GET read
   }
 })
 
-test('real mode does not serialize credentials, run diagnostics, forward logs, or reveal secrets', async () => {
+test('real UI does not reveal credentials for existing, unmanaged clients', async () => {
   const { root, layout } = await makeTempLayout('rcm-ui-sec-redact-')
   await fs.mkdir(layout.etc, { recursive: true, mode: 0o700 })
   await fs.mkdir(layout.clientsDir, { recursive: true, mode: 0o700 })
@@ -373,7 +373,7 @@ test('real mode does not serialize credentials, run diagnostics, forward logs, o
     })
     assert.equal(revealNoCsrf.status, 403)
 
-    // Reveal with auth + CSRF is disabled in real mode
+    // Even an authenticated request cannot reveal a client not managed by this UI.
     const revealOk = await rawRequest(ui.port, {
       method: 'POST',
       path: `/api/v1/clients/${clientId}/reveal`,
@@ -386,7 +386,7 @@ test('real mode does not serialize credentials, run diagnostics, forward logs, o
       },
       body: '{}',
     })
-    assert.equal(revealOk.status, 501)
+    assert.equal(revealOk.status, 404)
     assert.equal(revealOk.headers['cache-control'], 'no-store')
     assert.equal(revealOk.body.includes(clientSecret), false)
   } finally {

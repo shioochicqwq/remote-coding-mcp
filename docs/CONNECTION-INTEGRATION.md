@@ -1,9 +1,7 @@
 # Connection / desktop integration handoff
 
-This branch integrates #19, #20 and #23 on main v0.5.1. The original branches
-remain untouched. Do not merge the original three changes separately after
-merging this integration without checking their ancestry. No production
-deployment is part of this change.
+PR #26 brought the connection and desktop foundation (#19, #20 and #23)
+to main. The WebUI and `rcm quick` now use the same session supervisor.
 
 ## CLI and WebUI integration contract
 
@@ -14,7 +12,7 @@ deployment is part of this change.
   compatibility. `rcm quick --list-providers --json` is a read-only CLI view
   of the same data. Auto exposes dependency alternatives, not a mandatory
   cloudflared binary. Custom requires an independently configured proxy.
-- `src/cli/quick.ts`: `quickBaseDirectory()`, `quickPlatformPolicy()`, private
+- `src/cli/quick-controller.ts`: `QuickSessionController`, `quickBaseDirectory()`, `quickPlatformPolicy()`, private
   profile setup and lock, `issueQuickClient()`, `issueStableClient()`.
   Preserve the explicit full-access consent on macOS/Termux; Windows also
   requires experimental opt-in and native ACL verification. Never silently
@@ -34,17 +32,41 @@ deployment is part of this change.
   enforcement. Do not use POSIX mode bits as an ACL substitute. Native
   Windows full access is not kernel isolation.
 
-For the WebUI agent: import typed functions from the same source, do not
-parse CLI stdout or create another tunnel implementation. The current
-`runQuick()` still combines interactive prompts with a foreground
-supervisor. Extract a shared typed session controller (validated config,
-operation ID, abort/cancel, state events, owned tunnel/server handles,
-profile lock, cleanup) before wiring start/stop actions to UI. CLI and UI
-must share the same lock and ownership rules. This extraction and WebUI
-integration are not implemented by this branch; coordinate with the
-existing WebUI branch to avoid conflicting edits. Until ready, gate
-unimplemented UI actions explicitly. Keep credentials out of status JSON,
-logs, browser persistent storage and public routes.
+## Running the local WebUI
+
+1. From a private, unprivileged terminal, run `rcm ui`. Open its tokenless
+   loopback URL and enter the one-time code from that terminal.
+2. Choose a provider, exact repository allowlist, and OAuth client preset.
+   The UI reads a GitHub credential from `--github-token-file`, the readable
+   RCM layout, `GITHUB_TOKEN`, or local `gh auth login`. No browser credential
+   input or provider installation is performed. Use `--credentials-file`,
+   `--ngrok-token-file` or `--ssh-key` for providers that need a private file.
+3. Review the plan and confirm public exposure. Linux uses bubblewrap unless
+   the operator starts the UI with `--allow-full-access` and separately
+   confirms unsandboxed execution in the browser. macOS/Termux require that
+   opt-in; native Windows also needs `--experimental-windows` and native ACL
+   verification. There is no silent sandbox fallback.
+4. Wait for HTTPS/OAuth preflight, then pair the client. Only explicitly
+   requesting Reveal for the session's active client returns its secret.
+   That request is POST, same-origin, authenticated, CSRF-protected and
+   `no-store`. Existing service clients, host logs and running `doctor` are
+   outside this WebUI's authority. An expired or reloaded browser must restart
+   `rcm ui` to unlock again; use Ctrl+C in the terminal to stop the owned session.
+
+The UI can cancel startup or stop its own foreground MCP/tunnel session; it
+cannot stop a service or profile owned by another CLI/UI process. A custom
+HTTPS proxy needs a dedicated loopback target port; RCM neither configures nor
+removes the external route. Device-wide Tailscale Funnel stays CLI-only.
+Browser preflight uses direct HTTPS on port 443, no redirects, and connects
+only to addresses resolved and checked as public. Provider readiness is not
+an authenticated MCP handshake.
+
+CLI and UI share the per-profile lock and state. Stable reuse requires the
+same origin, callback, GitHub token, repo allowlist and execution mode. A
+legacy binding without policy metadata requires one explicit rebind. A
+browser-confirmed rebind to a different issuer also requires the exact new
+HTTPS origin; reconnect never silently changes it. Interrupted profiles are
+not automatically unlocked: verify their original process has stopped.
 
 ## Validation limits
 

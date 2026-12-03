@@ -1,4 +1,5 @@
 import fs from 'node:fs/promises'
+import { constants } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { startQuickTunnel, startTunnelProcess, tunnelEnvironment, type QuickTunnel } from './quick-tunnel.js'
@@ -89,7 +90,7 @@ export function sshTunnelArgs(id: 'tunnl' | 'tunnl-stable' | 'localhost-run', po
   if (stable && (!key || !path.isAbsolute(key))) throw new CliError('Stable Tunnl.gg requires an absolute --ssh-key path linked to your account.', 'Create/link a dedicated key with ssh -t -i KEY -o IdentitiesOnly=yes link@proxy.tunnl.gg (verify the host key against the provider documentation).')
   return ['-F', '/dev/null', '-n', '-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'ExitOnForwardFailure=yes',
     '-o', 'ServerAliveInterval=30', '-o', 'ServerAliveCountMax=3', '-o', 'ForwardAgent=no', '-o', 'IdentitiesOnly=yes',
-    ...(stable ? ['-i', key!] : ['-o', 'IdentityFile=none', '-o', 'IdentityAgent=none']),
+    '-o', 'IdentityAgent=none', ...(stable ? ['-i', key!] : ['-o', 'IdentityFile=none']),
     '-R', `80:127.0.0.1:${port}`,
     id === 'localhost-run' ? 'nokey@localhost.run' : stable ? 'stable@proxy.tunnl.gg' : 'proxy.tunnl.gg',
     ...(id === 'localhost-run' ? [] : ['output=json']),
@@ -103,8 +104,12 @@ export async function startProvider(opts: ProviderOptions): Promise<QuickTunnel>
   if (id === 'cloudflare-quick') return startQuickTunnel(binary('cloudflared', tunnelInstallHint(id)), port, sessionDir, signal)
   if (id === 'tunnl' || id === 'tunnl-stable' || id === 'localhost-run') {
     const ssh = binary('ssh', 'Install OpenSSH and verify the provider host key on first connection.')
+    if (id === 'tunnl-stable' && opts.sshKey) {
+      const info = await fs.lstat(opts.sshKey)
+      if (!info.isFile() || info.nlink !== 1 || info.uid !== process.getuid?.() || (info.mode & 0o077)) throw new CliError('The SSH key must be a private regular file owned by the operator.')
+    }
     const args = sshTunnelArgs(id, port, opts.sshKey)
-    return startTunnelProcess({ ...base, binary: ssh, args, env: { ...base.env, HOME: os.homedir(), ...(id === 'tunnl-stable' && process.env.SSH_AUTH_SOCK ? { SSH_AUTH_SOCK: process.env.SSH_AUTH_SOCK } : {}) },
+    return startTunnelProcess({ ...base, binary: ssh, args, env: { ...base.env, HOME: os.homedir() },
       parseOrigin: text => parseProviderOrigin(text, id === 'localhost-run' ? ['lhr.life', 'lhr.rocks'] : ['tunnl.gg']) })
   }
   if (id === 'ngrok') {
@@ -133,15 +138,27 @@ export async function startProvider(opts: ProviderOptions): Promise<QuickTunnel>
     if (!opts.origin || !opts.credentialsFile || !path.isAbsolute(opts.credentialsFile)) throw new CliError('Named Tunnel requires --origin HTTPS_URL --credentials-file ABS_PATH.')
     const origin = fixedHttpsOrigin(opts.origin)
     const credentialsFile = path.resolve(opts.credentialsFile)
-    const info = await fs.lstat(credentialsFile)
     if (process.platform === 'win32') assertWindowsPrivateFile(credentialsFile)
-    if (!info.isFile() || (process.platform !== 'win32' && (info.uid !== process.getuid?.() || (info.mode & 0o077) !== 0))) throw new CliError('Named Tunnel credentials must be a private, user-owned regular file.')
-    const creds = JSON.parse(await fs.readFile(credentialsFile, 'utf8')) as { TunnelID?: string }
+    const fd = await fs.open(credentialsFile, process.platform === 'win32' ? 'r' : constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+    let contents: Buffer
+    try {
+      const info = await fd.stat()
+      if (!info.isFile() || info.nlink !== 1 || info.size > 32768 || (process.platform !== 'win32' && (info.uid !== process.getuid?.() || (info.mode & 0o077) !== 0))) {
+        throw new CliError('Named Tunnel credentials must be a private, user-owned regular file.')
+      }
+      const data = Buffer.alloc(32769)
+      const { bytesRead } = await fd.read(data, 0, data.length, 0)
+      if (bytesRead > 32768) throw new CliError('Named Tunnel credential file is too large.')
+      contents = data.subarray(0, bytesRead)
+    } finally { await fd.close() }
+    const creds = JSON.parse(contents.toString('utf8')) as { TunnelID?: string }
     const tunnelId = creds.TunnelID
     if (!tunnelId || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(tunnelId)) throw new CliError('Invalid Cloudflare tunnel credential file.')
+    const privateCopy = path.join(sessionDir, 'named-credentials.json')
+    await fs.writeFile(privateCopy, contents, { mode: 0o600 })
     const cfg = path.join(sessionDir, 'named.yml')
     // JSON is valid YAML; use exact hostname and a deny-by-default ingress.
-    await fs.writeFile(cfg, JSON.stringify({ tunnel: tunnelId, 'credentials-file': credentialsFile, ingress: [
+    await fs.writeFile(cfg, JSON.stringify({ tunnel: tunnelId, 'credentials-file': privateCopy, ingress: [
       { hostname: new URL(origin).hostname, service: `http://127.0.0.1:${port}` }, { service: 'http_status:404' },
     ] }), { mode: 0o600 })
     return startTunnelProcess({ ...base, binary: cloudflared, args: ['tunnel', '--config', cfg, '--no-autoupdate', 'run', tunnelId],
