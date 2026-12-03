@@ -17,6 +17,7 @@ test('Windows ACL command serializes paths as data, not PowerShell syntax', () =
   assert.ok(encoded)
   assert.deepEqual(JSON.parse(Buffer.from(encoded, 'base64').toString()), { paths, initialize: false })
   assert.equal(script.includes(paths[0]), false)
+  assert.ok(script.indexOf('::Administrator') < script.indexOf('ConvertFrom-Json'), 'elevated rejection must not depend on PowerShell module loading')
 })
 
 test('Windows OAuth policy requires explicit native full access and separate local paths', () => {
