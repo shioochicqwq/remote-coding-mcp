@@ -103,6 +103,10 @@ The installer verifies the release archive's SHA-256 checksum and defaults to th
 
 Native macOS / Windows CI and portable package builds have passed; live external tunnels and Windows standard-user OAuth pairing still require validation. Portable packages are CI artifacts, not official desktop releases yet. Termux still needs device validation.
 
+## Delegate work to a local Agent
+
+With DSH delegation enabled in the Linux sandbox, submit a coding task from the current ChatGPT or Gemini chat using `agent_submit`, check progress with `agent_status`, and continue the same local conversation with `agent_message`. This is separate from `exec`, `call_model`, and workspace `runtime_provider`. It is disabled by default and never publishes or deploys automatically. See [configuration, tools and examples](docs/AGENT-DELEGATION.md).
+
 ## Coding Tools and Runtimes
 
 ```text

@@ -1,5 +1,7 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { z } from 'zod'
+import type { AgentManager } from '../delegation/manager.js'
+import { AGENT_TOOL_NAMES, registerAgentTools } from '../delegation/tools.js'
 import { SERVICE_VERSION, type ServerConfig } from '../config.js'
 import type { McpAuthorization } from '../auth/oauth.js'
 import type { WorkspaceFileOperation } from '../runtime/file-worker.js'
@@ -160,6 +162,7 @@ export interface McpAppDeps {
   github: GitHubClient
   runtimes?: RuntimePool
   modelBroker?: ModelBrokerClient
+  agents?: AgentManager
   /** Active harness for this MCP endpoint or session; exposes only this harness's tool catalog. */
   activeProvider?: RuntimeProviderId
   /** Optional MCP session ID for per-session dynamic harness mounting. */
@@ -173,13 +176,13 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
     { name: 'remote-coding-mcp', version: SERVICE_VERSION },
     { instructions: deps.config.deploymentProfile === 'preview'
       ? 'Read-only deployment preview. Only workspace listing is available; command execution and GitHub operations are disabled.'
-      : SERVER_INSTRUCTIONS },
+      : SERVER_INSTRUCTIONS + (deps.agents ? ' Use agent_capabilities and agent_submit for delegated implementation on an owned workspace; poll agent_status and review independently.' : '') },
   )
   const activeProvider: RuntimeProviderId = deps.activeProvider ?? deps.config.runtimeProvider
   const activeExternal = activeProvider === 'native' ? undefined : deps.runtimes?.get(activeProvider)
   function addTool(name: string, meta: ToolMeta, handler: ToolHandler): void {
     // Reserve this control-plane name even if an external harness advertises it.
-    if (name === CALL_MODEL) return
+    if (name === CALL_MODEL || AGENT_TOOL_NAMES.has(name)) return
     if (deps.config.deploymentProfile === 'preview' && name !== 'list_workspaces') return
     if (!access.canWrite && !meta.annotations.readOnlyHint) return
     ;(server.registerTool as Function)(name, meta, handler)
@@ -208,6 +211,9 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
 
   const broker = deps.modelBroker
   const principal = access.principal
+  if (deps.agents && principal && deps.config.authMode === 'oauth21' && deps.config.deploymentProfile === 'isolated') {
+    registerAgentTools(server, deps.agents, principal, access.canWrite)
+  }
   if (broker && deps.config.authMode === 'oauth21' && deps.config.deploymentProfile !== 'preview' && access.canWrite && principal) {
     const handler: ToolHandler = async (args: z.infer<typeof callModelInput>, { signal }) => {
       try {

@@ -1,4 +1,5 @@
 import os from 'node:os'
+import type { AgentDshConfig } from './delegation/dsh.js'
 import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import { parseDependencyAllowHosts } from './net/host-policy.js'
@@ -62,6 +63,8 @@ export interface ServerConfig {
   allowImageContent: boolean
   /** Administrator-selected absolute Unix socket path. Empty disables the model tool. */
   modelBrokerSocket: string
+  /** Separate opt-in for the complete DSH agent, not the DSH tool bridge. */
+  agentDsh?: AgentDshConfig
   /**
    * Cross-client workspace access: `all` shares every workspace with every registered
    * client by default, `explicit` requires an administrator grant per workspace.
@@ -276,6 +279,13 @@ export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig 
     },
     allowImageContent,
     modelBrokerSocket: process.env.MODEL_BROKER_SOCKET ?? '',
+    agentDsh: process.env.AGENT_DSH_RUNTIME_DIR ? {
+      runtimeDir: process.env.AGENT_DSH_RUNTIME_DIR,
+      nodePath: process.env.AGENT_DSH_NODE_PATH ?? '',
+      messagesUrl: process.env.AGENT_DSH_MESSAGES_URL ?? 'https://api.deepseek.com/anthropic/v1/messages',
+      modelKeyFile: process.env.AGENT_DSH_MODEL_KEY_FILE ?? '',
+      models: (process.env.AGENT_DSH_MODELS ?? 'deepseek-flash').split(',').map(model => model.trim()).filter(Boolean),
+    } : undefined,
     workspaceSharing: (process.env.WORKSPACE_SHARING ?? '').trim().toLowerCase() === 'explicit' ? 'explicit' : 'all',
     ...overrides,
     runtimeInstallPaths: {

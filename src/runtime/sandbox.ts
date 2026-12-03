@@ -35,6 +35,8 @@ export interface SandboxOptions {
    * namespace stays unshared. The caller must create and tear down the socket.
    */
   egressSocket?: string
+  /** DSH delegation: read-only runtime + policy, a single session's private writable home. */
+  dsh?: { runtimeDir: string; sessionDir: string; policyFile: string }
 }
 
 export interface SandboxLaunch {
@@ -152,7 +154,7 @@ export function buildSandboxLaunch(options: SandboxOptions): SandboxLaunch {
     throw new Error('Sandbox arguments must be strings without NUL bytes.')
   }
 
-  const runtimeMount = (source: string | undefined, label: string, kind: 'file' | 'dir') => {
+  const runtimeMount = (source: string | undefined, label: string, kind: 'file' | 'dir' | 'regular') => {
     if (source === undefined) return undefined
     const resolved = hostSource(source, label, kind)
     if (within(workspace, resolved) || within(resolved, workspace)) {
@@ -170,6 +172,15 @@ export function buildSandboxLaunch(options: SandboxOptions): SandboxLaunch {
     socket: egressSocketSource(options.egressSocket, workspace),
     launcher: egressModuleArtifact('net-launcher.js'),
     bridge: egressModuleArtifact('net-bridge.js'),
+  }
+  const dsh = options.dsh && {
+    runtime: runtimeMount(options.dsh.runtimeDir, 'DSH runtime', 'dir')!,
+    session: runtimeMount(options.dsh.sessionDir, 'DSH session home', 'dir')!,
+    policy: runtimeMount(options.dsh.policyFile, 'DSH policy', 'regular')!,
+  }
+  if (dsh && (!node || !egress || command !== SANDBOX_NODE || options.dsh!.sessionDir !== dsh.session ||
+      within(dsh.runtime, dsh.session) || within(dsh.session, dsh.runtime) || within(dsh.session, dsh.policy))) {
+    throw new Error('Invalid DSH sandbox mounts.')
   }
   if (egress && !node) throw new Error('The dependency egress socket requires the trusted Node executable.')
 
@@ -200,6 +211,13 @@ export function buildSandboxLaunch(options: SandboxOptions): SandboxLaunch {
     workspaceMode === 'ro' ? '--ro-bind' : '--bind', workspace, SANDBOX_WORKSPACE,
   ]
   if (node) argv.push('--ro-bind', node, SANDBOX_NODE, '--symlink', SANDBOX_NODE, '/runtime/bin/node')
+  if (dsh) argv.push(
+    '--ro-bind', dsh.runtime, '/runtime/dsh', '--bind', dsh.session, '/tmp/dsh-home/sessions',
+    '--ro-bind', dsh.policy, '/runtime/dsh-policy.yml',
+    '--setenv', 'DSH_HOME', '/tmp/dsh-home', '--setenv', 'DSH_TELEMETRY_DISABLED', '1',
+    '--setenv', 'DEEPSEEK_API_KEY', 'rcm-local-model-relay',
+    '--setenv', 'DEEPSEEK_BASE_URL', `http://127.0.0.1:${SANDBOX_BRIDGE_PORT}`,
+  )
   if (modules) argv.push('--ro-bind', modules, SANDBOX_MODULES)
   if (npm) argv.push(
     '--ro-bind', npm, '/runtime/npm',
@@ -220,7 +238,7 @@ export function buildSandboxLaunch(options: SandboxOptions): SandboxLaunch {
     : [command, ...(options.args ?? [])]
   argv.push(
     '--chdir', workingDir, '--remount-ro', '/', '--',
-    '/usr/bin/prlimit', '--core=0:0', '--nofile=256:256', '--', ...invocation,
+    '/usr/bin/prlimit', '--core=0:0', '--nofile=256:256', ...(dsh ? ['--fsize=16777216:16777216'] : []), '--', ...invocation,
   )
   return { file: BWRAP, args: argv, env: {} }
 }

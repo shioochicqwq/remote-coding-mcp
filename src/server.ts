@@ -15,6 +15,8 @@ import { OAuthService } from './auth/oauth.js'
 import { assertSafeStartup, SERVICE_VERSION, type ServerConfig } from './config.js'
 import { GitHubClient } from './github/client.js'
 import { MODEL_BROKER_MODELS, ModelBrokerClient } from './net/model-broker.js'
+import { AgentManager } from './delegation/manager.js'
+import { createDshAgentAdapter } from './delegation/dsh.js'
 import { createMcpServer } from './protocol/server.js'
 import { JobManager } from './runtime/job-manager.js'
 import type { RuntimeProviderId } from './runtime/provider.js'
@@ -77,6 +79,10 @@ export async function startRemoteCodingServer(config: ServerConfig, options: {
 
   const workspaces = new WorkspaceManager(config, store, options.testLocalRemotes)
   await workspaces.init()
+
+  const agentAdapter = await createDshAgentAdapter(config, workspaces)
+  const agents = agentAdapter ? new AgentManager(config, workspaces, agentAdapter) : undefined
+  await agents?.init()
 
   const jobs = new JobManager(config, store, workspaces)
   const interruptedCount = await jobs.init()
@@ -353,7 +359,7 @@ export async function startRemoteCodingServer(config: ServerConfig, options: {
         // stateless transports after the outer ownership check, so each sees the current catalog.
         const issueSession = !staticProvider && sessionId === undefined && initializeRequest !== undefined
         const mcpServer = createMcpServer(
-          { config, store, workspaces, jobs, github, runtimes, modelBroker, activeProvider: requestedProvider, sessionId, onMountHarness },
+          { config, store, workspaces, jobs, github, runtimes, modelBroker, agents, activeProvider: requestedProvider, sessionId, onMountHarness },
           access,
         )
         const transport = new StreamableHTTPServerTransport({
@@ -444,7 +450,7 @@ export async function startRemoteCodingServer(config: ServerConfig, options: {
       closing = true
       const drained = new Promise<void>((resolve) => httpServer.close(() => resolve()))
       modelBroker?.close()
-      closePromise = Promise.all([drained, jobs.shutdown(), runtimes.shutdown()]).then(() => {})
+      closePromise = Promise.all([drained, jobs.shutdown(), runtimes.shutdown(), agents?.close()]).then(() => {})
       return closePromise
     },
   }
