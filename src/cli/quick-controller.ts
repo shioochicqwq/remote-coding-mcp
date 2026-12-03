@@ -406,7 +406,7 @@ export function classifyTelemetryMilestone(
   const parsed = Date.parse(value)
   if (Number.isNaN(parsed)) return { timestamp: null, fresh: false, historic: false }
   const fresh = parsed >= sessionStartedMs
-  return { timestamp: value, fresh, historic: !fresh }
+  return { timestamp: new Date(parsed).toISOString(), fresh, historic: !fresh }
 }
 
 export function evaluateQuickTelemetry(
@@ -542,8 +542,8 @@ export function validateQuickSessionConfig(config: QuickSessionConfig): Validate
   const whichFn = config.sessionHooks?.which ?? which
   if (isRootFn()) throw new CliError('Quick Connect must run as a regular user, never as root.')
   const platform = config.platform ?? process.platform
-  const fullAccess = Boolean(config.fullAccess)
-  const experimentalWindows = Boolean(config.experimentalWindows)
+  const fullAccess = config.fullAccess === true
+  const experimentalWindows = config.experimentalWindows === true
   const platformPolicy = quickPlatformPolicy(platform, fullAccess, experimentalWindows)
   if (!fullAccess && !whichFn('bwrap')) {
     throw new CliError('The default sandbox requires bubblewrap.', formatInstallHint('bwrap'))

@@ -299,6 +299,7 @@ export class JobManager {
           if (active.outputCapped) current.outputCapped = true
           if (current.status === 'running') {
             if (cancelled) current.status = 'cancelled'
+            else if (this.shuttingDown) current.status = 'interrupted'
             else if (timedOut) current.status = 'timed_out'
             else if (code === 0 && !logError) current.status = 'succeeded'
             else current.status = 'failed'

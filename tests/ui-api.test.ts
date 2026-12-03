@@ -289,13 +289,16 @@ test('authenticated real UI owns start, pairing, cancellation and teardown via t
   const { root, layout } = await makeTempLayout('rcm-ui-api-live-')
   const profile = path.join(root, 'quick')
   const origin = 'https://live-fixture.trycloudflare.com'
+  const nativeFullAccess = process.platform !== 'linux'
+  const securityMode = nativeFullAccess ? 'full-access' : 'sandboxed'
+  const acceptExposure = { consentPublicAccess: true, ...(nativeFullAccess ? { consentUnsandboxed: true } : {}) }
   const githubToken = 'synthetic-github-credential-only'
   let tokenReads = 0, starts = 0, stops = 0, closes = 0
   let blockTunnel = false
   let telemetry: ClientConnectionTelemetry | null = null
   let gateBase = ''
   const adapter = createRealUiAdapter(layout, {
-    platform: 'linux', isRootFn: () => false, baseDir: profile,
+    isRootFn: () => false, baseDir: profile, allowFullAccess: nativeFullAccess,
     providerAvailabilityFn: platform => tunnelProviderAvailability(platform).map(p => ({ ...p, installed: true })),
     resolveToken: async () => { tokenReads++; return githubToken },
     fetchHealthFn: async () => ({ health: null, status: null, error: 'offline', rawBody: '' }),
@@ -311,7 +314,7 @@ test('authenticated real UI owns start, pairing, cancellation and teardown via t
         return { origin: ready, exited: new Promise(() => {}), async close() { stops++ } }
       },
       async startServer(config) {
-        assert.equal(config.execBackend, 'sandbox')
+        assert.equal(config.execBackend, nativeFullAccess ? 'local' : 'sandbox')
         assert.equal(config.publicBaseUrl, origin)
         assert.equal(config.githubToken, githubToken)
         const server = http.createServer((req, res) => {
@@ -340,17 +343,18 @@ test('authenticated real UI owns start, pairing, cancellation and teardown via t
     const headers = { ...auth, Origin: ui.baseUrl, 'X-RCM-CSRF': csrfToken }
     const post = (suffix: string, body: unknown) => apiRequest(ui.port, { method: 'POST', path: '/api/v1' + suffix, headers, body })
     const get = (suffix: string) => apiRequest(ui.port, { path: '/api/v1' + suffix, headers: auth })
-    const input = { provider: 'cloudflare-quick', repos: 'demo/repo', securityMode: 'sandboxed', clientPreset: 'chatgpt' }
+    const input = { provider: 'cloudflare-quick', repos: 'demo/repo', securityMode, clientPreset: 'chatgpt' }
     const caps = JSON.parse((await get('/capabilities')).body) as CapabilitiesDto
     assert.equal(caps.operations.start, true)
     assert.ok(caps.providers.some(provider => provider.id === 'cloudflare-quick' && provider.availability === 'available'))
     assert.ok((await post('/connections/plan', input)).body.includes('chatgpt'))
     assert.equal((await post('/connections/start', input)).status, 400)
-    assert.equal((await post('/connections/start', { ...input, securityMode: 'full-access', consentPublicAccess: true, consentUnsandboxed: true })).status, 400)
-    assert.equal((await post('/connections/start', { ...input, consentPublicAccess: true, githubToken })).status, 400)
+    if (!nativeFullAccess) assert.equal((await post('/connections/start', { ...input, securityMode: 'full-access', ...acceptExposure, consentUnsandboxed: true })).status, 400)
+    else assert.equal((await post('/connections/start', { ...input, consentPublicAccess: true })).status, 400)
+    assert.equal((await post('/connections/start', { ...input, ...acceptExposure, githubToken })).status, 400)
     assert.equal(tokenReads, 0)
     assert.equal((await post('/connections/stop', { confirm: true })).status, 409)
-    const response = await post('/connections/start', { ...input, consentPublicAccess: true })
+    const response = await post('/connections/start', { ...input, ...acceptExposure })
     assert.equal(response.status, 202)
     const id = (JSON.parse(response.body) as OperationDto).operation.id
     const until = async <T,>(read: () => Promise<T>, accept: (value: T) => boolean) => {
@@ -368,7 +372,7 @@ test('authenticated real UI owns start, pairing, cancellation and teardown via t
     assert.equal(status.endpoint.url, origin)
     assert.equal(status.managedConnection, true)
     assert.equal(status.handshake, 'not-started')
-    assert.equal((await post('/connections/start', { ...input, consentPublicAccess: true })).status, 409)
+    assert.equal((await post('/connections/start', { ...input, ...acceptExposure })).status, 409)
     const chatgptProfile = path.join(profile, 'client-profiles', 'chatgpt')
     await assert.rejects(takeQuickLock(chatgptProfile), /active or was interrupted/)
     const client = JSON.parse((await get('/clients')).body).clients[0]
@@ -397,13 +401,23 @@ test('authenticated real UI owns start, pairing, cancellation and teardown via t
     await (await takeQuickLock(chatgptProfile))()
 
     blockTunnel = true
-    const again = await post('/connections/start', { ...input, consentPublicAccess: true })
+    const again = await post('/connections/start', { ...input, ...acceptExposure })
     const nextId = (JSON.parse(again.body) as OperationDto).operation.id
     await until(async () => starts, value => value === 2)
     assert.equal((await post('/operations/' + nextId + '/cancel', {})).status, 200)
     assert.equal((await operation(nextId)).status, 'cancelled')
-    await ui.close()
+    await until(async () => (await get('/status')).body, body => JSON.parse(body).localService === 'stopped')
     assert.equal(stops, 2)
+    await (await takeQuickLock(chatgptProfile))()
+
+    blockTunnel = false
+    const final = await post('/connections/start', { ...input, ...acceptExposure })
+    assert.equal(final.status, 202)
+    const finalId = (JSON.parse(final.body) as OperationDto).operation.id
+    assert.equal((await until(() => operation(finalId), value => value.status !== 'running')).status, 'succeeded')
+    await ui.close()
+    assert.equal(stops, 3)
+    assert.equal(closes, 2)
     await (await takeQuickLock(chatgptProfile))()
   } finally {
     await ui.close()

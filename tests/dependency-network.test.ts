@@ -565,17 +565,20 @@ test('cancel and shutdown remove the egress socket and close the proxy', { ...li
   assert.equal(await exists(secondSocket), false)
   assert.deepEqual(await fs.readdir(egressDir), [])
 
-  // A timed-out job must also lose its socket.
-  const timed = await jobs.execCommand({
-    workspaceId, principal: OWNER, command: 'sleep 30', network: 'dependencies', syncWaitMs: 200, timeoutMs: 1000,
+  await assert.rejects(jobs.execCommand({ workspaceId, principal: OWNER, command: 'true' }), /shutting down/)
+
+  // A timed-out job must also lose its socket, in a fresh service instance.
+  const restarted = await isolatedFixture(t)
+  const timed = await restarted.jobs.execCommand({
+    workspaceId: restarted.workspaceId, principal: OWNER, command: 'sleep 30', network: 'dependencies', syncWaitMs: 200, timeoutMs: 1000,
   })
-  const timedSocket = path.join(egressDir, `${timed.job.id}.sock`)
+  const timedSocket = path.join(restarted.config.dataDir, 'egress', `${timed.job.id}.sock`)
   assert.equal(await exists(timedSocket), true)
   const deadline = Date.now() + 15_000
   let timedOut = timed
   while (timedOut.job.status === 'running' && Date.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, 50))
-    timedOut = await jobs.readJobWindow(timed.job.id, 0, 512, OWNER)
+    timedOut = await restarted.jobs.readJobWindow(timed.job.id, 0, 512, OWNER)
   }
   assert.equal(timedOut.job.status, 'timed_out')
   assert.equal(await exists(timedSocket), false)
