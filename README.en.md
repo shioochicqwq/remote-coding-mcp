@@ -2,96 +2,160 @@
 
 [中文](README.md) | [English](README.en.md)
 
-**Connect Gemini (and MCP-compatible AI clients) to isolated, auditable remote coding workspaces on your own server or machine — with built-in GitHub collaboration and multi-harness execution.**
+**Let Gemini App write code, run tests, manage Git workspaces, and open pull requests on your own computer or server.**
 
-Remote Coding MCP (RCM) is a self-hosted MCP server that gives your AI client persistent workspaces, file inspection and editing, command execution, and controlled GitHub publishing. It ships with a zero-dependency **Native** runtime (sandboxed with Linux `bubblewrap` by default) and can optionally mount **Pi**, **Codex**, or **DSH** as the coding tool layer.
+Remote Coding MCP (RCM) is a self-hosted remote coding MCP server. You don't need to run another AI model locally, buy a server, or own a domain to get started. Configure a connection through a browser or CLI, then let Gemini App (or another compatible MCP client) use your development environment.
 
-```text
-Gemini App / MCP Client
-          │  OAuth 2.1 + HTTPS
-          ▼
-  Remote Coding MCP (RCM)
-          │
-  Native / Pi / Codex / DSH
-          │
- Isolated Workspaces + GitHub
+- **Connect:** Local WebUI, CLI wizard, OAuth 2.1, and multiple HTTPS tunnel providers.
+- **Execute:** Persistent workspaces, file tools, shell jobs, GitHub collaboration, and Native / Pi / Codex / DSH tool layers.
+- **Deploy:** Linux sandbox and long-running service; experimental native foreground connections on macOS, Windows, and Termux.
+
+> The current main branch includes the new WebUI and Quick Connect. The latest published GitHub Release (v0.3.0) does not include them yet. Build from source below to try the new features.
+
+## Getting Started
+
+### 1. Install and build
+
+Install Git, Node.js ≥ 20.19 (with npm), ripgrep, and your chosen tunnel program. For a first try, install cloudflared. Linux sandbox mode also needs bubblewrap at `/usr/bin/bwrap`.
+
+In a regular-user terminal (Git Bash recommended on Windows):
+
+```bash
+git clone https://github.com/shioochicqwq/remote-coding-mcp.git
+cd remote-coding-mcp
+npm ci --ignore-scripts
+npm run build
 ```
 
-## Quick tryout (no domain required)
+Dependency guides: [Node.js](https://nodejs.org/en/download), [ripgrep](https://github.com/BurntSushi/ripgrep#installation), and [cloudflared](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/). Debian / Ubuntu are recommended on Linux; Homebrew and winget are options on macOS and Windows respectively.
 
-With Git, ripgrep, Node.js and cloudflared installed, run `rcm quick` as a regular user (or `node bin/rcm.mjs quick` after a source build). Choose repositories, GitHub credentials, and a temporary tunnel without an account or a stable provider (Tunnl.gg Stable, ngrok, Tailscale Funnel, an existing Cloudflare Named Tunnel, or custom proxy). Stable addresses retain OAuth across restarts; temporary addresses require reconnecting. Linux uses bubblewrap by default; Termux/macOS require explicit `--full-access`, and Windows also requires `--experimental-windows`. Native desktop connections are experimental; use `rcm quick --list-providers` for platform availability. Experimental foreground session; see the [deployment guide](docs/DEPLOYMENT.md#quick-connect-experimental).
+### 2. Start the WebUI (recommended)
 
-## One-Command Setup
+```bash
+# Linux
+node bin/rcm.mjs ui
 
-On a Linux (`x86_64` / `arm64`, `systemd`) host, run one command and let the interactive CLI handle the rest:
+# macOS / Termux (explicit unsandboxed-execution opt-in)
+node bin/rcm.mjs ui --allow-full-access
+
+# Native Windows (experimental; non-elevated terminal)
+node bin/rcm.mjs ui --experimental-windows --allow-full-access
+```
+
+Open the local URL displayed in your terminal and enter the one-time unlock code within five minutes. In the connection wizard:
+
+1. Check dependencies and choose a temporary or stable tunnel.
+2. Configure GitHub credentials, allowed repositories, and execution permissions. Run `gh auth login` beforehand (requires GitHub CLI), or launch the UI with `--github-token-file FILE` pointing to a private user-readable token file.
+3. Review the plan, start the connection, and wait for HTTPS and OAuth preflight.
+4. Retrieve the MCP URL, Client ID, and Client Secret. Add the remote MCP server in Gemini App and authorize it; the UI displays actual handshake milestones.
+
+The WebUI also offers workspace, runtime, client, log, and diagnostic views. It shares the Quick Connect controller with the CLI. **The management UI listens locally and is never published by the MCP tunnel.**
+
+For a headless host, use `ui --no-open --port 3102` and SSH local port forwarding to `127.0.0.1:3102`. Never publish the management port directly. Run `node bin/rcm.mjs ui --fixture` for a demo without starting a real connection.
+
+### 3. Or use the CLI
+
+If you prefer a terminal-only workflow:
+
+```bash
+node bin/rcm.mjs quick
+```
+
+Add `--full-access` on macOS / Termux; Windows also requires `--experimental-windows`. The CLI guides you through tunnel selection, repository authorization, credentials, and MCP pairing.
+
+Gemini is the default client. Select another preset with `--client chatgpt`, `claude`, `codex`, or `cursor`; override the callback with `--redirect-uri URI` when required by the client. Keep the terminal running and press Ctrl+C to stop Quick Connect.
+
+## Choose a Connection Method
+
+| Method | Own domain needed? | Address | Use case |
+| --- | --- | --- | --- |
+| Automatic / Cloudflare Quick | No | Temporary | Try without an account |
+| Tunnl.gg / localhost.run | No | Temporary | SSH tunnel alternatives |
+| Tunnl.gg Stable / ngrok | No | Stable | Account-based everyday use |
+| Tailscale Funnel | No | Stable | Signed-in device; CLI only |
+| Cloudflare Named | Yes | Stable | Existing domain and named tunnel |
+| Custom HTTPS | Provide HTTPS endpoint | Stable | Existing proxy or tunnel |
+
+Run `node bin/rcm.mjs quick --list-providers` for platform support and dependency presence. Some providers require prior authorization or credentials. Launch the WebUI with `--ngrok-token-file`, `--ssh-key`, or `--credentials-file` for ngrok, Tunnl.gg Stable, or Cloudflare Named respectively. See the [deployment guide](docs/DEPLOYMENT.md#quick-connect-experimental).
+
+Temporary addresses are suited to trials and may require re-pairing after restart. Stable addresses retain OAuth credentials when the origin, callback, repository and execution authorization conditions remain unchanged. Changes require explicit reauthorization. A stable address does not guarantee uptime.
+
+## Long-Running Linux Deployment
+
+For boot-time startup, persistent service operation, and Linux sandboxing, use the systemd installation instead of keeping a Quick Connect terminal open.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/shioochicqwq/remote-coding-mcp/main/scripts/install.sh | sudo bash
 ```
 
-The installer verifies the release archive's SHA-256 checksum and runs the wizard shipped in that archive. Current stable `v0.3.0` still ships the earlier wizard; this **6-step flow** applies to source builds and later releases that include it:
+The installer verifies the release archive's SHA-256 checksum and defaults to the latest published GitHub Release. To package the newer source and install a local archive, follow the [deployment guide](docs/DEPLOYMENT.md#1-automated-install). The newer `rcm setup` offers a six-step wizard for environment checks, GitHub authorization, runtimes, HTTPS, OAuth registration, and handshake confirmation.
 
-1. **Dependencies & environment** — Checks Git, ripgrep, `bubblewrap`, Node.js ≥ `20.19.0`, and loopback port availability, offering package installation when needed.
-2. **GitHub auth & repository access** — Reuses existing `gh` authentication or accepts a hidden token input, then scopes `ALLOWED_REPOS`.
-3. **Coding runtime detection** — Probes installed harnesses (`Native`, `Pi`, `Codex`, `DSH`) and confirms the isolation policy.
-4. **Domain & HTTPS endpoint** — Configures Caddy, Cloudflare Tunnel, or an existing reverse proxy and verifies live public HTTPS reachability.
-5. **Gemini OAuth credentials & service** — Registers or reuses the Gemini OAuth client, writes `0600` secret files, and starts the `systemd` service.
-6. **Live connection confirmation** — Watches server handshake telemetry and confirms the moment Gemini connects and authorizes (pass `--no-wait` to skip).
+### Platform Support
 
-> Run `sudo rcm connect` to view or rotate connection details. Select another client with `--client chatgpt` (or `claude`, `cursor`, `codex`). Use `rcm connect --check --runtime native` for a read-only endpoint and route preflight without creating credentials.
+| Platform | Installation / operation | Isolation |
+| --- | --- | --- |
+| Linux x86_64 / arm64 | One-command install, source, WebUI / Quick Connect | bubblewrap sandbox by default |
+| Windows WSL2 | Linux installation | bubblewrap (user namespaces required) |
+| macOS | Source or CI portable archive; Quick Connect, launchd user service | Explicit Full Access; no kernel sandbox |
+| Native Windows | Source or CI ZIP; Quick Connect, `rcm serve` | Experimental Full Access; native ACL checks, non-elevated user |
+| Android Termux | Clone the repository and run `bash scripts/install-termux.sh`; foreground CLI | Experimental Full Access |
+| Docker Compose | Local development with `deploy/compose.yaml` | Bearer token development mode |
 
-## Key Capabilities & Security Model
+Native macOS / Windows CI and portable package builds have passed; live external tunnels and Windows standard-user OAuth pairing still require validation. Portable packages are CI artifacts, not official desktop releases yet. Termux still needs device validation.
 
-- **Persistent isolated workspaces**: Clones authorized repositories onto dedicated task branches with resumable sessions, write leases, and controlled cleanup.
-- **Multi-runtime coding layer**: A runtime controls file I/O, search, editing, and shell execution (reasoning always stays with the model in Gemini App). Supports the default `/mcp` route, per-runtime endpoints, and dynamic per-session mounting via `open_workspace(runtime_provider="auto")`:
+## Coding Tools and Runtimes
 
-  | Runtime | Endpoint | Role | Isolation |
-  | --- | --- | --- | --- |
-  | **Native** | `/mcp/native` | Built-in tool layer with zero external dependencies, atomic batch edits, and async jobs | Default `isolated + bubblewrap` sandbox (or explicit `full-access`) |
-  | **Pi** | `/mcp/pi` | Reuses Pi SDK tools with RCM path jailing and scrubbed environment | `development` or explicit `full-access` only |
-  | **Codex** | `/mcp/codex` | Reuses `codex app-server` for shell jobs, supplemented by RCM file tools | `development` or explicit `full-access` only |
-  | **DSH** | `/mcp/dsh` | Reuses DSH Pareto coding tools over a private stdio bridge (experimental) | `development` or explicit `full-access` only |
+```text
+Gemini App / MCP Client
+          │  OAuth 2.1 + HTTPS
+          ▼
+  Remote Coding MCP
+          │
+  Native / Pi / Codex / DSH
+          │
+ Persistent Workspaces + GitHub
+```
 
-- **Server-managed GitHub credentials**: The GitHub token is held by the trusted control plane as a `systemd` credential and never enters sandboxes, `.git/config`, or tool output. Server-side publishing validates Git pack objects, refuses protected branches (`main`/`master`), and never force-pushes.
-- **Explicit sandbox consent**: In default `isolated + bubblewrap` mode, Native workspaces run offline with optional per-call `exec(network="dependencies")` access to an allowlisted package-registry proxy. Enabling external runtimes (`Pi`, `Codex`, `DSH`) requires explicit `full-access` consent and never silently downgrades isolation.
-- **Secret-free logs & protected storage**: OAuth client secrets are written to `0600` files, the client registry stores hashes only, logs and connection telemetry never emit tokens or secrets, and repository access stays bounded by `ALLOWED_REPOS`.
+The runtime controls file I/O, search, editing, and command execution. Reasoning stays with the AI client. Quick Connect defaults to Native; long-running services can configure additional runtimes.
 
-## Everyday CLI Commands
+| Runtime | MCP endpoint | Tool layer | Isolation |
+| --- | --- | --- | --- |
+| **Native** | `/mcp/native` | Built-in tools; atomic batch edits, background jobs, file and image reading | Linux bubblewrap or explicit Full Access |
+| **Pi** | `/mcp/pi` | Pi SDK tools, path constraints, scrubbed environment | development / Full Access |
+| **Codex** | `/mcp/codex` | codex app-server command execution + RCM file tools | development / Full Access |
+| **DSH** | `/mcp/dsh` | Private stdio bridge reusing DSH Pareto tools (experimental) | development / Full Access |
+
+Supports the default `/mcp` route, runtime-specific endpoints, and session-level dynamic mounting via `open_workspace(runtime_provider="auto")`.
+
+Native provides tools such as `open_workspace`, `list_workspaces`, `read`, `grep`, `write`, `batch_edit`, `exec`, `job_status`, `push_branch`, and GitHub issue, PR, and CI operations. Workspaces persist across sessions and use exclusive write leases when shared with authorized clients. See the [runtime guide](docs/RUNTIMES.md) for the full catalog.
+
+## Security Boundaries
+
+- The default Linux sandbox isolates workspaces from service credentials. Jobs run offline by default and may use `exec(network="dependencies")` for allowlisted package-registry access. Full Access supports the controlled dependency proxy too, but is not network isolation.
+- GitHub credentials are managed by the control plane; repositories are scoped by an allowlist. The server-side Git broker refuses protected branch pushes and force-pushes by default. The OAuth registry stores secret hashes; credential files are protected by POSIX permissions or Windows ACLs.
+- Full Access **is not a sandbox**: remote jobs have the running account's file, credential, and network permissions. Only authorize trusted clients, preferably on a dedicated account or device.
+
+## Everyday Commands
+
+For source builds, substitute `node bin/rcm.mjs` for `rcm`. Installed Linux system service management normally requires sudo, but `ui` and `quick` must run as a regular user.
 
 | Command | Purpose |
 | --- | --- |
-| `sudo rcm setup` | Run the 6-step interactive setup wizard (or `--non-interactive` for automation) |
-| `sudo rcm connect` | Register, inspect, or rotate Gemini OAuth credentials and confirm live connection (`--verify`, `--rotate`, `--runtime`) |
-| `sudo rcm config [section]` | Lightweight interactive editor for individual settings (`github`, `repos`, `endpoint`, `runtime`, `gemini`, `advanced`) |
-| `sudo rcm status` | Concise overview of service health, endpoint, GitHub, runtime, Gemini connection, and workspaces |
-| `sudo rcm doctor [--json]` | Read-only diagnostics (runtime, sandbox, permissions, GitHub, OAuth, public TLS) |
-| `rcm runtime detect\|status\|use\|enable\|disable` | Detect, inspect, switch, enable, or disable coding runtimes |
+| `rcm ui` | Start the local WebUI |
+| `rcm quick` | CLI Quick Connect |
+| `rcm setup` | Configure a long-running service |
+| `rcm connect --check` | Read-only public endpoint and OAuth preflight |
+| `rcm connect --client gemini` | Register, inspect, or rotate OAuth credentials for a configured service |
+| `rcm status` / `rcm doctor` | Service status and diagnostics |
+| `rcm runtime detect` / `rcm runtime status` | Detect runtimes and inspect their status |
 
-For maintenance and lower-level commands (`rcm logs`, `rcm update`, `rcm uninstall`, `rcm workspace`, `rcm client`, `rcm model`, `rcm proxy`, `rcm dev`), run `rcm --help`.
-
-## Platform Support
-
-| Platform | Install Method | Service & Isolation | Notes |
-| --- | --- | --- | --- |
-| **Linux (`x86_64` / `arm64`)** | Official one-line release tarball (`install.sh`) | `systemd` + `bubblewrap` sandbox (production default) | Debian / Ubuntu recommended; distro dependency hints also cover Fedora, Arch, and Alpine |
-| **Windows (WSL2)** | Linux one-line release tarball inside WSL2 | `systemd` + `bubblewrap` (with user namespaces enabled) | Recommended inside a Debian / Ubuntu WSL2 distro |
-| **macOS** | Source build or experimental portable archive (CI validation pending) | Experimental `launchd` user agent + `--full-access` | Loopback by default; explicit fixed HTTPS opt-in (`--allow-public-macos`) for trusted single operator, no sandbox; native CI pending |
-| **Docker Compose** | Build from source (`deploy/compose.yaml`) | Local development mode (Bearer token auth) | Intended for local dev verification; no `bubblewrap` isolation |
-| **Android (Termux)** | Source installer (`bash scripts/install-termux.sh`) | Foreground `rcm serve` + explicit `--full-access` (experimental) | No kernel sandbox; trusted single operator only, device validation pending |
-| **Windows (native)** | Source build or experimental portable archive (CI validation pending) | Git Bash preferred; foreground `rcm serve` | Experimental single-user OAuth (`--experimental-windows --full-access`); no sandbox, Windows ACL verification required; native validation pending |
+Run `rcm --help` for configuration, workspace maintenance, updates, and uninstall commands.
 
 ## Documentation
 
-Detailed guides and references live in `docs/`:
-
-- [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) — Offline `--tarball`, `--non-interactive` automation, Docker, macOS `launchd`, Windows/WSL2, reverse proxies, upgrades, and rollback
-- [`docs/RUNTIMES.md`](docs/RUNTIMES.md) — Multi-runtime architecture, per-endpoint tool catalogs, dynamic session mounting, and DSH bridge setup
-- [`docs/SECURITY.md`](docs/SECURITY.md) — Threat model, control-plane isolation boundaries, and residual risks
-- [`docs/MODELS.md`](docs/MODELS.md) — Optional Model Broker (`call_model`) deployment and key isolation
-- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Control and execution planes, workspace lifecycle, and Git object handoff
-- [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md) — Install, sandbox, OAuth, TLS, and network diagnostics
-- [`docs/REUSE-DECISION.md`](docs/REUSE-DECISION.md) — External coding harness evaluation and reuse decision log
-- [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`SECURITY.md`](SECURITY.md) · [`LICENSE`](LICENSE)
+- [Deployment and upgrades](docs/DEPLOYMENT.md) · [Runtime tools](docs/RUNTIMES.md) · [Security model](docs/SECURITY.md)
+- [Architecture](docs/ARCHITECTURE.md) · [Model Broker](docs/MODELS.md) · [Troubleshooting](docs/TROUBLESHOOTING.md)
+- [Harness reuse decisions](docs/REUSE-DECISION.md) · [Contributing](CONTRIBUTING.md) · [Security reporting](SECURITY.md) · [MIT License](LICENSE)
 
 ## Acknowledgments
 
