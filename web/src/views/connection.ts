@@ -40,9 +40,8 @@ function isConfigured(status: StatusDto): boolean {
 
 function renderStatusReadout(status: StatusDto): HTMLElement {
   const milestones = status.milestones
-  const histBadge = milestones.isHistorical ? badge('Historical', 'warn') : null
 
-  const milestoneCell = (label: string, timestamp: string | null) => {
+  const milestoneCell = (label: string, timestamp: string | null, historical = milestones.isHistorical) => {
     const achieved = Boolean(timestamp)
     return el(
       'div',
@@ -51,8 +50,8 @@ function renderStatusReadout(status: StatusDto): HTMLElement {
       el(
         'div',
         { className: 'status-value' },
-        badge(achieved ? 'Observed' : 'Not yet', achieved ? (milestones.isHistorical ? 'warn' : 'info') : 'neutral'),
-        achieved && histBadge ? badge('Historical', 'warn') : null,
+        badge(achieved ? 'Observed' : 'Not yet', achieved ? (historical ? 'warn' : 'info') : 'neutral'),
+        achieved && historical ? badge('Historical', 'warn') : null,
       ),
       el('div', { className: 'status-meta' }, achieved ? formatTimestamp(timestamp) : 'Waiting for client'),
     )
@@ -99,9 +98,9 @@ function renderStatusReadout(status: StatusDto): HTMLElement {
       el('div', { className: 'status-value' }, badge(reachableText, reachableTone)),
       el('div', { className: 'status-meta' }, status.endpoint.url ? 'HTTPS endpoint' : 'No public endpoint'),
     ),
-    milestoneCell('OAuth Authorized', milestones.oauthAuthorizedAt),
-    milestoneCell('MCP Initialized', milestones.mcpInitializedAt),
-    milestoneCell('Tools Listed', milestones.toolsListedAt),
+    milestoneCell('OAuth Authorized', milestones.oauthAuthorizedAt, milestones.historical?.oauth),
+    milestoneCell('MCP Initialized', milestones.mcpInitializedAt, milestones.historical?.initialize),
+    milestoneCell('Tools Listed', milestones.toolsListedAt, milestones.historical?.tools),
   )
 }
 
@@ -320,7 +319,7 @@ export function renderConnectionView(state: AppState, actions: AppActions): HTML
   } else {
     const endpointUrl = status.endpoint.url
     const mcpUrl = endpointUrl ? `${endpointUrl.replace(/\/+$/, '')}/mcp` : null
-    const canStop = Boolean(state.capabilities?.operations.stop) && (status.localService === 'running' || status.tunnel === 'ready')
+    const canStop = Boolean(state.capabilities?.operations.stop) && (status.mode === 'fixture' ? status.localService === 'running' : status.managedConnection === true && status.localService !== 'stopping')
 
     const endpointPanel = el(
       'section',

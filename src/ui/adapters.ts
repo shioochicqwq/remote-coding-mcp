@@ -1,3 +1,5 @@
+import fs from 'node:fs/promises'
+import path from 'node:path'
 import { validManualRedirect } from '../auth/client-registry.js'
 import {
   isHandshakeComplete,
@@ -11,11 +13,14 @@ import { detectDistro, detectPackageManager, formatInstallHint } from '../cli/de
 import { installedVersion, type Layout } from '../cli/layout.js'
 import { nodeVersionOk } from '../cli/probe.js'
 import { resolveEnabledRuntimeProviders, resolveProviderInstallPath } from '../cli/runtime.js'
-import { fetchHealth, isFullAccess, isLoopbackHostname, loadServerEnv, validateAllowedRepos, validatePublicUrl, type HealthProbe } from '../cli/serverenv.js'
+import { fetchHealth, isFullAccess, isLoopbackHostname, loadServerEnv, probeGhCliAuth, validateAllowedRepos, validatePublicUrl, type HealthProbe } from '../cli/serverenv.js'
 import { inspectRuntimeInstallPath } from '../cli/setup-steps.js'
 import { isRoot, statOrNull, which } from '../cli/util.js'
 import { listWorkspaceSummaries } from '../cli/workspace.js'
 import type { OperationTracker } from './operations.js'
+import { QuickSessionController, checkPrivateFile, quickBaseDirectory, readQuickBinding, resolveQuickProfileRoot, type QuickSessionEvent, type QuickSessionHandle, type QuickSessionHooks, type QuickSessionStateSnapshot } from '../cli/quick-controller.js'
+import { availableTunnelProviders, fixedHttpsOrigin, tunnelProviderAvailability, type TunnelProviderId } from '../cli/tunnel-provider.js'
+import { resolveClientPreset } from '../cli/client.js'
 import { redactSensitiveText } from './security.js'
 import type {
   CapabilitiesDto,
@@ -34,10 +39,10 @@ import type {
   ProviderCatalogEntry,
   ProviderId,
   RevealSecretResponse,
+  OperationState,
   RuntimeItemDto,
   RuntimesDto,
   StatusDto,
-  SupportedPlatform,
   TunnelState,
   UiMode,
   WorkspacesDto,
@@ -69,33 +74,42 @@ export interface UiBackendAdapter {
   planConnection(req: ConnectionPlanRequest): Promise<ConnectionPlanResponse>
   startConnection(req: ConnectionStartRequest, tracker: OperationTracker): Promise<AdapterActionResult>
   stopConnection(confirm: boolean, tracker: OperationTracker): Promise<AdapterActionResult>
+  subscribeStatus?(listener: () => void): () => void
+  close?(): Promise<void>
   revealClientSecret(clientId: string): Promise<AdapterActionResult<RevealSecretResponse | { error: string }>>
 }
 
-const LIVE_MANAGEMENT_PENDING =
-  'The WebUI does not manage live tunnels. See rcm quick --help, or use rcm ui --fixture to preview the flow.'
-
-function providerAvailabilityFor(
-  _id: ProviderId,
-  mode: UiMode,
-  platform: NodeJS.Platform,
-): { availability: ProviderAvailability; unavailableReason?: string } {
-  if (mode === 'real' && platform === 'win32') {
-    return {
-      availability: 'unavailable',
-      unavailableReason: 'Live Windows management is not available in this WebUI. Use the experimental native CLI or WSL2.',
-    }
-  }
-  if (mode === 'fixture') {
-    return { availability: 'demo_only' }
-  }
-  return {
-    availability: 'unavailable',
-    unavailableReason: LIVE_MANAGEMENT_PENDING,
-  }
+function tunnelId(id: ProviderId): TunnelProviderId {
+  return id === 'tunnl-temp' ? 'tunnl' : id === 'tailscale-funnel' ? 'tailscale' : id
 }
 
-export function buildProviderCatalog(mode: UiMode, platform: NodeJS.Platform = process.platform): ProviderCatalogEntry[] {
+function uiProviderId(id: TunnelProviderId): ProviderId {
+  return id === 'tunnl' ? 'tunnl-temp' : id === 'tailscale' ? 'tailscale-funnel' : id
+}
+
+type ProviderAvailabilityList = ReturnType<typeof tunnelProviderAvailability>
+
+export function buildProviderCatalog(mode: UiMode, platform: NodeJS.Platform = process.platform, options: {
+  live?: boolean
+  available?: ProviderAvailabilityList
+  credentialsFile?: string
+  sshKey?: string
+  ngrokConfigured?: boolean
+} = {}): ProviderCatalogEntry[] {
+  const available = options.available ?? (mode === 'real' ? tunnelProviderAvailability(platform) : [])
+  const gate = (id: ProviderId): { availability: ProviderAvailability; unavailableReason?: string } => {
+    if (mode === 'fixture') return { availability: 'demo_only' }
+    const item = available.find(provider => provider.id === tunnelId(id))
+    const reason = !options.live ? 'Live Quick Connect is unavailable under this account or platform.'
+      : !item?.supported ? 'This provider is not supported on this platform.'
+      : item.installed === false ? 'The required local tunnel executable is missing.'
+      : id === 'tailscale-funnel' ? 'Use rcm quick for device-wide Tailscale Funnel configuration.'
+      : id === 'cloudflare-named' && !options.credentialsFile ? 'Start rcm ui with --credentials-file from your private terminal.'
+      : id === 'tunnl-stable' && !options.sshKey ? 'Start rcm ui with --ssh-key from your private terminal.'
+      : id === 'ngrok' && !options.ngrokConfigured ? 'Set NGROK_AUTHTOKEN or start rcm ui with --ngrok-token-file from your private terminal.'
+      : undefined
+    return reason ? { availability: 'unavailable', unavailableReason: reason } : { availability: 'available' }
+  }
   const entries: Array<Omit<ProviderCatalogEntry, 'availability' | 'unavailableReason'>> = [
     {
       id: 'auto',
@@ -212,9 +226,10 @@ export function buildProviderCatalog(mode: UiMode, platform: NodeJS.Platform = p
   ]
 
   return entries.map((entry) => {
-    const avail = providerAvailabilityFor(entry.id, mode, platform)
+    const avail = gate(entry.id)
     return {
       ...entry,
+      supportedPlatforms: (['linux', 'darwin', 'win32', 'android'] as const).filter(os => availableTunnelProviders(os).some(p => p.id === tunnelId(entry.id))),
       availability: avail.availability,
       ...(avail.unavailableReason ? { unavailableReason: avail.unavailableReason } : {}),
     }
@@ -261,9 +276,12 @@ export function evaluateConnectionPlan(
     platform: NodeJS.Platform
     existingOrigin: string | null
     defaultPort: number
+    catalog?: ProviderCatalogEntry[]
+    existingRedirect?: string
+    existingPolicy?: string
   },
 ): ConnectionPlanResponse {
-  const catalog = buildProviderCatalog(context.mode, context.platform)
+  const catalog = context.catalog ?? buildProviderCatalog(context.mode, context.platform)
   const provider = catalog.find((p) => p.id === req.provider) ?? catalog[0]!
   const errors: string[] = []
   const warnings: ConnectionPlanWarning[] = []
@@ -273,24 +291,8 @@ export function evaluateConnectionPlan(
     errors.push(`Unknown connection provider "${String(req.provider)}".`)
   }
 
-  // Platform gating
-  if (context.mode === 'real' && context.platform === 'win32') {
-    warnings.push({
-      code: 'windows-native-oauth-blocked',
-      severity: 'block',
-      title: 'Windows live management is not available',
-      detail: 'Use the experimental native CLI or WSL2 for actual Windows connections.',
-    })
-    errors.push('Live Windows management is not available in the WebUI.')
-  } else if (context.mode === 'real' && !provider.supportedPlatforms.includes(context.platform as SupportedPlatform)) {
-    warnings.push({
-      code: 'provider-unsupported-platform',
-      severity: 'block',
-      title: `${provider.name} is not verified on ${context.platform}`,
-      detail: `Supported platforms for ${provider.name}: ${provider.supportedPlatforms.join(', ')}.`,
-    })
-    errors.push(`Provider "${provider.name}" is not supported on ${context.platform}.`)
-  }
+  if (context.mode === 'real' && provider.availability !== 'available') errors.push(provider.unavailableReason ?? 'Provider unavailable.')
+  if (context.mode === 'real' && req.runtime && req.runtime !== 'native') errors.push('Quick Connect starts the native runtime only.')
 
   // Repo policy validation
   let normalizedRepos: string[] = []
@@ -339,21 +341,23 @@ export function evaluateConnectionPlan(
     errors.push('Redirect URI must be an exact HTTPS callback or an explicit-port HTTP loopback callback.')
   }
 
-  // Custom URL validation
   let targetOrigin: string | null = null
-  if (provider.id === 'custom') {
+  const needsOrigin = provider.id === 'custom' || provider.id === 'cloudflare-named'
+  const originInput = needsOrigin ? req.customUrl || req.proposedOrigin : req.proposedOrigin
+  if (needsOrigin || originInput) {
     try {
-      targetOrigin = validatePublicUrl(req.customUrl ?? '')
-    } catch (err) {
-      errors.push('Enter a canonical HTTPS origin (HTTP is allowed for loopback only).')
-    }
-  } else if (req.proposedOrigin) {
-    try {
-      targetOrigin = validatePublicUrl(req.proposedOrigin)
-    } catch (err) {
-      errors.push('Enter a canonical HTTPS origin (HTTP is allowed for loopback only).')
+      targetOrigin = context.mode === 'fixture' ? validatePublicUrl(originInput ?? '') : fixedHttpsOrigin(originInput ?? '')
+      if (context.mode === 'real') {
+        const url = new URL(targetOrigin)
+        if (url.port || !/^(?:[a-z0-9-]+\.)+[a-z][a-z0-9-]*$/i.test(url.hostname)) throw new Error('Public DNS origin required')
+      }
+    } catch {
+      targetOrigin = null
+      errors.push('Enter a canonical public HTTPS origin on port 443.')
     }
   }
+  if (context.mode === 'real' && provider.id === 'custom' && !req.localPort) errors.push('Enter the fixed loopback port configured in your HTTPS proxy.')
+  if (context.mode === 'real' && provider.temporary && targetOrigin) errors.push('A temporary provider assigns its own origin.')
 
   // Temporary URL repeat-binding warning
   if (provider.temporary) {
@@ -404,12 +408,20 @@ export function evaluateConnectionPlan(
     }
   }
 
+  if (existingOrigin && context.existingRedirect && context.existingRedirect !== effectiveRedirectUri) {
+    requiresExplicitRebind = true
+    rebindReason = 'The stored OAuth callback differs. Confirm rebinding before replacing credentials.'
+  }
+  if (existingOrigin && !context.existingPolicy && context.mode === 'real') {
+    requiresExplicitRebind = true
+    rebindReason = 'This older profile does not record its access policy. Review the policy and explicitly rebind once.'
+  }
   if (provider.availability === 'unavailable') {
     warnings.push({
       code: 'provider-unavailable-in-build',
       severity: 'info',
       title: `${provider.name} is not active in this build`,
-      detail: provider.unavailableReason ?? LIVE_MANAGEMENT_PENDING,
+      detail: provider.unavailableReason ?? 'Provider unavailable.',
     })
   }
 
@@ -435,6 +447,7 @@ export function evaluateConnectionPlan(
       existingOrigin,
       targetOrigin,
       sameOrigin,
+      ...(context.mode === 'real' && existingOrigin && !provider.temporary ? { requiresExactOrigin: true } : {}),
       requiresExplicitRebind,
       reason: rebindReason,
     },
@@ -452,6 +465,16 @@ export interface RealAdapterOptions {
   listClientsFn?: (layout: Layout) => Promise<RegisteredClientInfo[]>
   readTelemetryFn?: (dataDir: string) => Promise<ConnectionTelemetrySnapshot>
   nowFn?: () => number
+  allowFullAccess?: boolean
+  experimentalWindows?: boolean
+  githubTokenFile?: string
+  ngrokTokenFile?: string
+  credentialsFile?: string
+  sshKey?: string
+  baseDir?: string
+  sessionHooks?: QuickSessionHooks
+  resolveToken?: () => Promise<string | null>
+  providerAvailabilityFn?: (platform: NodeJS.Platform) => ProviderAvailabilityList
 }
 
 export function createRealUiAdapter(layout: Layout, options: RealAdapterOptions = {}): UiBackendAdapter {
@@ -463,6 +486,79 @@ export function createRealUiAdapter(layout: Layout, options: RealAdapterOptions 
   const readTelemetryFn = options.readTelemetryFn ?? readConnectionTelemetryFile
   const nowFn = options.nowFn ?? (() => Date.now())
 
+  const root = options.baseDir ?? quickBaseDirectory(platform)
+  const controller = new QuickSessionController()
+  const live = !isRootFn() && ['linux', 'darwin', 'android', 'win32'].includes(platform) && (platform !== 'win32' || options.experimentalWindows === true)
+  const statusListeners = new Set<() => void>()
+  controller.subscribeState(() => { for (const listener of statusListeners) listener() })
+  let active: QuickSessionHandle | null = null
+  let pending: Promise<void> | null = null
+  let closing = false
+  const providers = () => buildProviderCatalog('real', platform, {
+    live, available: (options.providerAvailabilityFn ?? tunnelProviderAvailability)(platform),
+    credentialsFile: options.credentialsFile, sshKey: options.sshKey,
+    ngrokConfigured: Boolean(options.ngrokTokenFile || process.env.NGROK_AUTHTOKEN?.trim()),
+  })
+  const readPrivateToken = async (filename: string) => {
+    await checkPrivateFile(filename)
+    const info = await fs.stat(filename)
+    if (info.size > 8192) throw new Error('Credential file is too large.')
+    const token = (await fs.readFile(filename, 'utf8')).trim()
+    if (!token || /\s/.test(token)) throw new Error('Invalid local credential.')
+    return token
+  }
+  const resolveToken = options.resolveToken ?? (async () => {
+    if (options.githubTokenFile) return readPrivateToken(options.githubTokenFile)
+    try { return await readPrivateToken(layout.githubTokenFile) }
+    catch (error) { if (!['ENOENT', 'EACCES'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error }
+    return process.env.GITHUB_TOKEN?.trim() || (await probeGhCliAuth()).token
+  })
+  const planFor = async (req: ConnectionPlanRequest) => {
+    const catalog = providers()
+    let binding: Awaited<ReturnType<typeof readQuickBinding>>
+    try {
+      const preset = resolveClientPreset(req.clientPreset ?? 'gemini')
+      if (catalog.some(p => p.id === req.provider && !p.temporary && p.availability === 'available')) {
+        binding = await readQuickBinding(resolveQuickProfileRoot(root, preset.id, tunnelId(req.provider)))
+      }
+    } catch { /* The controller verifies the real binding again under the profile lease. */ }
+    const plan = evaluateConnectionPlan(req, {
+      mode: 'real', platform, catalog, existingOrigin: binding?.origin ?? null,
+      existingRedirect: binding?.redirect, existingPolicy: binding?.policy, defaultPort: 0,
+    })
+    if (plan.securityMode === 'sandboxed' && !(options.sessionHooks?.which ?? which)('/usr/bin/bwrap')) {
+      plan.errors.push('The Linux sandbox needs bubblewrap at /usr/bin/bwrap. It never falls back to full access.')
+      plan.valid = false
+    }
+    if (plan.securityMode === 'full-access' && options.allowFullAccess !== true) {
+      plan.errors.push('Start rcm ui with --allow-full-access in a private terminal before using unsandboxed execution.')
+      plan.valid = false
+    }
+    return plan
+  }
+  const stageText: Partial<Record<QuickSessionEvent['type'], string>> = {
+    'starting-gate': 'Starting the local loopback gate.', 'starting-tunnel': 'Starting the selected tunnel provider.',
+    preflight: 'Checking public route ownership and OAuth discovery.', ready: 'Public route verified. Pair the OAuth client to finish.',
+  }
+  const handshakeFor = (snapshot: QuickSessionStateSnapshot): HandshakeState => {
+    const t = snapshot.telemetry
+    if (!snapshot.active) return t.hasHistoricActivity || t.connected || t.oauthAuthorized.timestamp || t.mcpInitialized.timestamp || t.toolsListed.timestamp ? 'historical' : 'not-started'
+    if (t.connected) return 'tools-listed'
+    if (t.mcpInitialized.fresh) return 'mcp-initialized'
+    if (t.oauthAuthorized.fresh) return 'oauth-authorized'
+    return t.hasHistoricActivity ? 'historical' : 'not-started'
+  }
+  const controllerError = (error: unknown, fallback: string) => {
+    // Only fixed messages cross the HTTP/SSE boundary, never raw process output or FS paths.
+    const text = error instanceof Error ? error.message : ''
+    if (text.startsWith('A Quick Connect session is active or was interrupted')) return 'This Quick Connect profile is already in use or was interrupted. Stop its owner first.'
+    if (text.startsWith('The stable tunnel origin or callback changed') || text.startsWith('Confirm the exact new HTTPS origin')) return 'The stable origin or callback changed. Review and explicitly confirm the exact new origin before rebinding.'
+    if (text.startsWith('The stable profile access policy changed')) return 'The stable profile’s GitHub credential, repo policy or execution mode changed. Review it and explicitly rebind.'
+    if (text.includes('public OAuth preflight')) return 'The tunnel did not pass HTTPS/OAuth preflight or does not reach this session.'
+    if (text.includes('bubblewrap')) return 'The Linux sandbox needs bubblewrap. No full-access fallback was used.'
+    return fallback
+  }
+
   return {
     mode: 'real',
 
@@ -470,9 +566,9 @@ export function createRealUiAdapter(layout: Layout, options: RealAdapterOptions 
       const distro = detectDistro({ platform })
       const packageManager = detectPackageManager({ platform })
       const nodeVersion = process.versions.node.split('.').map(Number)
-      const supportsSandbox = platform === 'linux' && Boolean(which('bwrap'))
-      const supportsNativeOAuth = platform !== 'win32'
-      const platformNotices = [LIVE_MANAGEMENT_PENDING]
+      const supportsSandbox = platform === 'linux' && Boolean((options.sessionHooks?.which ?? which)('/usr/bin/bwrap'))
+      const supportsNativeOAuth = live
+      const platformNotices = ['This UI manages only the Quick Connect session it starts; it does not stop an existing service.']
       if (platform === 'darwin' || platform === 'android') {
         platformNotices.push('No kernel sandbox on this platform; jobs share the current OS account and network.')
       }
@@ -494,9 +590,10 @@ export function createRealUiAdapter(layout: Layout, options: RealAdapterOptions 
         isRoot: isRootFn(),
         supportsSandbox,
         supportsNativeOAuth,
+        liveFullAccess: options.allowFullAccess === true,
         platformNotices,
         dependencies,
-        providers: buildProviderCatalog('real', platform),
+        providers: providers(),
         clientPresets: Object.values(CLIENT_PRESETS).map((preset) => ({
           id: preset.id,
           label: preset.label,
@@ -505,16 +602,40 @@ export function createRealUiAdapter(layout: Layout, options: RealAdapterOptions 
         })),
         operations: {
           plan: true,
-          start: false,
-          stop: false,
-          cancel: false,
-          revealSecret: false,
+          start: live,
+          stop: live,
+          cancel: live,
+          revealSecret: live,
           diagnosticsRefresh: false,
         },
       }
     },
 
     async getStatus(currentOperationId: string | null): Promise<StatusDto> {
+      const snapshot = controller.getState()
+      if (snapshot.operationId) {
+        const ready = snapshot.active && snapshot.stage === 'ready'
+        const t = snapshot.telemetry
+        const history = (milestone: typeof t.oauthAuthorized) => milestone.historic || (!snapshot.active && Boolean(milestone.timestamp))
+        const lastSeen = t.lastSeenAt && Number.isFinite(Date.parse(t.lastSeenAt)) ? new Date(t.lastSeenAt).toISOString() : null
+        return {
+          mode: 'real', version: layout.version, profile: 'quick-connect', managedConnection: Boolean(active && snapshot.active),
+          securityMode: snapshot.fullAccess ? 'full-access' : 'sandboxed',
+          localService: snapshot.stage === 'stopping' ? 'stopping' : snapshot.active ? (snapshot.serverPort ? 'running' : 'starting') : snapshot.stage === 'error' ? 'error' : 'stopped',
+          tunnel: snapshot.stage === 'ready' ? 'ready' : snapshot.stage === 'reconnecting' ? 'reconnecting' : snapshot.stage === 'preflight' ? 'verifying' : snapshot.stage === 'error' ? 'error' : snapshot.active && snapshot.stage !== 'stopping' ? 'allocating' : 'stopped',
+          handshake: handshakeFor(snapshot),
+          endpoint: { url: ready ? snapshot.origin : null, provider: snapshot.provider ? uiProviderId(snapshot.provider) : null, temporary: !snapshot.stable, reachable: ready ? true : null },
+          repoPolicy: { configured: snapshot.repos.length > 0, wildcard: snapshot.repos.includes('*'), repos: [...snapshot.repos] },
+          githubAuth: { configured: true, source: 'unknown' },
+          milestones: {
+            oauthAuthorizedAt: t.oauthAuthorized.timestamp, mcpInitializedAt: t.mcpInitialized.timestamp, toolsListedAt: t.toolsListed.timestamp,
+            lastSeenAt: lastSeen, isHistorical: handshakeFor(snapshot) === 'historical',
+            historical: { oauth: history(t.oauthAuthorized), initialize: history(t.mcpInitialized), tools: history(t.toolsListed) },
+          },
+          currentOperationId, error: snapshot.stage === 'error' ? controllerError(new Error(snapshot.error?.message), 'Quick Connect stopped with an error. Review the provider configuration or use rcm quick in a terminal.') : null,
+          checkedAt: snapshot.updatedAt,
+        }
+      }
       const env = loadServerEnv(layout)
       const health = await fetchHealthFn(env.port, 1_500)
       const localService: LocalServiceState = health.status === 200 && health.health?.service === 'remote-coding-mcp' ? 'running' : 'unknown'
@@ -554,7 +675,7 @@ export function createRealUiAdapter(layout: Layout, options: RealAdapterOptions 
 
       let repos: string[] = []
       try { repos = validateAllowedRepos(env.allowedRepos) } catch { /* unconfigured or invalid */ }
-      const githubStored = statOrNull(layout.githubTokenFile) !== null
+      const githubStored = Boolean(options.githubTokenFile || statOrNull(layout.githubTokenFile) !== null)
       const githubEnv = Boolean(process.env.GITHUB_TOKEN?.trim())
       const githubAuth: StatusDto['githubAuth'] = githubStored
         ? { configured: true, source: 'stored' }
@@ -600,7 +721,9 @@ export function createRealUiAdapter(layout: Layout, options: RealAdapterOptions 
     },
 
     async getWorkspaces(): Promise<WorkspacesDto> {
-      const workspaces = await listWorkspaceSummaries(layout)
+      const snapshot = controller.getState()
+      const base = snapshot.clientPreset && snapshot.requestedProvider ? resolveQuickProfileRoot(root, snapshot.clientPreset, snapshot.requestedProvider) : null
+      const workspaces = await listWorkspaceSummaries(layout, base ? path.join(base, 'var', 'control') : undefined)
       return {
         mode: 'real',
         workspaces,
@@ -608,6 +731,12 @@ export function createRealUiAdapter(layout: Layout, options: RealAdapterOptions 
     },
 
     async getRuntimes(): Promise<RuntimesDto> {
+      const snapshot = controller.getState()
+      if (snapshot.operationId) return {
+        mode: 'real', defaultRuntime: 'native', enabledRuntimes: ['native'],
+        runtimes: [{ id: 'native', label: RUNTIME_LABELS.native, isDefault: true, enabled: true, installed: true, version: null,
+          effectiveIsolation: snapshot.fullAccess ? 'none' : 'sandbox', allowed: true }],
+      }
       const env = loadServerEnv(layout)
       const defaultRuntime = ((env.values.RUNTIME_PROVIDER || 'native').trim().toLowerCase() || 'native') as RuntimeProviderId
       const enabledRuntimes = resolveEnabledRuntimeProviders(env.values)
@@ -649,6 +778,14 @@ export function createRealUiAdapter(layout: Layout, options: RealAdapterOptions 
     },
 
     async getClients(): Promise<ClientsDto> {
+      const snapshot = controller.getState()
+      if (snapshot.operationId) {
+        return { mode: 'real', clients: snapshot.clientId && snapshot.redirectUri && snapshot.active ? [{
+          clientId: snapshot.clientId, clientName: snapshot.clientLabel ?? 'Quick Connect', redirectUri: snapshot.redirectUri,
+          createdAt: snapshot.sessionStartedAt ?? snapshot.updatedAt, hasRevealableSecret: Boolean(active && snapshot.stage === 'ready'),
+          handshake: handshakeFor(snapshot), lastSeenAt: snapshot.telemetry.lastSeenAt,
+        }] : [] }
+      }
       const env = loadServerEnv(layout)
       let registered: RegisteredClientInfo[] = []
       let notice: string | undefined
@@ -692,76 +829,105 @@ export function createRealUiAdapter(layout: Layout, options: RealAdapterOptions 
       return { mode: 'real', source: 'unavailable', entries: [], truncated: false, notice: 'Host logs are not sent to the browser. Inspect logs in your terminal.' }
     },
 
-    async planConnection(req: ConnectionPlanRequest): Promise<ConnectionPlanResponse> {
-      const env = loadServerEnv(layout)
-      return evaluateConnectionPlan(req, {
-        mode: 'real',
-        platform,
-        existingOrigin: env.publicBaseUrl || null,
-        defaultPort: env.port,
+    subscribeStatus(listener): () => void {
+      statusListeners.add(listener)
+      return () => { statusListeners.delete(listener) }
+    },
+
+    async close(): Promise<void> {
+      closing = true
+      const owned = active
+      await controller.abort()
+      await pending
+      if ((await owned?.done)?.reason === 'error') throw new Error('Quick Connect teardown could not be confirmed.')
+    },
+
+    planConnection: planFor,
+
+    async startConnection(req: ConnectionStartRequest, tracker: OperationTracker): Promise<AdapterActionResult> {
+      if (!live || closing) return { status: 503, body: { error: 'Live Quick Connect is not available under this account or platform.' } }
+      const plan = await planFor(req)
+      if (closing) return { status: 503, body: { error: 'WebUI is shutting down.' } }
+      if (!plan.valid) return { status: 400, body: { error: plan.errors[0], plan } }
+      if (req.consentPublicAccess !== true || (plan.securityMode === 'full-access' && req.consentUnsandboxed !== true)) {
+        return { status: 400, body: { error: 'Confirm public exposure and, if selected, unsandboxed full access.', code: 'consent_required' } }
+      }
+      if (plan.rebind.requiresExplicitRebind && req.confirmRebind !== true) {
+        return { status: 400, body: { error: 'Confirm the OAuth profile rebind.', code: 'rebind_confirmation_required' } }
+      }
+      if (pending || controller.running || tracker.isRunning()) return { status: 409, body: { error: 'A Quick Connect session is starting, running or stopping.' } }
+      const op = tracker.start('connection.start', 'credentials', { message: 'Reading the selected local account credential.' })
+      const { id } = op.operation
+      const generation = op.generation
+      const abort = () => { void controller.abort().catch(() => {}) }
+      op.signal.addEventListener('abort', abort, { once: true })
+      const start = async () => {
+        let token: string | null, ngrokToken: string | undefined
+        try {
+          token = await resolveToken()
+          if (plan.provider.id === 'ngrok') ngrokToken = options.ngrokTokenFile ? await readPrivateToken(options.ngrokTokenFile) : process.env.NGROK_AUTHTOKEN?.trim()
+        } catch {
+          tracker.fail(id, generation, 'Could not read a private local credential. Review rcm ui options in your terminal.')
+          return
+        }
+        if (op.signal.aborted || closing) return
+        if (!token || /\s/.test(token)) {
+          tracker.fail(id, generation, 'No GitHub credential is available. Run gh auth login or provide --github-token-file to rcm ui.')
+          return
+        }
+        const handle = await controller.start({
+          provider: tunnelId(plan.provider.id), clientPreset: plan.clientPreset.id,
+          repos: plan.normalizedRepos, githubToken: token, redirectUri: plan.clientPreset.redirectUri,
+          fullAccess: plan.securityMode === 'full-access', experimentalWindows: options.experimentalWindows === true,
+          customOrigin: plan.rebind.targetOrigin ?? undefined, port: req.localPort,
+          credentialsFile: options.credentialsFile, sshKey: options.sshKey, ngrokToken,
+          rebind: !plan.provider.temporary && req.confirmRebind === true,
+          requireRebindOrigin: true, publicProbeOnly: true,
+          baseDir: root, sessionHooks: options.sessionHooks,
+          onEvent(event) {
+            const message = stageText[event.type]
+            if (message) tracker.recordEvent(id, generation, event.type, message, event.level)
+          },
+        })
+        if (op.signal.aborted || closing) { await handle.stop(); return }
+        active = handle
+        tracker.complete(id, generation, 'ready', 'Public route verified. Waiting for the MCP client handshake.')
+        void handle.done.finally(() => {
+          if (active === handle) { active = null; for (const listener of statusListeners) listener() }
+        }).catch(() => {})
+      }
+      pending = start().catch(error => {
+        tracker.fail(id, generation, controllerError(error, 'Could not start Quick Connect. Verify the tunnel provider setup in your terminal.'))
+      }).finally(() => {
+        op.signal.removeEventListener('abort', abort)
+        pending = null
+        for (const listener of statusListeners) listener()
       })
+      return { status: 202, body: { mode: 'real', operation: op.operation } }
     },
 
-    async startConnection(req: ConnectionStartRequest): Promise<AdapterActionResult> {
-      const env = loadServerEnv(layout)
-      const plan = evaluateConnectionPlan(req, {
-        mode: 'real',
-        platform,
-        existingOrigin: env.publicBaseUrl || null,
-        defaultPort: env.port,
-      })
-      if (!plan.valid) {
-        return { status: 400, body: { error: plan.errors[0] ?? 'Invalid connection plan.', errors: plan.errors, plan } }
-      }
-      if (!req.consentPublicAccess) {
-        return {
-          status: 400,
-          body: { error: 'Explicit consent for public endpoint access is required (consentPublicAccess: true).', code: 'consent_required' },
-        }
-      }
-      if (plan.securityMode === 'full-access' && !req.consentUnsandboxed) {
-        return {
-          status: 400,
-          body: { error: 'Explicit consent for unsandboxed full-access execution is required (consentUnsandboxed: true).', code: 'consent_required' },
-        }
-      }
-      if (plan.rebind.requiresExplicitRebind && !req.confirmRebind) {
-        return {
-          status: 400,
-          body: { error: 'Origin changed; explicit rebind confirmation is required (confirmRebind: true).', code: 'rebind_confirmation_required' },
-        }
-      }
-
-      // Honest 501 in real mode — do not duplicate PR #23 or fake a green connection.
-      return {
-        status: 501,
-        body: {
-          error:
-            plan.provider.availability === 'unavailable'
-              ? (plan.provider.unavailableReason ?? LIVE_MANAGEMENT_PENDING)
-              : 'Managed live connection start is not yet wired in this build. Use the CLI commands from the plan.',
-          code: 'provider_unavailable',
-          availability: plan.provider.availability,
-          cliCommands: plan.cliCommands,
-        },
-      }
+    async stopConnection(confirm: boolean, tracker: OperationTracker): Promise<AdapterActionResult> {
+      if (!confirm) return { status: 400, body: { error: 'Explicit stop confirmation is required.' } }
+      if (pending || tracker.isRunning()) return { status: 409, body: { error: 'Cancel startup first, or wait for the current operation.' } }
+      const handle = active
+      if (!handle) return { status: 409, body: { error: 'No live Quick Connect session is owned by this UI.' } }
+      const op = tracker.start('connection.stop', 'stopping', { cancellable: false, message: 'Stopping the Quick Connect session owned by this UI.' })
+      await handle.stop()
+      const result = await handle.done
+      if (result.reason === 'error') tracker.fail(op.operation.id, op.generation, 'Quick Connect cleanup encountered an error.')
+      else tracker.complete(op.operation.id, op.generation, 'stopped', 'Quick Connect session stopped.')
+      return { status: 200, body: { mode: 'real', operation: tracker.get(op.operation.id) as OperationState } }
     },
 
-    async stopConnection(confirm: boolean): Promise<AdapterActionResult> {
-      if (!confirm) {
-        return { status: 400, body: { error: 'Explicit confirmation is required to stop the connection (confirm: true).', code: 'confirmation_required' } }
+    async revealClientSecret(clientId): Promise<AdapterActionResult<RevealSecretResponse | { error: string }>> {
+      const handle = active
+      if (closing || !handle || handle.state.clientId !== clientId) return { status: 404, body: { error: 'No active Quick Connect credential for this client.' } }
+      try {
+        const clientSecret = await handle.revealSecret()
+        return { status: 200, body: { mode: 'real', clientId, clientSecret, demo: false } }
+      } catch {
+        return { status: 409, body: { error: 'The Quick Connect credential is not currently available.' } }
       }
-      return {
-        status: 501,
-        body: {
-          error: 'Managed stop is not available in this build. Use "sudo rcm stop" (Linux) or "rcm stop" (macOS) in the CLI.',
-          code: 'operation_unavailable',
-        },
-      }
-    },
-
-    async revealClientSecret(): Promise<AdapterActionResult<RevealSecretResponse | { error: string }>> {
-      return { status: 501, body: { error: 'The WebUI does not reveal real OAuth client secrets. Use rcm connect in a private terminal.' } }
     },
   }
 }

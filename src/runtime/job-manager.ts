@@ -107,6 +107,8 @@ export class JobManager {
   private readonly logsDir: string
   private readonly active = new Map<string, ActiveProcess>()
   private pendingJobs = 0
+  private shuttingDown = false
+  private readonly pendingLaunches = new Set<Promise<void>>()
 
   constructor(
     private readonly config: ServerConfig,
@@ -176,7 +178,9 @@ export class JobManager {
     /** Keep stdin pipe open so subsequent job_status calls can write stdin or close EOF. */
     stdinOpen?: boolean
   }): Promise<ExecResult> {
+    if (this.shuttingDown) throw new Error('Service is shutting down.')
     await this.workspaces.requireWorkspace(input.workspaceId, input.principal)
+    if (this.shuttingDown) throw new Error('Service is shutting down.')
     const network = input.network ?? 'off'
     if (network !== 'off' && network !== 'dependencies') {
       throw new Error(`Unsupported network mode "${String(input.network)}". Use "off" or "dependencies".`)
@@ -204,6 +208,10 @@ export class JobManager {
     const logPath = path.join(this.logsDir, `${jobId}.log`)
     const releaseWorkspace = this.workspaces.reserveWorkspace(input.workspaceId)
     this.pendingJobs++
+    let finishLaunch!: () => void
+    const launch = new Promise<void>(resolve => { finishLaunch = resolve })
+    this.pendingLaunches.add(launch)
+    const releaseLaunch = () => { this.pendingLaunches.delete(launch); finishLaunch() }
     let pending = true
     let egress: DependencyProxyHandle | null = null
     let bridge: EgressBridgeHandle | null = null
@@ -232,6 +240,7 @@ export class JobManager {
           bridge = await startEgressBridge({ socketPath: egress.socketPath, port: 0 })
         }
       }
+      if (this.shuttingDown) throw new Error('Service is shutting down.')
       const stdinOpen = input.stdinOpen === true
       const dependencyEnv = bridge ? dependencyProxyEnv(bridge.port) : undefined
       const proc = this.spawnCommand(workingDir, input.command, containerName, egress?.socketPath, stdinOpen, dependencyEnv)
@@ -344,6 +353,7 @@ export class JobManager {
 
       this.pendingJobs--
       pending = false
+      releaseLaunch()
       await saved
       await waitForJob(finished, syncWaitMs)
       return await this.readJobWindow(jobId, 0, input.maxBytes, input.principal)
@@ -357,6 +367,7 @@ export class JobManager {
         const egressHandle = egress
         egress = null
         if (egressHandle) await egressHandle.close().catch(() => {})
+        releaseLaunch()
       }
     }
   }
@@ -610,21 +621,29 @@ export class JobManager {
   }
 
   async shutdown(): Promise<void> {
-    for (const [id, active] of this.active.entries()) {
+    this.shuttingDown = true
+    // Signal all already-started children immediately; pending launches can only
+    // unwind from here and must release their workspace and network handles.
+    const activeJobs = [...this.active.entries()]
+    for (const [, active] of activeJobs) {
       clearTimeout(active.timer)
       this.terminateProcess(active.proc, active.containerName)
-      const egressHandle = active.egress
-      active.egress = null
-      if (egressHandle) await egressHandle.close().catch(() => {})
-      // Wait for the finalizer so no state write or proxy teardown outlives shutdown.
-      await waitForJob(active.finished, 5000).catch(() => {})
-      const job = await this.store.getJob(id)
-      if (job && job.status === 'running') {
-        job.status = 'interrupted'
-        job.endedAt = Date.now()
-        await this.store.saveJob(job)
-      }
     }
-    this.active.clear()
+    const completed = await Promise.allSettled([
+      ...this.pendingLaunches,
+      ...activeJobs.map(async ([id, active]) => {
+        const final = await waitForJob(active.finished, 5000)
+        if (!final) {
+          const job = await this.store.getJob(id)
+          if (job && job.status === 'running') {
+            job.status = 'interrupted'
+            job.endedAt = Date.now()
+            await this.store.saveJob(job)
+          }
+          throw new Error('Could not confirm that a running job stopped.')
+        }
+      }),
+    ])
+    if (completed.some(entry => entry.status === 'rejected')) throw new Error('Job shutdown could not be fully confirmed.')
   }
 }

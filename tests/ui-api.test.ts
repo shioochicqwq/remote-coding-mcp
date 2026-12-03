@@ -4,6 +4,10 @@ import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
+import { setTimeout as delay } from 'node:timers/promises'
+import { tunnelProviderAvailability } from '../src/cli/tunnel-provider.js'
+import { takeQuickLock } from '../src/cli/quick-controller.js'
+import type { ClientConnectionTelemetry } from '../src/auth/connection-telemetry.js'
 import { resolveLayout } from '../src/cli/layout.js'
 import { planUiStartup, validateUiPort } from '../src/cli/ui.js'
 import { listWorkspaceSummaries } from '../src/cli/workspace.js'
@@ -274,72 +278,133 @@ test('platform feature gating blocks Windows native OAuth and requires consent f
     })
     const plan = JSON.parse(planRes.body) as ConnectionPlanResponse
     assert.equal(plan.valid, false)
-    assert.ok(plan.warnings.some((w) => w.code === 'windows-native-oauth-blocked' && w.severity === 'block'))
+    assert.ok(plan.errors.some(error => /unavailable/.test(error)))
   } finally {
     await ui.close()
     await fs.rm(root, { recursive: true, force: true })
   }
 })
 
-test('real mode reports unavailable status for live start/stop', async () => {
-  const { root, layout } = await makeTempLayout('rcm-ui-api-real501-')
-  const realAdapter = createRealUiAdapter(layout, {
-    platform: 'linux',
+test('authenticated real UI owns start, pairing, cancellation and teardown via the shared Quick controller', { skip: process.platform === 'win32', timeout: 15000 }, async () => {
+  const { root, layout } = await makeTempLayout('rcm-ui-api-live-')
+  const profile = path.join(root, 'quick')
+  const origin = 'https://live-fixture.trycloudflare.com'
+  const githubToken = 'synthetic-github-credential-only'
+  let tokenReads = 0, starts = 0, stops = 0, closes = 0
+  let blockTunnel = false
+  let telemetry: ClientConnectionTelemetry | null = null
+  let gateBase = ''
+  const adapter = createRealUiAdapter(layout, {
+    platform: 'linux', isRootFn: () => false, baseDir: profile,
+    providerAvailabilityFn: platform => tunnelProviderAvailability(platform).map(p => ({ ...p, installed: true })),
+    resolveToken: async () => { tokenReads++; return githubToken },
     fetchHealthFn: async () => ({ health: null, status: null, error: 'offline', rawBody: '' }),
+    sessionHooks: {
+      isRoot: () => false, which: () => '/usr/bin/bwrap', preflightRetries: 0, telemetryPollMs: 50,
+      async startProvider(opts) {
+        starts++
+        gateBase = `http://127.0.0.1:${opts.port}`
+        const ready = blockTunnel ? new Promise<string>((_, reject) => {
+          if (opts.signal.aborted) reject(new Error('cancelled'))
+          else opts.signal.addEventListener('abort', () => reject(new Error('cancelled')), { once: true })
+        }) : Promise.resolve(origin)
+        return { origin: ready, exited: new Promise(() => {}), async close() { stops++ } }
+      },
+      async startServer(config) {
+        assert.equal(config.execBackend, 'sandbox')
+        assert.equal(config.publicBaseUrl, origin)
+        assert.equal(config.githubToken, githubToken)
+        const server = http.createServer((req, res) => {
+          res.writeHead(req.url === '/healthz' ? 200 : 401).end()
+        })
+        await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+        const addr = server.address()
+        assert.ok(addr && typeof addr === 'object')
+        return { port: addr.port, telemetry: { getClientStatus: async () => telemetry }, async close() { closes++; await new Promise<void>(resolve => server.close(() => resolve())) } }
+      },
+      async verifyPublicEndpoint(url) {
+        assert.equal((await fetch(gateBase + '/healthz')).status, 200)
+        assert.equal((await fetch(gateBase + '/oauth/token', { method: 'POST' })).status, 503)
+        assert.equal((await fetch(gateBase + '/api/v1/status')).status, 404)
+        return { origin: url, ok: true, reachable: true, tlsValid: true, health: null, checks: [], summary: 'fixture', nextSteps: [] }
+      },
+      async checkGateSession(_url, expectedId) {
+        return (await fetch(gateBase + '/healthz')).headers.get('x-rcm-quick-session') === expectedId
+      },
+    },
   })
-  const ui = await startUiServer({ layout, adapter: realAdapter })
+  const ui = await startUiServer({ layout, adapter })
   try {
     const { sessionToken, csrfToken } = await authenticate(ui)
+    const auth = { 'X-RCM-Session': sessionToken }
+    const headers = { ...auth, Origin: ui.baseUrl, 'X-RCM-CSRF': csrfToken }
+    const post = (suffix: string, body: unknown) => apiRequest(ui.port, { method: 'POST', path: '/api/v1' + suffix, headers, body })
+    const get = (suffix: string) => apiRequest(ui.port, { path: '/api/v1' + suffix, headers: auth })
+    const input = { provider: 'cloudflare-quick', repos: 'demo/repo', securityMode: 'sandboxed', clientPreset: 'chatgpt' }
+    const caps = JSON.parse((await get('/capabilities')).body) as CapabilitiesDto
+    assert.equal(caps.operations.start, true)
+    assert.ok(caps.providers.some(provider => provider.id === 'cloudflare-quick' && provider.availability === 'available'))
+    assert.ok((await post('/connections/plan', input)).body.includes('chatgpt'))
+    assert.equal((await post('/connections/start', input)).status, 400)
+    assert.equal((await post('/connections/start', { ...input, securityMode: 'full-access', consentPublicAccess: true, consentUnsandboxed: true })).status, 400)
+    assert.equal((await post('/connections/start', { ...input, consentPublicAccess: true, githubToken })).status, 400)
+    assert.equal(tokenReads, 0)
+    assert.equal((await post('/connections/stop', { confirm: true })).status, 409)
+    const response = await post('/connections/start', { ...input, consentPublicAccess: true })
+    assert.equal(response.status, 202)
+    const id = (JSON.parse(response.body) as OperationDto).operation.id
+    const until = async <T,>(read: () => Promise<T>, accept: (value: T) => boolean) => {
+      const deadline = Date.now() + 4000
+      for (;;) {
+        const value = await read()
+        if (accept(value)) return value
+        assert.ok(Date.now() < deadline, 'timed out waiting for operation')
+        await delay(20)
+      }
+    }
+    const operation = async (operationId: string) => (JSON.parse((await get('/operations/' + operationId)).body) as OperationDto).operation
+    assert.equal((await until(() => operation(id), value => value.status !== 'running')).status, 'succeeded')
+    let status = JSON.parse((await get('/status')).body)
+    assert.equal(status.endpoint.url, origin)
+    assert.equal(status.managedConnection, true)
+    assert.equal(status.handshake, 'not-started')
+    assert.equal((await post('/connections/start', { ...input, consentPublicAccess: true })).status, 409)
+    const chatgptProfile = path.join(profile, 'client-profiles', 'chatgpt')
+    await assert.rejects(takeQuickLock(chatgptProfile), /active or was interrupted/)
+    const client = JSON.parse((await get('/clients')).body).clients[0]
+    assert.equal(client.hasRevealableSecret, true)
+    assert.equal(client.redirectUri, 'https://chatgpt.com/connector_platform_oauth_redirect')
+    const revealPath = '/clients/' + client.clientId + '/reveal'
+    assert.equal((await apiRequest(ui.port, { path: '/api/v1' + revealPath, method: 'POST', headers: { ...auth, Origin: ui.baseUrl }, body: {} })).status, 403)
+    const reveal = await post(revealPath, {})
+    assert.equal(reveal.status, 200)
+    assert.equal(reveal.headers['cache-control'], 'no-store')
+    const { clientSecret } = JSON.parse(reveal.body)
+    assert.ok(clientSecret.length >= 32)
+    const now = new Date().toISOString()
+    telemetry = { oauth_authorized_at: now, mcp_initialized_at: now, tools_listed_at: now, last_seen_at: now } as ClientConnectionTelemetry
+    status = await until(async () => JSON.parse((await get('/status')).body), value => value.handshake === 'tools-listed')
+    assert.equal(status.milestones.isHistorical, false)
+    for (const suffix of ['/status', '/clients', '/operations/' + id, '/diagnostics', '/logs']) {
+      const raw = (await get(suffix)).body
+      assert.ok(!raw.includes(githubToken) && !raw.includes(clientSecret) && !raw.includes(root))
+    }
+    const stopped = await post('/connections/stop', { confirm: true })
+    assert.equal(stopped.status, 200)
+    assert.equal((JSON.parse(stopped.body) as OperationDto).operation.status, 'succeeded')
+    assert.equal((await post(revealPath, {})).status, 404)
+    assert.equal(closes, 1)
+    await (await takeQuickLock(chatgptProfile))()
 
-    // Missing unsandboxed consent -> 400
-    const noConsent = await apiRequest(ui.port, {
-      method: 'POST',
-      path: '/api/v1/connections/start',
-      headers: {
-        Origin: `http://127.0.0.1:${ui.port}`,
-        'X-RCM-Session': sessionToken,
-        'X-RCM-CSRF': csrfToken,
-      },
-      body: {
-        provider: 'auto',
-        repos: 'octocat/hello-world',
-        securityMode: 'full-access',
-        consentPublicAccess: true,
-        consentUnsandboxed: false,
-      },
-    })
-    assert.equal(noConsent.status, 400)
-
-    // With consent -> honest 501 unavailable in real mode
-    const startReal = await apiRequest(ui.port, {
-      method: 'POST',
-      path: '/api/v1/connections/start',
-      headers: {
-        Origin: `http://127.0.0.1:${ui.port}`,
-        'X-RCM-Session': sessionToken,
-        'X-RCM-CSRF': csrfToken,
-      },
-      body: {
-        provider: 'auto',
-        repos: 'octocat/hello-world',
-        securityMode: 'sandboxed',
-        consentPublicAccess: true,
-      },
-    })
-    assert.equal(startReal.status, 501)
-    assert.match(startReal.body, /PR #23|unavailable/i)
-
-    const stopReal = await apiRequest(ui.port, {
-      method: 'POST',
-      path: '/api/v1/connections/stop',
-      headers: {
-        Origin: `http://127.0.0.1:${ui.port}`,
-        'X-RCM-Session': sessionToken,
-        'X-RCM-CSRF': csrfToken,
-      },
-      body: { confirm: true },
-    })
-    assert.equal(stopReal.status, 501)
+    blockTunnel = true
+    const again = await post('/connections/start', { ...input, consentPublicAccess: true })
+    const nextId = (JSON.parse(again.body) as OperationDto).operation.id
+    await until(async () => starts, value => value === 2)
+    assert.equal((await post('/operations/' + nextId + '/cancel', {})).status, 200)
+    assert.equal((await operation(nextId)).status, 'cancelled')
+    await ui.close()
+    assert.equal(stops, 2)
+    await (await takeQuickLock(chatgptProfile))()
   } finally {
     await ui.close()
     await fs.rm(root, { recursive: true, force: true })

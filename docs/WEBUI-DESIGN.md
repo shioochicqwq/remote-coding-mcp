@@ -78,6 +78,12 @@ State model (separate dimensions): local service {stopped, starting, running, st
 - Tests: auth required, wrong Host/Origin denied, CSRF mutation denied, no credentials in status/logs, GET read-only, no public admin route, cancel/stale generation handling, same-origin rebind rule, platform feature gating. Use Node test + HTTP fixtures; add browser tests only if maintainable and run available checks. Build with npm ci and npm run build; existing verify:mcp/regression unaffected; test release contains static assets. Report actual checks and failures.
 - Do not deploy, merge, or modify another agent's workspace. Keep prototype commits small and independent. Deliver screenshots (desktop and narrow viewport, light/dark if possible) or describe what could not be rendered, plus actual feature status and limitations.
 
-### Shipped P0 scope
+### Current scope
 
-`rcm ui` is an unprivileged, read-only preview: it inspects readable configuration and bounded local health, without executing `doctor`, exporting host logs, revealing real OAuth secrets, or managing live tunnels. Use the CLI (`rcm quick --help`, `rcm connect --help`, `rcm doctor`) for live operations. Quick Connect profiles use in-memory configuration; the P0 UI does not claim to inspect an active Quick session. `rcm ui --fixture` simulates start/stop/cancel and pairing with synthetic data. The browser opens a tokenless URL, or you can open it manually with `--no-open`; enter the code from a private terminal. Do not publish this listener through a reverse proxy or tunnel.
+`rcm ui` is an unprivileged loopback operator console. It starts, cancels and
+stops its own Quick Connect foreground session through the same controller as
+`rcm quick`, shows live milestones separately from historical ones, and
+reveals only the active session's OAuth client secret on explicit request.
+Existing RCM services remain read-only, active `doctor` and raw host logs are
+not exposed, and `--fixture` stays synthetic. See [Connection integration](CONNECTION-INTEGRATION.md)
+for provider prerequisites and the CLI opt-ins. Do not publish the UI listener.

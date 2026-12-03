@@ -108,6 +108,7 @@ export interface CapabilitiesDto {
   isRoot: boolean
   supportsSandbox: boolean
   supportsNativeOAuth: boolean
+  liveFullAccess?: boolean
   platformNotices: string[]
   dependencies: DependencyStatusDto[]
   providers: ProviderCatalogEntry[]
@@ -126,6 +127,7 @@ export interface StatusDto {
   mode: UiMode
   version: string
   profile: string
+  managedConnection?: boolean
   securityMode: 'sandboxed' | 'full-access' | 'unknown'
   localService: LocalServiceState
   tunnel: TunnelState
@@ -151,6 +153,7 @@ export interface StatusDto {
     toolsListedAt: string | null
     lastSeenAt: string | null
     isHistorical: boolean
+    historical?: { oauth: boolean; initialize: boolean; tools: boolean }
   }
   currentOperationId: string | null
   error: string | null
@@ -274,6 +277,7 @@ export interface ConnectionPlanResponse {
     existingOrigin: string | null
     targetOrigin: string | null
     sameOrigin: boolean
+    requiresExactOrigin?: boolean
     requiresExplicitRebind: boolean
     reason: string
   }

@@ -108,6 +108,7 @@ export interface CapabilitiesDto {
   isRoot: boolean
   supportsSandbox: boolean
   supportsNativeOAuth: boolean
+  liveFullAccess?: boolean
   platformNotices: string[]
   dependencies: DependencyStatusDto[]
   providers: ProviderCatalogEntry[]
@@ -126,6 +127,7 @@ export interface StatusDto {
   mode: UiMode
   version: string
   profile: string
+  managedConnection?: boolean
   securityMode: 'sandboxed' | 'full-access' | 'unknown'
   localService: LocalServiceState
   tunnel: TunnelState
@@ -151,6 +153,7 @@ export interface StatusDto {
     toolsListedAt: string | null
     lastSeenAt: string | null
     isHistorical: boolean
+    historical?: { oauth: boolean; initialize: boolean; tools: boolean }
   }
   currentOperationId: string | null
   error: string | null
@@ -274,6 +277,7 @@ export interface ConnectionPlanResponse {
     existingOrigin: string | null
     targetOrigin: string | null
     sameOrigin: boolean
+    requiresExactOrigin?: boolean
     requiresExplicitRebind: boolean
     reason: string
   }
@@ -450,6 +454,7 @@ export class ApiClient {
   connectEvents(handlers: {
     onOpen?: () => void
     onError?: () => void
+    onStatus?: () => void
     onOperation: (payload: OperationDto) => void
   }): { close: () => void } {
     const controller = new AbortController()
@@ -472,6 +477,7 @@ export class ApiClient {
             const frame = pending.slice(0, boundary)
             pending = pending.slice(boundary + 2)
             if (frame.startsWith('event: ready\n')) handlers.onOpen?.()
+            if (frame.startsWith('event: status\n')) handlers.onStatus?.()
             if (frame.startsWith('event: operation\ndata: ')) {
               handlers.onOperation(JSON.parse(frame.slice('event: operation\ndata: '.length)) as OperationDto)
             }

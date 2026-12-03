@@ -241,7 +241,8 @@ function renderStep2ConnectMethod(state: AppState, actions: AppActions): HTMLEle
   const canContinue =
     Boolean(selectedProvider) &&
     selectedProvider?.availability !== 'unavailable' &&
-    (wiz.provider !== 'custom' || wiz.customUrl.trim().length > 0)
+    (!['custom', 'cloudflare-named'].includes(wiz.provider) || wiz.customUrl.trim().length > 0) &&
+    (caps.mode !== 'real' || wiz.provider !== 'custom' || (/^\d+$/.test(wiz.localPort) && Number(wiz.localPort) >= 1024 && Number(wiz.localPort) <= 65535))
 
   return el(
     'section',
@@ -275,7 +276,7 @@ function renderStep2ConnectMethod(state: AppState, actions: AppActions): HTMLEle
         ),
       )
     }),
-    wiz.provider === 'custom'
+    ['custom', 'cloudflare-named', 'ngrok', 'tunnl-stable', 'tailscale-funnel'].includes(wiz.provider)
       ? el(
           'div',
           { className: 'form-group' },
@@ -293,9 +294,16 @@ function renderStep2ConnectMethod(state: AppState, actions: AppActions): HTMLEle
               })
             },
           }),
-          el('div', { className: 'form-hint' }, 'Must be an HTTPS origin routed by your reverse proxy to the local RCM service.'),
+          el('div', { className: 'form-hint' }, 'Use the provider’s HTTPS DNS origin. For a managed provider that assigns the hostname, this is optional until rebinding to a different origin.'),
         )
       : null,
+    wiz.provider === 'custom' && caps.mode === 'real' ? el(
+      'div', { className: 'form-group' },
+      el('label', { className: 'form-label', htmlFor: 'wizard-custom-port' }, 'Loopback port for your proxy'),
+      el('input', { id: 'wizard-custom-port', className: 'input mono', type: 'text', attrs: { inputmode: 'numeric' }, placeholder: '3101', value: wiz.localPort,
+        onInput: e => actions.updateWizard({ localPort: (e.target as HTMLInputElement).value, plan: null }) }),
+      el('div', { className: 'form-hint' }, 'Forward to 127.0.0.1 at this port. RCM does not configure or remove the external proxy.'),
+    ) : null,
     el(
       'div',
       { className: 'wizard-footer' },
@@ -323,6 +331,9 @@ function renderStep3GitHubRepos(state: AppState, actions: AppActions): HTMLEleme
   const caps = state.capabilities
   const wiz = state.wizard
 
+  const presets = caps?.clientPresets ?? []
+  const activePreset = presets.find(p => p.id === wiz.clientPreset) ?? presets[0]
+  const mayUseFullAccess = caps?.mode !== 'real' || caps.liveFullAccess === true
   const githubAuthText = !status
     ? 'Checking…'
     : status.githubAuth.configured
@@ -440,6 +451,7 @@ function renderStep3GitHubRepos(state: AppState, actions: AppActions): HTMLEleme
             type: 'radio',
             name: 'security-mode',
             checked: wiz.securityMode === 'full-access',
+            disabled: !mayUseFullAccess,
             onChange: () => actions.updateWizard({ securityMode: 'full-access', plan: null }),
           }),
           el(
@@ -451,11 +463,49 @@ function renderStep3GitHubRepos(state: AppState, actions: AppActions): HTMLEleme
         ),
       ),
     ),
+    !mayUseFullAccess ? noticeBox('info', 'Full Access disabled', 'To opt in, restart rcm ui with --allow-full-access in a private terminal.') : null,
     wiz.securityMode === 'full-access'
       ? noticeBox(
           'danger',
           'Unsandboxed execution warning',
           'Full Access allows workspace commands to read and modify files accessible to your local OS user without bubblewrap isolation.',
+        )
+      : null,
+    presets.length > 0
+      ? el(
+          'div',
+          { className: 'form-group' },
+          el('label', { className: 'form-label', htmlFor: 'wizard-client-preset' }, 'Client Preset'),
+          el(
+            'select',
+            {
+              id: 'wizard-client-preset',
+              className: 'select',
+              value: wiz.clientPreset,
+              onChange: (e) => actions.updateWizard({ clientPreset: (e.target as HTMLSelectElement).value, plan: null }),
+            },
+            ...presets.map((preset) => el('option', { value: preset.id }, preset.label)),
+          ),
+          activePreset ? el('div', { className: 'form-hint' }, `${activePreset.note} — Callback: ${activePreset.redirectUri}`) : null,
+          el(
+            'label',
+            { className: 'checkbox-row' },
+            el('input', {
+              type: 'checkbox',
+              checked: wiz.useCustomRedirect,
+              onChange: (e) => actions.updateWizard({ useCustomRedirect: (e.target as HTMLInputElement).checked, plan: null }),
+            }),
+            el('span', null, 'Override redirect/callback URI'),
+          ),
+          wiz.useCustomRedirect
+            ? el('input', {
+                type: 'url',
+                className: 'input mono',
+                placeholder: 'https://client.example.com/oauth/callback',
+                value: wiz.customRedirectUri,
+                onInput: (e) => actions.updateWizard({ customRedirectUri: (e.target as HTMLInputElement).value, plan: null }),
+              })
+            : null,
         )
       : null,
     wiz.planError ? noticeBox('danger', 'Validation failed', wiz.planError) : null,
@@ -500,13 +550,14 @@ function renderStep4PrepareStart(state: AppState, actions: AppActions): HTMLElem
 
   const needsUnsandboxedConsent = plan?.securityMode === 'full-access'
   const needsRebindConsent = Boolean(plan?.rebind.requiresExplicitRebind)
+  const offerRebind = needsRebindConsent || Boolean(plan?.rebind.requiresExactOrigin)
   const managesConnection = state.capabilities?.operations.start === true
   const canStart =
     managesConnection && Boolean(plan?.valid) &&
     wiz.consentPublicAccess &&
     (!needsUnsandboxedConsent || wiz.consentUnsandboxed) &&
     (!needsRebindConsent || wiz.confirmRebind) &&
-    !wiz.starting &&
+    !wiz.starting && !state.status?.managedConnection &&
     !opRunning
 
   return el(
@@ -604,7 +655,7 @@ function renderStep4PrepareStart(state: AppState, actions: AppActions): HTMLElem
                 ),
               )
             : null,
-          needsRebindConsent
+          offerRebind
             ? el(
                 'label',
                 { className: 'checkbox-row' },
@@ -616,14 +667,14 @@ function renderStep4PrepareStart(state: AppState, actions: AppActions): HTMLElem
                 el(
                   'div',
                   null,
-                  el('div', { className: 'form-label' }, 'Confirm origin change and client rebind'),
-                  el('div', { className: 'form-hint' }, plan.rebind.reason),
+                  el('div', { className: 'form-label' }, 'Confirm replacing the OAuth credentials for this profile'),
+                  el('div', { className: 'form-hint' }, `${plan.rebind.reason} If the hostname changed, enter the exact new origin in Step 2.`),
                 ),
               )
             : null,
         )
       : null,
-    !managesConnection ? noticeBox('info', 'Live start is unavailable', 'Use the CLI to manage your connection; the WebUI only previews this plan.') : null,
+    !managesConnection ? noticeBox('info', 'Live start is unavailable', 'Check the supported platform and host prerequisites, or use rcm quick from a terminal.') : null,
     wiz.startError ? noticeBox('danger', 'Start failed', wiz.startError) : null,
     el(
       'div',
@@ -715,11 +766,7 @@ function renderStep4PrepareStart(state: AppState, actions: AppActions): HTMLElem
 }
 
 function renderStep5PairClient(state: AppState, actions: AppActions): HTMLElement {
-  const caps = state.capabilities
   const status = state.status
-  const wiz = state.wizard
-  const presets = caps?.clientPresets ?? []
-  const activePreset = presets.find((p) => p.id === wiz.clientPreset) ?? presets[0]
   const clients = state.clients?.clients ?? []
   const primaryClient = clients[0] ?? null
   const revealed = primaryClient ? state.revealedSecrets[primaryClient.clientId] : undefined
@@ -759,43 +806,6 @@ function renderStep5PairClient(state: AppState, actions: AppActions): HTMLElemen
         'Refresh Handshake',
       ),
     ),
-    presets.length > 0
-      ? el(
-          'div',
-          { className: 'form-group' },
-          el('label', { className: 'form-label', htmlFor: 'wizard-client-preset' }, 'Client Preset'),
-          el(
-            'select',
-            {
-              id: 'wizard-client-preset',
-              className: 'select',
-              value: wiz.clientPreset,
-              onChange: (e) => actions.updateWizard({ clientPreset: (e.target as HTMLSelectElement).value }),
-            },
-            ...presets.map((preset) => el('option', { value: preset.id }, preset.label)),
-          ),
-          activePreset ? el('div', { className: 'form-hint' }, `${activePreset.note} — Callback: ${activePreset.redirectUri}`) : null,
-          el(
-            'label',
-            { className: 'checkbox-row' },
-            el('input', {
-              type: 'checkbox',
-              checked: wiz.useCustomRedirect,
-              onChange: (e) => actions.updateWizard({ useCustomRedirect: (e.target as HTMLInputElement).checked }),
-            }),
-            el('span', null, 'Override redirect/callback URI'),
-          ),
-          wiz.useCustomRedirect
-            ? el('input', {
-                type: 'url',
-                className: 'input mono',
-                placeholder: 'https://client.example.com/oauth/callback',
-                value: wiz.customRedirectUri,
-                onInput: (e) => actions.updateWizard({ customRedirectUri: (e.target as HTMLInputElement).value }),
-              })
-            : null,
-        )
-      : null,
     el('h3', { className: 'section-title' }, 'Connection Details'),
     mcpUrl
       ? el(
@@ -817,7 +827,7 @@ function renderStep5PairClient(state: AppState, actions: AppActions): HTMLElemen
             el('dt', null, 'Client ID'),
             el('dd', null, el('code', { className: 'mono' }, primaryClient.clientId), copyButton(primaryClient.clientId, 'Copy ID')),
             el('dt', null, 'Redirect URI'),
-            el('dd', { className: 'mono' }, wiz.useCustomRedirect && wiz.customRedirectUri.trim() ? wiz.customRedirectUri.trim() : primaryClient.redirectUri),
+            el('dd', { className: 'mono' }, primaryClient.redirectUri),
             el('dt', null, 'Client Secret'),
             el(
               'dd',
@@ -868,8 +878,8 @@ function renderStep5PairClient(state: AppState, actions: AppActions): HTMLElemen
             el(
               'div',
               { className: 'status-value' },
-              badge(status.milestones.oauthAuthorizedAt ? 'Observed' : 'Waiting', milestoneBadge(Boolean(status.milestones.oauthAuthorizedAt), status.milestones.isHistorical)),
-              status.milestones.oauthAuthorizedAt && status.milestones.isHistorical ? badge('Historical', 'warn') : null,
+              badge(status.milestones.oauthAuthorizedAt ? 'Observed' : 'Waiting', milestoneBadge(Boolean(status.milestones.oauthAuthorizedAt), status.milestones.historical?.oauth ?? status.milestones.isHistorical)),
+              status.milestones.oauthAuthorizedAt && (status.milestones.historical?.oauth ?? status.milestones.isHistorical) ? badge('Historical', 'warn') : null,
             ),
             el('div', { className: 'status-meta' }, formatTimestamp(status.milestones.oauthAuthorizedAt)),
           ),
@@ -880,8 +890,8 @@ function renderStep5PairClient(state: AppState, actions: AppActions): HTMLElemen
             el(
               'div',
               { className: 'status-value' },
-              badge(status.milestones.mcpInitializedAt ? 'Observed' : 'Waiting', milestoneBadge(Boolean(status.milestones.mcpInitializedAt), status.milestones.isHistorical)),
-              status.milestones.mcpInitializedAt && status.milestones.isHistorical ? badge('Historical', 'warn') : null,
+              badge(status.milestones.mcpInitializedAt ? 'Observed' : 'Waiting', milestoneBadge(Boolean(status.milestones.mcpInitializedAt), status.milestones.historical?.initialize ?? status.milestones.isHistorical)),
+              status.milestones.mcpInitializedAt && (status.milestones.historical?.initialize ?? status.milestones.isHistorical) ? badge('Historical', 'warn') : null,
             ),
             el('div', { className: 'status-meta' }, formatTimestamp(status.milestones.mcpInitializedAt)),
           ),
@@ -892,8 +902,8 @@ function renderStep5PairClient(state: AppState, actions: AppActions): HTMLElemen
             el(
               'div',
               { className: 'status-value' },
-              badge(status.milestones.toolsListedAt ? 'Observed' : 'Waiting', milestoneBadge(Boolean(status.milestones.toolsListedAt), status.milestones.isHistorical)),
-              status.milestones.toolsListedAt && status.milestones.isHistorical ? badge('Historical', 'warn') : null,
+              badge(status.milestones.toolsListedAt ? 'Observed' : 'Waiting', milestoneBadge(Boolean(status.milestones.toolsListedAt), status.milestones.historical?.tools ?? status.milestones.isHistorical)),
+              status.milestones.toolsListedAt && (status.milestones.historical?.tools ?? status.milestones.isHistorical) ? badge('Historical', 'warn') : null,
             ),
             el('div', { className: 'status-meta' }, formatTimestamp(status.milestones.toolsListedAt)),
           ),

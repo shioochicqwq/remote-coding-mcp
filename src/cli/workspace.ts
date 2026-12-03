@@ -114,8 +114,8 @@ async function readWorkspaces(file: string): Promise<{ records: WorkspaceRecord[
  * Read-only sanitized workspace summary list for management UI and programmatic consumers.
  * Reuses workspace and job state parsing without exposing local checkout paths or principals.
  */
-export async function listWorkspaceSummaries(layout: Layout): Promise<SanitizedWorkspaceSummary[]> {
-  const { file, dataDir } = stateFileFor(layout)
+export async function listWorkspaceSummaries(layout: Layout, explicitDataDir?: string): Promise<SanitizedWorkspaceSummary[]> {
+  const { file, dataDir } = explicitDataDir ? { file: path.join(explicitDataDir, 'state', 'workspaces.json'), dataDir: explicitDataDir } : stateFileFor(layout)
   let records: WorkspaceRecord[] = []
   try {
     const loaded = await readWorkspaces(file)

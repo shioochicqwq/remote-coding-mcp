@@ -3,7 +3,7 @@ import http, { type IncomingMessage, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import path from 'node:path'
 import type { Layout } from '../cli/layout.js'
-import { buildProviderCatalog, createRealUiAdapter, type UiBackendAdapter } from './adapters.js'
+import { buildProviderCatalog, createRealUiAdapter, type UiBackendAdapter, type RealAdapterOptions } from './adapters.js'
 import { createFixtureUiAdapter } from './fixtures.js'
 import { OperationTracker } from './operations.js'
 import { checkRequestBoundary, securityHeaders, UiSecurityManager } from './security.js'
@@ -135,6 +135,7 @@ export interface StartUiServerOptions {
   port?: number
   mode?: UiMode
   adapter?: UiBackendAdapter
+  realOptions?: RealAdapterOptions
   staticDir?: string
   sessionTtlMs?: number
   bootstrapTtlMs?: number
@@ -154,7 +155,7 @@ export interface RunningUiServer {
 
 export async function startUiServer(options: StartUiServerOptions): Promise<RunningUiServer> {
   const mode: UiMode = options.adapter?.mode ?? options.mode ?? 'real'
-  const adapter = options.adapter ?? (mode === 'fixture' ? createFixtureUiAdapter() : createRealUiAdapter(options.layout))
+  const adapter = options.adapter ?? (mode === 'fixture' ? createFixtureUiAdapter() : createRealUiAdapter(options.layout, options.realOptions))
   const security = new UiSecurityManager({
     sessionTtlMs: options.sessionTtlMs,
     bootstrapToken: options.bootstrapToken,
@@ -180,6 +181,8 @@ export async function startUiServer(options: StartUiServerOptions): Promise<Runn
   const unsubscribeTracker = tracker.subscribe((operation) => {
     broadcastSse('operation', { mode, operation })
   })
+
+  const unsubscribeStatus = adapter.subscribeStatus?.(() => { if (!closing) broadcastSse('status', { mode }) })
 
   const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     if (closing) {
@@ -382,6 +385,11 @@ export async function startUiServer(options: StartUiServerOptions): Promise<Runn
         return
       }
 
+      if (closing || !security.authenticateRequest(req)) {
+        sendJson(res, 401, { error: 'Local session expired or shutting down.' })
+        return
+      }
+
       if (pathname === '/api/v1/connections/plan' || pathname === '/api/v1/connections/start') {
         const start = pathname.endsWith('/start')
         if (!isConnectionRequest(body, start)) {
@@ -419,6 +427,10 @@ export async function startUiServer(options: StartUiServerOptions): Promise<Runn
       if (revealMatch) {
         const clientId = decodeURIComponent(revealMatch[1]!)
         const result = await adapter.revealClientSecret(clientId)
+        if (!security.authenticateRequest(req) || closing) {
+          sendJson(res, 401, { error: 'Session expired.' })
+          return
+        }
         sendJson(res, result.status, result.body, { 'Cache-Control': 'no-store' })
         return
       }
@@ -457,20 +469,20 @@ export async function startUiServer(options: StartUiServerOptions): Promise<Runn
     })
   })
 
-  const close = async (): Promise<void> => {
-    if (closing) return
+  let shutdown: Promise<void> | undefined
+  const close = (): Promise<void> => shutdown ??= (async () => {
     closing = true
     unsubscribeTracker()
+    unsubscribeStatus?.()
     tracker.cancelAll()
-    for (const client of sseClients) {
-      if (!client.writableEnded) client.end()
-    }
+    for (const client of sseClients) if (!client.writableEnded) client.end()
     sseClients.clear()
-    await new Promise<void>((resolve) => {
+    const closedHttp = new Promise<void>((resolve) => {
       httpServer.close(() => resolve())
       httpServer.closeAllConnections()
     })
-  }
+    await Promise.all([closedHttp, adapter.close?.()])
+  })()
 
   return {
     httpServer,

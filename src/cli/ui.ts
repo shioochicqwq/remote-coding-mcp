@@ -1,5 +1,6 @@
+import path from 'node:path'
 import { spawn } from 'node:child_process'
-import { booleanFlag, numberFlag, parseFlags, unknownPositionals } from './args.js'
+import { booleanFlag, numberFlag, parseFlags, stringFlag, unknownPositionals } from './args.js'
 import { LAYOUT_FLAGS, layoutFromFlags } from './flags.js'
 import { CliError, isRoot } from './util.js'
 import { startUiServer } from '../ui/server.js'
@@ -15,6 +16,11 @@ export function uiHelp(): string {
     '  --port N      bind to a specific loopback port (1024-65535; default: random free port)',
     '  --no-open     do not launch a browser; open the tokenless URL manually',
     '  --fixture     run in isolated demo fixture mode (zero host side effects)',
+    '  --allow-full-access      let the UI ask for explicit unsandboxed execution consent',
+    '  --experimental-windows  opt into native Windows OAuth (also requires --allow-full-access)',
+    '  --github-token-file FILE, --ngrok-token-file FILE  private credential files',
+    '  --credentials-file FILE  existing private Cloudflare Named Tunnel JSON',
+    '  --ssh-key FILE           dedicated linked Tunnl.gg key',
     '  --help        show this help message',
   ].join('\n')
 }
@@ -53,7 +59,7 @@ export function planUiStartup(options: {
     browserUrl: shouldOpenBrowser ? displayUrl : null,
     displayUrl,
     lines: [
-      `Remote Coding MCP — Local Management UI${options.mode === 'fixture' ? ' [FIXTURE DEMO MODE — host side effects disabled]' : ' [read-only]'}`,
+      `Remote Coding MCP — Local Management UI${options.mode === 'fixture' ? ' [FIXTURE DEMO MODE — host side effects disabled]' : ' [local Quick Connect]'}`,
       `URL: ${displayUrl}`,
       'Enter the one-time unlock code from this private terminal; it expires in 5 minutes.',
       'Press Ctrl+C to stop the local UI controller.',
@@ -86,6 +92,12 @@ export async function runUi(argv: readonly string[]): Promise<number> {
     port: 'number',
     'no-open': 'boolean',
     fixture: 'boolean',
+    'allow-full-access': 'boolean',
+    'experimental-windows': 'boolean',
+    'github-token-file': 'string',
+    'ngrok-token-file': 'string',
+    'credentials-file': 'string',
+    'ssh-key': 'string',
     help: 'boolean',
   })
   if (booleanFlag(parsed.flags, 'help')) {
@@ -101,7 +113,18 @@ export async function runUi(argv: readonly string[]): Promise<number> {
   const noOpen = booleanFlag(parsed.flags, 'no-open')
   const mode = booleanFlag(parsed.flags, 'fixture') ? 'fixture' : 'real'
 
-  const server = await startUiServer({ layout, port, mode })
+  const resolveFile = (flag: string) => {
+    const value = stringFlag(parsed.flags, flag)
+    return value ? path.resolve(value) : undefined
+  }
+  const allowFullAccess = booleanFlag(parsed.flags, 'allow-full-access')
+  const experimentalWindows = booleanFlag(parsed.flags, 'experimental-windows')
+  if (experimentalWindows && (process.platform !== 'win32' || !allowFullAccess)) throw new CliError('--experimental-windows requires native Windows and --allow-full-access.')
+  const server = await startUiServer({ layout, port, mode, realOptions: {
+    allowFullAccess, experimentalWindows,
+    githubTokenFile: resolveFile('github-token-file'), ngrokTokenFile: resolveFile('ngrok-token-file'),
+    credentialsFile: resolveFile('credentials-file'), sshKey: resolveFile('ssh-key'),
+  } })
   const startup = planUiStartup({
     port: server.port,
     mode: server.mode,
@@ -116,11 +139,11 @@ export async function runUi(argv: readonly string[]): Promise<number> {
   process.stderr.write(`One-time unlock code: ${server.bootstrapToken}\n`)
   if (startup.browserUrl) launchBrowser(startup.browserUrl)
 
-  await new Promise<void>((resolve) => {
+  await new Promise<void>((resolve, reject) => {
     const shutdown = () => {
       process.off('SIGINT', shutdown)
       process.off('SIGTERM', shutdown)
-      void server.close().finally(resolve)
+      void server.close().then(resolve, () => reject(new CliError('Could not shut down the Quick Connect WebUI cleanly. Check the private terminal and provider.')))
     }
     process.on('SIGINT', shutdown)
     process.on('SIGTERM', shutdown)
