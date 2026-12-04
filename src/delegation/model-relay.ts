@@ -100,15 +100,27 @@ export async function startAgentModelRelay(options: { url: URL; key: string; mod
       body.max_tokens = Math.min(Number(msg.max_tokens), MAX_MODEL_OUTPUT)
       // Strip optional hosted-tool metadata rather than passing user-provided extension fields.
       if (Array.isArray(body.tools)) body.tools = body.tools.map(t => ({ name: t.name, description: t.description, input_schema: t.input_schema }))
-      const upstream = await fetch(options.url, {
-        method: 'POST', redirect: 'error', signal,
-        headers: { 'Content-Type': 'application/json', 'anthropic-version': '2023-06-01', 'x-api-key': options.key },
-        body: JSON.stringify(body),
-      })
-      if (!upstream.ok || !upstream.body) {
-        lastFailure = `Model upstream returned HTTP ${upstream.status}.`
-        await upstream.body?.cancel()
-        return fail(res, upstream.status >= 400 ? upstream.status : 502, lastFailure)
+      // A fixed, single-model route may be briefly throttled; retry only while
+      // nothing has been written to the caller, with a bounded backoff.
+      let upstream: Response | undefined
+      for (let attempt = 0; ; attempt++) {
+        upstream = await fetch(options.url, {
+          method: 'POST', redirect: 'error', signal,
+          headers: { 'Content-Type': 'application/json', 'anthropic-version': '2023-06-01', 'x-api-key': options.key },
+          body: JSON.stringify(body),
+        })
+        if ((upstream.ok && upstream.body) || attempt >= 3 ||
+            ![429, 500, 502, 503, 504, 529].includes(upstream.status)) break
+        await upstream.body?.cancel().catch(() => {})
+        await new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(resolve, 2000 * (attempt + 1))
+          signal.addEventListener('abort', () => { clearTimeout(timer); reject(new Error('aborted')) }, { once: true })
+        }).catch(() => { throw new Error('cancelled') })
+      }
+      if (!upstream || !upstream.ok || !upstream.body) {
+        lastFailure = `Model upstream returned HTTP ${upstream?.status ?? 502}.`
+        await upstream?.body?.cancel()
+        return fail(res, upstream && upstream.status >= 400 ? upstream.status : 502, lastFailure)
       }
       const contentType = upstream.headers.get('content-type')?.split(';')[0]
       if (contentType !== 'application/json' && contentType !== 'text/event-stream') {

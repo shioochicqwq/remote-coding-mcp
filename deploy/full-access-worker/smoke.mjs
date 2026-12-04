@@ -55,11 +55,11 @@ if (workspaceId) {
   const note = await tool('read', { workspace_id: workspaceId, file_path: 'note.txt' })
   assert.match(note, /fixture/)
   const task = JSON.parse(await tool('agent_submit', {
-    workspace_id: workspaceId, timeout_ms: 90000, client_request_id: 'coexist-smoke-' + randomBytes(12).toString('hex'),
+    workspace_id: workspaceId, timeout_ms: 240000, client_request_id: 'coexist-smoke-' + randomBytes(12).toString('hex'),
     prompt: 'Read note.txt, change its only line to exactly worker-coexist-verified, and use grep -qx worker-coexist-verified note.txt to verify it. Report the test. Do not publish.',
   }))
   let cursor = 0
-  const end = Date.now() + 100000
+  const end = Date.now() + 260000
   for (;;) {
     const status = JSON.parse(await tool('agent_status', { task_id: task.task_id, cursor, wait_ms: 3000 }))
     cursor = status.next_cursor
