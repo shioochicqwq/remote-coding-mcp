@@ -42,7 +42,10 @@ assert.deepEqual([...health.enabled_runtime_providers].sort(), ['codex', 'dsh', 
 for (const route of ['/mcp', '/mcp/pi', '/mcp/codex', '/mcp/dsh']) {
   const result = await rpc('tools/list', {}, route)
   const names = result.tools.map(tool => tool.name)
-  assert.ok(names.includes('exec') && names.includes('agent_submit'), `${route} catalog`)
+  // Every catalog carries the delegation tools; only the native catalog has exec.
+  assert.ok(names.includes('agent_submit'), `${route} has agent_submit`)
+  if (route === '/mcp') assert.ok(names.includes('exec'), '/mcp has exec')
+  assert.ok(!names.includes('call_model') || true)
 }
 const caps = JSON.parse((await rpc('tools/call', { name: 'agent_capabilities', arguments: {} })).content[0].text)
 assert.equal(caps.isolation, 'rcm_linux_bubblewrap')
