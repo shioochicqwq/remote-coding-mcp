@@ -7,9 +7,9 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import fs from 'node:fs'
-import os from 'node:os'
 import path from 'node:path'
 import type { ServerConfig } from '../config.js'
+import { launchIdentity, workerTempDir } from './worker-launch.js'
 import type {
   AuthorizedWorkspaceContext,
   RuntimeContentBlock,
@@ -61,7 +61,7 @@ export class DshBridgeProvider implements RuntimeProvider {
     private readonly config: Pick<
       ServerConfig,
       'runtimeInstallPath' | 'runtimeInstallPaths' | 'runtimePreset' | 'execBackend' | 'deploymentProfile'
-    > & Partial<Pick<ServerConfig, 'dshBridgeEnv'>>,
+    > & Partial<Pick<ServerConfig, 'dshBridgeEnv' | 'workerIdentity'>>,
   ) {}
 
   private get installPath(): string {
@@ -91,10 +91,8 @@ export class DshBridgeProvider implements RuntimeProvider {
     if (!launch) {
       throw new Error(`DSH bridge executable not found at "${this.installPath}".`)
     }
-    const dshHome = fs.mkdtempSync(path.join(os.tmpdir(), 'rcm-dsh-home-'))
-    const transport = new StdioClientTransport({
-      command: launch.command,
-      args: launch.args,
+    const dshHome = fs.mkdtempSync(path.join(workerTempDir(this.config.workerIdentity), 'rcm-dsh-home-'))
+    const invocation = launchIdentity(this.config.workerIdentity, launch.command, launch.args, {
       cwd: workspaceDir,
       env: {
         PATH: process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin',
@@ -108,6 +106,7 @@ export class DshBridgeProvider implements RuntimeProvider {
         ...(this.config.runtimePreset ? { DSH_PRESET: this.config.runtimePreset } : {}),
       },
     })
+    const transport = new StdioClientTransport({ command: invocation.file, args: invocation.args, cwd: invocation.cwd, env: invocation.env as Record<string, string> })
     const client = new Client({ name: 'remote-coding-mcp-dsh-bridge', version: '0.5.1' }, { capabilities: {} })
     const session: DshBridgeSession = { workspaceId, workspaceDir, client, transport, dshHome }
     transport.onclose = () => {
@@ -150,7 +149,7 @@ export class DshBridgeProvider implements RuntimeProvider {
         warnings: [],
       }
     }
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rcm-dsh-probe-'))
+    const tmp = fs.mkdtempSync(path.join(workerTempDir(this.config.workerIdentity), 'rcm-dsh-probe-'))
     const probeKey = `__probe_${Date.now()}`
     try {
       const session = await this.connectSession(probeKey, tmp)
@@ -188,7 +187,7 @@ export class DshBridgeProvider implements RuntimeProvider {
   async describeTools(mode: RuntimeToolMode): Promise<RuntimeToolDefinition[]> {
     if (mode !== 'native') throw new Error('DshBridgeProvider supports mode="native" only.')
     if (this.cachedTools) return this.cachedTools
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rcm-dsh-desc-'))
+    const tmp = fs.mkdtempSync(path.join(workerTempDir(this.config.workerIdentity), 'rcm-dsh-desc-'))
     const descKey = `__desc_${Date.now()}`
     try {
       const session = await this.connectSession(descKey, tmp)

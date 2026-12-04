@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, realpathSync, statSync } from 'node:fs'
+import { closeSync, constants, existsSync, lstatSync, openSync, realpathSync, statSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -20,6 +20,8 @@ export interface SandboxOptions {
   /** Exact checkout directory selected by the broker under a trusted, non-worker-writable parent. */
   workspaceDir: string
   workspaceMode?: 'ro' | 'rw'
+  /** Pin the validated checkout inode into the worker rather than bind by name. */
+  workspaceFd?: number
   /** In-sandbox working directory: `/workspace` (default) or a normalized path below it. */
   workingDir?: string
   /** Trusted absolute executable path inside the sandbox, not a command line. */
@@ -66,6 +68,22 @@ function hostSource(value: string, label: string, kind: 'file' | 'regular' | 'di
 
 function within(root: string, target: string): boolean {
   return target === root || target.startsWith(`${root}/`)
+}
+
+/** Walk the expected checkout from its operator-provisioned root without following either mutable component. */
+export function pinWorkspaceCheckout(root: string, checkout: string): number {
+  const workspaceId = path.basename(path.dirname(checkout))
+  if (!/^ws_[a-f0-9]{24}$/.test(workspaceId) || checkout !== path.join(root, workspaceId, 'checkout')) {
+    throw new Error('Cannot pin a checkout outside the workspace root.')
+  }
+  const dir = constants.O_RDONLY
+  const flags = dir | constants.O_NOFOLLOW | constants.O_DIRECTORY
+  const rootFd = openSync(root, flags)
+  try {
+    const parentFd = openSync(`/proc/self/fd/${rootFd}/${workspaceId}`, flags)
+    try { return openSync(`/proc/self/fd/${parentFd}/checkout`, flags) }
+    finally { closeSync(parentFd) }
+  } finally { closeSync(rootFd) }
 }
 
 export function sandboxWorkingDir(value: string): string {
@@ -144,6 +162,7 @@ export function buildSandboxLaunch(options: SandboxOptions): SandboxLaunch {
     throw new Error('Workspace must be a canonical directory, not a symbolic link.')
   }
   const workspaceMode = options.workspaceMode ?? 'rw'
+  if (options.workspaceFd !== undefined && options.workspaceFd !== 3) throw new Error('Invalid pinned workspace descriptor.')
   if (workspaceMode !== 'ro' && workspaceMode !== 'rw') throw new Error('Invalid workspace mount mode.')
   const workingDir = options.workingDir === undefined ? SANDBOX_WORKSPACE : sandboxWorkingDir(options.workingDir)
   const command = absolutePath(options.command, 'Sandbox command')
@@ -208,7 +227,9 @@ export function buildSandboxLaunch(options: SandboxOptions): SandboxLaunch {
     '--dev', '/dev', '--size', String(16 * 1024 * 1024), '--tmpfs', '/dev/shm', '--remount-ro', '/dev',
     '--size', String(64 * 1024 * 1024), '--tmpfs', '/tmp', '--dir', '/tmp/home',
     '--dir', '/runtime/bin',
-    workspaceMode === 'ro' ? '--ro-bind' : '--bind', workspace, SANDBOX_WORKSPACE,
+    ...(options.workspaceFd !== undefined
+      ? [workspaceMode === 'ro' ? '--ro-bind-fd' : '--bind-fd', String(options.workspaceFd), SANDBOX_WORKSPACE]
+      : [workspaceMode === 'ro' ? '--ro-bind' : '--bind', workspace, SANDBOX_WORKSPACE]),
   ]
   if (node) argv.push('--ro-bind', node, SANDBOX_NODE, '--symlink', SANDBOX_NODE, '/runtime/bin/node')
   if (dsh) argv.push(

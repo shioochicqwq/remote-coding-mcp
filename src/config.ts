@@ -1,4 +1,5 @@
 import os from 'node:os'
+import type { WorkerIdentity } from './runtime/worker-launch.js'
 import type { AgentDshConfig } from './delegation/dsh.js'
 import { readFileSync } from 'node:fs'
 import path from 'node:path'
@@ -6,7 +7,7 @@ import { parseDependencyAllowHosts } from './net/host-policy.js'
 import { assertModelBrokerSocketPath } from './net/model-broker.js'
 import { evaluateRuntimeMatrix, type RuntimeProviderId, type RuntimeToolMode } from './runtime/provider.js'
 
-export const SERVICE_VERSION = '0.5.1'
+export const SERVICE_VERSION = '0.5.1-agent.1'
 
 export type AuthMode = 'oauth21' | 'bearer' | 'none'
 export type ExecBackend = 'local' | 'podman' | 'sandbox'
@@ -65,6 +66,8 @@ export interface ServerConfig {
   modelBrokerSocket: string
   /** Separate opt-in for the complete DSH agent, not the DSH tool bridge. */
   agentDsh?: AgentDshConfig
+  /** Administrator-provisioned Linux subprocess service for ordinary full-access runtimes. */
+  workerIdentity?: WorkerIdentity
   /**
    * Cross-client workspace access: `all` shares every workspace with every registered
    * client by default, `explicit` requires an administrator grant per workspace.
@@ -113,6 +116,13 @@ export function assertSafeStartup(config: ServerConfig, platform: NodeJS.Platfor
         normalized.some((dir, i) => normalized.some((other, j) => i !== j && (dir === other || other.startsWith(dir + '\\'))))) {
       throw new Error('Windows OAuth requires separate canonical local-drive directories.')
     }
+  }
+  if (config.workerIdentity && (platform !== 'linux' || config.deploymentProfile !== 'isolated' ||
+      !process.getuid?.() || config.execBackend !== 'local' || config.allowUnsandboxedExec !== true || config.authMode !== 'oauth21' ||
+      !config.oauthClientRegistry || !Number.isSafeInteger(config.workerIdentity.uid) || config.workerIdentity.uid < 1 ||
+      config.workerIdentity.uid === process.getuid?.() ||
+      ![config.workerIdentity.socketPath, config.workerIdentity.scratchDir].every(value => path.isAbsolute(value) && path.normalize(value) === value && value !== '/'))) {
+    throw new Error('Independent full-access workers require non-root Linux, distinct identities, canonical paths, and isolated manual OAuth mode.')
   }
   if (config.modelBrokerSocket) assertModelBrokerSocketPath(config.modelBrokerSocket)
   const containerBindAllowed = platform === 'linux' && parseBoolEnv('ALLOW_CONTAINER_BIND', false) &&
@@ -279,11 +289,17 @@ export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig 
     },
     allowImageContent,
     modelBrokerSocket: process.env.MODEL_BROKER_SOCKET ?? '',
+    workerIdentity: process.env.RCM_WORKER_SOCKET ? {
+      socketPath: process.env.RCM_WORKER_SOCKET,
+      scratchDir: process.env.RCM_WORKER_SCRATCH ?? '',
+      uid: Number(process.env.RCM_WORKER_UID),
+      workspaceDir: overrides.workspaceDir ?? workspaceDir,
+    } : undefined,
     agentDsh: process.env.AGENT_DSH_RUNTIME_DIR ? {
       runtimeDir: process.env.AGENT_DSH_RUNTIME_DIR,
       nodePath: process.env.AGENT_DSH_NODE_PATH ?? '',
       messagesUrl: process.env.AGENT_DSH_MESSAGES_URL ?? 'https://api.deepseek.com/anthropic/v1/messages',
-      modelKeyFile: process.env.AGENT_DSH_MODEL_KEY_FILE ?? '',
+      modelKeyFile: process.env.AGENT_DSH_MODEL_KEY_FILE ?? (credentials ? path.join(credentials, 'agent-model-key') : ''),
       models: (process.env.AGENT_DSH_MODELS ?? 'deepseek-flash').split(',').map(model => model.trim()).filter(Boolean),
     } : undefined,
     workspaceSharing: (process.env.WORKSPACE_SHARING ?? '').trim().toLowerCase() === 'explicit' ? 'explicit' : 'all',

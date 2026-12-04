@@ -1,8 +1,8 @@
 import { spawn } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { closeSync, existsSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { buildSandboxLaunch, SANDBOX_MODULES, SANDBOX_NODE } from './sandbox.js'
+import { buildSandboxLaunch, pinWorkspaceCheckout, SANDBOX_MODULES, SANDBOX_NODE } from './sandbox.js'
 import type { WorkspaceFileOperation } from './file-worker.js'
 import { EditError } from './pareto-edit.js'
 
@@ -20,6 +20,7 @@ export function sandboxRuntime(): { nodeExecutable: string; modulesDir: string; 
 export async function runSandbox(input: {
   workspaceDir: string
   workspaceMode: 'ro' | 'rw'
+  pinnedRoot?: string
   command: string
   args?: readonly string[]
   stdin?: Buffer
@@ -27,42 +28,48 @@ export async function runSandbox(input: {
   timeoutMs?: number
   withNode?: boolean
 }): Promise<SandboxResult> {
-  const launch = buildSandboxLaunch({
-    workspaceDir: input.workspaceDir,
-    workspaceMode: input.workspaceMode,
-    command: input.command,
-    args: [...(input.args ?? [])],
-    ...(input.withNode ? sandboxRuntime() : {}),
-  })
-  return new Promise((resolve, reject) => {
-    const child = spawn(launch.file, launch.args, { env: launch.env, stdio: ['pipe', 'pipe', 'pipe'] })
-    const stdout: Buffer[] = []
-    const stderr: Buffer[] = []
-    let stdoutBytes = 0
-    let stderrBytes = 0
-    let error: Error | undefined
-    function stop(reason: Error): void {
-      if (error) return
-      error = reason
-      child.kill('SIGKILL')
-    }
-    const timer = setTimeout(() => stop(new Error('Sandbox command timed out')), input.timeoutMs ?? 30_000)
-    child.stdout.on('data', (buffer: Buffer) => {
-      if ((stdoutBytes += buffer.length) > input.maxOutputBytes) stop(new Error('Sandbox output exceeded its configured limit'))
-      else stdout.push(buffer)
+  const pinned = input.pinnedRoot ? pinWorkspaceCheckout(input.pinnedRoot, input.workspaceDir) : undefined
+  const start = () => {
+    const launch = buildSandboxLaunch({
+      workspaceDir: input.workspaceDir,
+      workspaceMode: input.workspaceMode,
+      ...(pinned !== undefined ? { workspaceFd: 3 } : {}),
+      command: input.command,
+      args: [...(input.args ?? [])],
+      ...(input.withNode ? sandboxRuntime() : {}),
     })
-    child.stderr.on('data', (buffer: Buffer) => {
-      if ((stderrBytes += buffer.length) <= 16_384) stderr.push(buffer)
+    return new Promise<SandboxResult>((resolve, reject) => {
+      const child = spawn(launch.file, launch.args, { env: launch.env, stdio: ['pipe', 'pipe', 'pipe', ...(pinned === undefined ? [] : [pinned])] })
+      if (!child.stdin || !child.stdout || !child.stderr) throw new Error('Sandbox pipes could not be opened.')
+      const stdout: Buffer[] = []
+      const stderr: Buffer[] = []
+      let stdoutBytes = 0
+      let stderrBytes = 0
+      let error: Error | undefined
+      function stop(reason: Error): void {
+        if (error) return
+        error = reason
+        child.kill('SIGKILL')
+      }
+      const timer = setTimeout(() => stop(new Error('Sandbox command timed out')), input.timeoutMs ?? 30_000)
+      child.stdout.on('data', (buffer: Buffer) => {
+        if ((stdoutBytes += buffer.length) > input.maxOutputBytes) stop(new Error('Sandbox output exceeded its configured limit'))
+        else stdout.push(buffer)
+      })
+      child.stderr.on('data', (buffer: Buffer) => {
+        if ((stderrBytes += buffer.length) <= 16_384) stderr.push(buffer)
+      })
+      child.stdin.on('error', () => { /* exit status is authoritative if the child closes stdin */ })
+      child.once('error', err => { error ??= err })
+      child.once('close', code => {
+        clearTimeout(timer)
+        if (error) reject(error)
+        else resolve({ stdout: Buffer.concat(stdout), stderr: Buffer.concat(stderr), code: code ?? 1 })
+      })
+      child.stdin.end(input.stdin)
     })
-    child.stdin.on('error', () => { /* exit status is authoritative if the child closes stdin */ })
-    child.once('error', err => { error ??= err })
-    child.once('close', code => {
-      clearTimeout(timer)
-      if (error) reject(error)
-      else resolve({ stdout: Buffer.concat(stdout), stderr: Buffer.concat(stderr), code: code ?? 1 })
-    })
-    child.stdin.end(input.stdin)
-  })
+  }
+  try { return start() } finally { if (pinned !== undefined) closeSync(pinned) }
 }
 
 export interface WorkspaceFileResult {
@@ -70,10 +77,10 @@ export interface WorkspaceFileResult {
   image?: { data: string; mimeType: string }
 }
 
-export async function runWorkspaceFileOperationResult(workspaceDir: string, operation: WorkspaceFileOperation): Promise<WorkspaceFileResult> {
+export async function runWorkspaceFileOperationResult(workspaceDir: string, operation: WorkspaceFileOperation, pinnedRoot?: string): Promise<WorkspaceFileResult> {
   const isBinaryRead = operation.kind === 'read' && (operation.encoding === 'image' || operation.encoding === 'base64')
   const result = await runSandbox({
-    workspaceDir,
+    workspaceDir, pinnedRoot,
     workspaceMode: operation.kind === 'read' || operation.kind === 'grep' ? 'ro' : 'rw',
     command: SANDBOX_NODE,
     args: ['--input-type=module', '-e', `await import('${SANDBOX_MODULES}/file-worker.js')`],

@@ -18,6 +18,7 @@ import { MODEL_BROKER_MODELS, ModelBrokerClient } from './net/model-broker.js'
 import { AgentManager } from './delegation/manager.js'
 import { createDshAgentAdapter } from './delegation/dsh.js'
 import { createMcpServer } from './protocol/server.js'
+import { verifyWorkerIdentity } from './runtime/worker-launch.js'
 import { JobManager } from './runtime/job-manager.js'
 import type { RuntimeProviderId } from './runtime/provider.js'
 import { RuntimePool } from './runtime/registry.js'
@@ -80,6 +81,9 @@ export async function startRemoteCodingServer(config: ServerConfig, options: {
   const workspaces = new WorkspaceManager(config, store, options.testLocalRemotes)
   await workspaces.init()
 
+  if (config.workerIdentity) await verifyWorkerIdentity(config.workerIdentity, config.workspaceDir, config.dataDir)
+
+  const sourceCommit = process.env.RCM_SOURCE_COMMIT
   const agentAdapter = await createDshAgentAdapter(config, workspaces)
   const agents = agentAdapter ? new AgentManager(config, workspaces, agentAdapter) : undefined
   await agents?.init()
@@ -190,6 +194,7 @@ export async function startRemoteCodingServer(config: ServerConfig, options: {
             ok: true,
             service: 'remote-coding-mcp',
             version: SERVICE_VERSION,
+            ...(sourceCommit && /^[a-f0-9]{40}$/.test(sourceCommit) ? { source_commit: sourceCommit } : {}),
             auth_mode: config.authMode,
             deployment_profile: config.deploymentProfile,
             exec_backend: config.deploymentProfile === 'preview' ? 'disabled' : config.execBackend,
@@ -197,6 +202,8 @@ export async function startRemoteCodingServer(config: ServerConfig, options: {
             runtime_provider: config.runtimeProvider,
             runtime_tool_mode: config.runtimeToolMode,
             enabled_runtime_providers: runtimes.enabledProviderIds(),
+            ...(agents ? { agent_delegation: { harness: 'dsh', isolation: 'sandbox' } } : {}),
+            ...(config.workerIdentity ? { full_access_worker_identity: 'separate' } : {}),
             allow_image_content: config.allowImageContent,
             ...(modelBroker ? { model_broker_models: MODEL_BROKER_MODELS } : {}),
             interrupted_recovered_on_boot: interruptedCount,

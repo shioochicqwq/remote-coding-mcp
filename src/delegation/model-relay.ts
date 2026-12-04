@@ -24,7 +24,13 @@ export async function readModelKey(filename: string): Promise<string> {
   const fd = await fs.open(filename, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
   try {
     const stat = await fd.stat()
-    if (!stat.isFile() || stat.nlink !== 1 || (stat.mode & 0o077) || ![0, process.getuid?.()].includes(stat.uid)) throw new Error('Unsafe agent model key file.')
+    // systemd uses root:root 0440 with a named UID ACL in a private mount
+    // (the group mode bits represent the ACL mask, not a public group grant).
+    const credentialDir = process.env.CREDENTIALS_DIRECTORY
+    const mountedCredential = Boolean(credentialDir && /^\/run\/credentials\/[A-Za-z0-9_.@-]+\.service$/.test(credentialDir) &&
+      filename === path.join(credentialDir, 'agent-model-key') && stat.uid === 0 && stat.gid === 0 && (stat.mode & 0o777) === 0o440)
+    if (!stat.isFile() || stat.nlink !== 1 || ((stat.mode & 0o077) && !mountedCredential) ||
+        ![0, process.getuid?.()].includes(stat.uid)) throw new Error('Unsafe agent model key file.')
     const buf = Buffer.alloc(4097)
     const { bytesRead } = await fd.read(buf, 0, buf.length, 0)
     const key = buf.subarray(0, bytesRead).toString('utf8').trim()

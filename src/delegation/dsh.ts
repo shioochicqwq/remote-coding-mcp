@@ -1,10 +1,10 @@
 import { spawn } from 'node:child_process'
-import { accessSync, constants, realpathSync, statSync, readFileSync } from 'node:fs'
+import { accessSync, closeSync, constants, realpathSync, statSync, readFileSync } from 'node:fs'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import type { ServerConfig } from '../config.js'
-import { BWRAP, SANDBOX_NODE, buildSandboxLaunch } from '../runtime/sandbox.js'
+import { BWRAP, SANDBOX_NODE, buildSandboxLaunch, pinWorkspaceCheckout } from '../runtime/sandbox.js'
 import type { WorkspaceManager } from '../workspace/manager.js'
 import type { WorkspaceRecord } from '../workspace/store.js'
 import type { AgentAdapter, AgentEvent, AgentWorkspaceSnapshot } from './manager.js'
@@ -169,9 +169,10 @@ async function snapshot(workspaces: WorkspaceManager, workspace: WorkspaceRecord
   }
 }
 
-async function runProcess(launch: ReturnType<typeof buildSandboxLaunch>, prompt: string, signal: AbortSignal, observe: (line: string) => Promise<void>) {
+async function runProcess(launch: ReturnType<typeof buildSandboxLaunch>, prompt: string, signal: AbortSignal, observe: (line: string) => Promise<void>, pinned?: number) {
   signal.throwIfAborted()
-  const child = spawn(launch.file, launch.args, { cwd: '/', env: launch.env, stdio: ['pipe', 'pipe', 'pipe'] })
+  const child = spawn(launch.file, launch.args, { cwd: '/', env: launch.env, stdio: ['pipe', 'pipe', 'pipe', ...(pinned === undefined ? [] : [pinned])] })
+  if (!child.stdin || !child.stdout || !child.stderr) throw new Error('Could not open DSH worker pipes.')
   let timer: NodeJS.Timeout | undefined
   let closed = false
   const stop = () => {
@@ -220,8 +221,8 @@ export async function createDshAgentAdapter(config: ServerConfig, workspaces: Wo
   const dsh = config.agentDsh
   if (!dsh) return
   if (process.platform !== 'linux' || process.getuid?.() === 0 || config.deploymentProfile !== 'isolated' ||
-      config.execBackend !== 'sandbox' || config.authMode !== 'oauth21' || !config.oauthClientRegistry) {
-    throw new Error('Agent delegation requires non-root Linux, an isolated bubblewrap backend, and a manual OAuth registry.')
+      (config.execBackend !== 'sandbox' && !(config.execBackend === 'local' && config.workerIdentity)) || config.authMode !== 'oauth21' || !config.oauthClientRegistry) {
+    throw new Error('Agent delegation requires non-root isolated Linux and manual OAuth; ordinary full-access tools require a separate worker identity.')
   }
   if (dsh.models.length === 0 || dsh.models.length > 8 || dsh.models.some(model => !MODEL_ID.test(model))) throw new Error('Provide one to eight approved DSH model IDs.')
   const models = [...new Set(dsh.models)]
@@ -255,15 +256,18 @@ export async function createDshAgentAdapter(config: ServerConfig, workspaces: Wo
             '--permission-mode', 'rcm-jail', '--approval-policy', 'never',
             ...(input.nativeSessionId ? ['--session-id', input.nativeSessionId] : []), '-',
           ]
-          const launch = buildSandboxLaunch({ workspaceDir: input.workspace.checkoutDir, command: SANDBOX_NODE, args,
-            nodeExecutable: node, egressSocket: relay.socketPath,
-            dsh: { runtimeDir: runtime, sessionDir: input.sessionDirectory, policyFile } })
-          const events = new DshEvents(input.nativeSessionId, key)
-          const result = await runProcess(launch, INSTRUCTION + input.prompt, input.signal, async line => {
-            const event = events.event(line)
-            if (event) await input.emit(event)
-          })
-          return { ...events.outcome(result.code, result.processSignal, relay.failure()), ...(result.failure ? { failure: result.failure } : {}) }
+          const pinned = pinWorkspaceCheckout(config.workspaceDir, input.workspace.checkoutDir)
+          try {
+            const launch = buildSandboxLaunch({ workspaceDir: input.workspace.checkoutDir, workspaceFd: 3, command: SANDBOX_NODE, args,
+              nodeExecutable: node, egressSocket: relay.socketPath,
+              dsh: { runtimeDir: runtime, sessionDir: input.sessionDirectory, policyFile } })
+            const events = new DshEvents(input.nativeSessionId, key)
+            const result = await runProcess(launch, INSTRUCTION + input.prompt, input.signal, async line => {
+              const event = events.event(line)
+              if (event) await input.emit(event)
+            }, pinned)
+            return { ...events.outcome(result.code, result.processSignal, relay.failure()), ...(result.failure ? { failure: result.failure } : {}) }
+          } finally { closeSync(pinned) }
         } finally { await relay.close() }
       } finally { await fs.rm(policyDir, { recursive: true, force: true }) }
     },

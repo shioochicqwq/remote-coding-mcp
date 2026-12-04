@@ -193,8 +193,8 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
       if (bound !== activeProvider) {
         throw new Error(`Workspace "${ws.id}" is bound to runtime_provider="${bound}", not "${activeProvider}". Connect to /mcp/${bound} to use its tool catalog.`)
       }
-      if (deps.config.deploymentProfile === 'isolated' && deps.config.execBackend === 'sandbox') {
-        return runWorkspaceFileOperationResult(ws.checkoutDir, input)
+      if (deps.config.deploymentProfile === 'isolated' && (deps.config.execBackend === 'sandbox' || deps.config.workerIdentity)) {
+        return runWorkspaceFileOperationResult(ws.checkoutDir, input, deps.config.workerIdentity ? deps.config.workspaceDir : undefined)
       }
       const operation = { ...input, workspaceRoot: ws.checkoutDir }
       switch (operation.kind) {

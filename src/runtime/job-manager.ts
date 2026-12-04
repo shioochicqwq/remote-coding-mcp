@@ -15,6 +15,7 @@ import { SANDBOX_WORKSPACE, buildSandboxLaunch, dependencyProxyEnv } from './san
 import { startEgressBridge, type EgressBridgeHandle } from '../net/net-bridge.js'
 import { sandboxRuntime } from './sandbox-runner.js'
 import { killProcessTree, resolveShell } from './shell.js'
+import { launchIdentity } from './worker-launch.js'
 
 const SENSITIVE_ENV_RE =
   /TOKEN|SECRET|PASSWORD|PASSWD|KEY|AUTH|COOKIE|CREDENTIAL|PRIVATE|SSH_|GITHUB_|OAUTH_/i
@@ -463,9 +464,12 @@ export class JobManager {
       return spawn('podman', podmanArgs, { detached: true, stdio: [stdinMode, 'pipe', 'pipe'] })
     }
     const shell = resolveShell()
-    return spawn(shell.file, shell.argsFor(command), {
+    const launch = launchIdentity(this.config.workerIdentity, shell.file, shell.argsFor(command), {
       cwd: workingDir.hostPath,
       env: { ...this.buildScrubbedEnv(workingDir.root), ...(dependencyEnv ?? {}) },
+    })
+    return spawn(launch.file, launch.args, {
+      cwd: launch.cwd, env: launch.env,
       detached: process.platform !== 'win32',
       windowsHide: true,
       stdio: [stdinMode, 'pipe', 'pipe'],

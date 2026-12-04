@@ -4,7 +4,8 @@ import os from 'node:os'
 import path from 'node:path'
 import test, { type TestContext } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
-import { loadConfig } from '../src/config.js'
+import { assertSafeStartup, loadConfig } from '../src/config.js'
+import { createDshAgentAdapter } from '../src/delegation/dsh.js'
 import { DshEvents } from '../src/delegation/dsh.js'
 import { AgentManager, type AgentAdapter } from '../src/delegation/manager.js'
 import { WorkspaceManager } from '../src/workspace/manager.js'
@@ -125,4 +126,17 @@ test('headless completion requires both matching final event and a zero process 
   const spoof = new DshEvents(nativeId)
   spoof.event(JSON.stringify({ type: 'session', sessionId: 'session-12345678-abcd-abcd-abcd-000000000002' }))
   assert.ok(spoof.outcome(0, null).failure)
+})
+
+
+test('agent startup refuses ordinary full-access unless independently configured', async () => {
+  const config = loadConfig({ deploymentProfile: 'isolated', execBackend: 'local', allowUnsandboxedExec: true,
+    githubToken: 'fixture', allowedRepos: ['demo/repo'], githubApiBaseUrl: 'https://api.github.com', authMode: 'oauth21',
+    oauthClientRegistry: '/var/rcm-fixture/clients', publicBaseUrl: 'http://127.0.0.1', host: '127.0.0.1',
+    runtimeProvider: 'native', runtimeToolMode: 'compatible', modelBrokerSocket: '',
+    agentDsh: { runtimeDir: '/opt/example-dsh', nodePath: '/opt/example-dsh/node', modelKeyFile: '/var/rcm-fixture/key',
+      messagesUrl: 'https://example.test/v1/messages', models: ['fixture'] } })
+  await assert.rejects(createDshAgentAdapter(config, {} as WorkspaceManager), /non-root isolated Linux|separate worker identity/)
+  const invalidUid = { workspaceDir: config.workspaceDir, socketPath: '/run/test/worker.sock', scratchDir: '/var/rcm-fixture/scratch', uid: process.getuid?.() ?? 0 }
+  assert.throws(() => assertSafeStartup({ ...config, workerIdentity: invalidUid }), /distinct identities/)
 })
