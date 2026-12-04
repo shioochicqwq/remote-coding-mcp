@@ -48,10 +48,13 @@ if (workspaceId) {
   assert.match(workerUid, /^\d+$/)
   assert.match(controlDir, /^\/[a-zA-Z0-9/._-]+$/)
   assert.match(keyFile, /^\/[a-zA-Z0-9/._-]+$/)
-  const local = await tool('exec', { workspace_id: workspaceId, sync_wait_ms: 2500,
-    command: `test "$(id -u)" = ${workerUid} && test -r /etc/os-release && test ! -r '${controlDir}' && test ! -r '${keyFile}' && printf 'worker-boundary-ok\\n'` })
-  assert.match(local, /exit_code: 0/)
-  assert.match(local, /worker-boundary-ok/)
+  const local = await tool('exec', { workspace_id: workspaceId, sync_wait_ms: 4000,
+    command: `echo uid=$(id -u); test -r /etc/os-release && echo os-release-ok; test ! -r '${controlDir}' && echo control-denied; test ! -r '${keyFile}' && echo key-denied; test "$(id -u)" = ${workerUid} && printf 'worker-boundary-ok\n'` })
+  assert.match(local, /exit_code: 0/, local)
+  assert.match(local, new RegExp('uid=' + workerUid), local)
+  assert.match(local, /control-denied/, local)
+  assert.match(local, /key-denied/, local)
+  assert.match(local, /worker-boundary-ok/, local)
   const note = await tool('read', { workspace_id: workspaceId, file_path: 'note.txt' })
   assert.match(note, /fixture/)
   const task = JSON.parse(await tool('agent_submit', {
