@@ -7,12 +7,6 @@ import { detectDistro, formatInstallHint, installCommandFor } from '../src/cli/d
 import { LAUNCHD_LABEL, launchdPlistPath, renderLaunchdPlist } from '../src/cli/launchd.js'
 import { assertSafePath } from '../src/cli/layout.js'
 import { which } from '../src/cli/util.js'
-import {
-  ModelBrokerClient,
-  assertModelBrokerSocketPath,
-  isWindowsNamedPipe,
-} from '../src/net/model-broker.js'
-import { startModelBroker } from '../src/net/model-broker-main.js'
 import { withinRoot } from '../src/runtime/job-manager.js'
 import { resolveShell } from '../src/runtime/shell.js'
 
@@ -151,61 +145,6 @@ test('which resolves Windows PATHEXT files without requiring POSIX X_OK', () => 
     })
     assert.equal(missing, null)
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true })
-  }
-})
-
-test('model_broker socket validation and standalone direct UDS mode work without systemd', async () => {
-  assert.equal(isWindowsNamedPipe('\\\\.\\pipe\\rcm-model-broker'), true)
-  assert.equal(isWindowsNamedPipe('/run/rcm-models.sock'), false)
-  assert.throws(() => assertModelBrokerSocketPath('\\\\.\\pipe\\rcm-model-broker'), /unsupported|not supported/i)
-  assert.throws(() => assertModelBrokerSocketPath('relative.sock'))
-  if (process.platform === 'win32') return
-  assert.doesNotThrow(() => assertModelBrokerSocketPath('/tmp/rcm-models.sock'))
-
-  // Keep the path below the shorter macOS sockaddr_un limit.
-  const dir = fs.mkdtempSync(path.join(fs.realpathSync('/tmp'), 'rcm-mb-'))
-  const sockPath = path.join(dir, 'models.sock')
-  const dsKeyFile = path.join(dir, 'ds.key')
-  const cpaKeyFile = path.join(dir, 'cpa.key')
-  fs.writeFileSync(dsKeyFile, 'ds_test_key_1234567890abcdef\n', { mode: 0o600 })
-  fs.writeFileSync(cpaKeyFile, 'cpa_test_key_1234567890abcdef\n', { mode: 0o600 })
-
-  const mockFetch: typeof fetch = async (input) => {
-    const url = String(input)
-    assert.equal(url, 'https://api.deepseek.com/anthropic/v1/messages')
-    return new Response(
-      JSON.stringify({
-        model: 'deepseek-flash',
-        content: [{ type: 'text', text: 'pong-from-standalone-broker' }],
-      }),
-      { status: 200, headers: { 'content-type': 'application/json' } },
-    )
-  }
-
-  const broker = await startModelBroker({
-    argv: ['--socket', sockPath, '--deepseek-key-file', dsKeyFile, '--openai-key-file', cpaKeyFile],
-    env: {},
-    requestFetch: mockFetch,
-  })
-  try {
-    assert.equal(broker.mode, 'socket')
-    assert.equal(broker.socketPath, sockPath)
-    const stat = fs.lstatSync(sockPath)
-    assert.equal(stat.isSocket(), true)
-    assert.equal(stat.mode & 0o777, 0o600)
-
-    const client = new ModelBrokerClient(sockPath, 5000)
-    const reply = await client.generate({
-      model: 'deepseek-v4.1-flash',
-      prompt: 'ping',
-      max_output_tokens: 32,
-    })
-    assert.equal(reply, 'pong-from-standalone-broker')
-    client.close()
-  } finally {
-    await broker.close()
-    assert.equal(fs.existsSync(sockPath), false)
     fs.rmSync(dir, { recursive: true, force: true })
   }
 })

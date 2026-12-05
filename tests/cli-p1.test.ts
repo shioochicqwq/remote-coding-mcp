@@ -6,15 +6,8 @@ import os from 'node:os'
 import path from 'node:path'
 import { after, before, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { checkModelBroker, checkRuntimeProvider } from '../src/cli/doctor.js'
+import { checkRuntimeProvider } from '../src/cli/doctor.js'
 import { readEnvFile, resolveLayout } from '../src/cli/layout.js'
-import {
-  collectModelStatus,
-  inspectKeyFile,
-  renderModelServiceUnit,
-  renderModelSocketUnit,
-  validateApiKeyValue,
-} from '../src/cli/model.js'
 import {
   normalizeDomain,
   renderCaddyConfig,
@@ -263,87 +256,6 @@ test('doctor: checkRuntimeProvider inspects all ENABLED_RUNTIME_PROVIDERS and fa
   const badCheck = await checkRuntimeProvider(loadServerEnv(badFixture.layout), true, rootOptions)
   assert.equal(badCheck.status, 'FAIL')
   assert.match(badCheck.detail, /dsh:/)
-})
-
-test('model: unit rendering, key validation, status, test probe, and doctor check', async () => {
-  assert.equal(validateApiKeyValue('sk-test-1234567890abcdef\n', 'key'), 'sk-test-1234567890abcdef')
-  assert.throws(() => validateApiKeyValue('short', 'key'), /16 to 1024/)
-  assert.throws(() => validateApiKeyValue('has space in key value 12345', 'key'), /whitespace/)
-
-  const sockUnit = renderModelSocketUnit('/run/custom-models.sock')
-  assert.match(sockUnit, /ListenStream=\/run\/custom-models\.sock/)
-  assert.match(sockUnit, /SocketMode=0660/)
-
-  const unconfigured = makeTestEnv('model-unconf', 'DEPLOYMENT_PROFILE=isolated\nPORT=3101\n')
-  const unconfDoctor = await checkModelBroker(unconfigured.layout, loadServerEnv(unconfigured.layout))
-  assert.equal(unconfDoctor.status, 'PASS')
-  assert.match(unconfDoctor.detail, /not configured/)
-
-  const svcUnit = renderModelServiceUnit(unconfigured.layout)
-  assert.match(svcUnit, /LoadCredential=deepseek-api-key:/)
-  assert.match(svcUnit, /LoadCredential=cpa-api-key:/)
-  assert.match(svcUnit, /model-broker-main\.js/)
-
-  // Set up a mock Unix socket broker server
-  const sockDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rcm-ms-'))
-  const sockPath = path.join(sockDir, 'm.sock')
-  const server = http.createServer((req, res) => {
-    if (req.method === 'POST' && req.url === '/generate') {
-      res.writeHead(200, { 'content-type': 'application/json' })
-      res.end(JSON.stringify({ text: 'OK' }))
-      return
-    }
-    res.writeHead(404)
-    res.end()
-  })
-  await new Promise<void>((resolve) => server.listen(sockPath, resolve))
-
-  try {
-    const configured = makeTestEnv(
-      'model-conf',
-      `DEPLOYMENT_PROFILE=isolated\nPORT=3101\nMODEL_BROKER_SOCKET=${sockPath}\n`,
-    )
-    const deepseekKey = path.join(configured.etcDir, 'model-deepseek-api-key')
-    const cpaKey = path.join(configured.etcDir, 'model-cpa-api-key')
-    fs.writeFileSync(deepseekKey, 'sk-deepseek-1234567890123456\n', { mode: 0o600 })
-    fs.writeFileSync(cpaKey, 'sk-cpa-12345678901234567890\n', { mode: 0o600 })
-    fs.chmodSync(deepseekKey, 0o600)
-    fs.chmodSync(cpaKey, 0o600)
-
-    assert.equal(inspectKeyFile(deepseekKey).modeOk, true)
-
-    const statusReport = await collectModelStatus(configured.layout)
-    assert.equal(statusReport.configured, true)
-    assert.equal(statusReport.socket.is_socket, true)
-    assert.equal(statusReport.ok, true)
-
-    // rcm model test succeeds against the mock socket (async so in-process server can respond)
-    const probeRes = await rcmAsync(['model', 'test', 'deepseek-v4.1-flash', '--json'], configured.cliEnv)
-    assert.equal(probeRes.status, 0, probeRes.stderr)
-    const probeJson = JSON.parse(probeRes.stdout) as { ok: boolean; model: string; preview: string; elapsed_ms: number }
-    assert.equal(probeJson.ok, true)
-    assert.equal(probeJson.model, 'deepseek-v4.1-flash')
-    assert.equal(probeJson.preview, 'OK')
-    assert.equal(typeof probeJson.elapsed_ms, 'number')
-
-    // Wrong key permissions -> doctor FAIL
-    fs.chmodSync(deepseekKey, 0o644)
-    const badPermCheck = await checkModelBroker(configured.layout, loadServerEnv(configured.layout))
-    assert.equal(badPermCheck.status, 'FAIL')
-    assert.match(badPermCheck.detail, /expected 0600/)
-
-    // Missing socket -> doctor FAIL
-    const missingSock = makeTestEnv(
-      'model-missing',
-      'DEPLOYMENT_PROFILE=isolated\nPORT=3101\nMODEL_BROKER_SOCKET=/tmp/rcm-nonexistent-model.sock\n',
-    )
-    const missingCheck = await checkModelBroker(missingSock.layout, loadServerEnv(missingSock.layout))
-    assert.equal(missingCheck.status, 'FAIL')
-    assert.match(missingCheck.detail, /missing/)
-  } finally {
-    await new Promise<void>((resolve) => server.close(() => resolve()))
-    fs.rmSync(sockDir, { recursive: true, force: true })
-  }
 })
 
 test('proxy: renders caddy, cloudflared, and tailscale templates and supports --out and isolated.env defaults', () => {

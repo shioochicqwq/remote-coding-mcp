@@ -34,7 +34,7 @@ test('Termux refuses unsupported or implicit unsandboxed execution', () => {
   const config = loadConfig({
     deploymentProfile: 'development', authMode: 'none', execBackend: 'local',
     host: '127.0.0.1', publicBaseUrl: 'http://127.0.0.1:3101',
-    allowUnsandboxedExec: false, modelBrokerSocket: '',
+    allowUnsandboxedExec: false,
   })
   assert.throws(() => assertSafeStartup(config, 'android'), /explicit ALLOW_UNSANDBOXED_EXEC/)
   assert.throws(() => assertSafeStartup({ ...config, execBackend: 'sandbox', allowUnsandboxedExec: true }, 'android'), /no supported kernel sandbox/)

@@ -1,6 +1,6 @@
 # Agent delegation / 远程 Agent 委派
 
-`agent_submit` runs a **complete local DSH coding agent** in a persistent RCM workspace. DSH chooses and runs its own tools and owns its conversation. RCM dispatches turns, holds an exclusive workspace write lease, and reports bounded progress and observed results back over MCP. This is separate from `call_model` (one inference call) and `runtime_provider` (the working tools exposed by an MCP route).
+`agent_submit` runs a **complete local DSH coding agent** in a persistent RCM workspace. DSH chooses and runs its own tools and owns its conversation. RCM dispatches turns, holds an exclusive workspace write lease, and reports bounded progress and observed results back over MCP. This is separate from `runtime_provider` (the working tools exposed by an MCP route).
 
 ## Operator setup
 

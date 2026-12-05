@@ -14,7 +14,6 @@ import { ConnectionTelemetryStore, isHandshakeComplete } from './auth/connection
 import { OAuthService } from './auth/oauth.js'
 import { assertSafeStartup, SERVICE_VERSION, type ServerConfig } from './config.js'
 import { GitHubClient } from './github/client.js'
-import { MODEL_BROKER_MODELS, ModelBrokerClient } from './net/model-broker.js'
 import { AgentManager } from './delegation/manager.js'
 import { createDshAgentAdapter } from './delegation/dsh.js'
 import { createMcpServer } from './protocol/server.js'
@@ -91,9 +90,6 @@ export async function startRemoteCodingServer(config: ServerConfig, options: {
   const jobs = new JobManager(config, store, workspaces)
   const interruptedCount = await jobs.init()
   const runtimes = new RuntimePool(config, store, workspaces)
-  const modelBroker = config.modelBrokerSocket && config.authMode === 'oauth21' && config.deploymentProfile !== 'preview'
-    ? new ModelBrokerClient(config.modelBrokerSocket)
-    : undefined
   const SESSION_TTL_MS = 12 * 60 * 60 * 1000
   const MAX_SESSIONS = 512
   interface HarnessSession {
@@ -205,7 +201,6 @@ export async function startRemoteCodingServer(config: ServerConfig, options: {
             ...(agents ? { agent_delegation: { harness: 'dsh', isolation: 'sandbox' } } : {}),
             ...(config.workerIdentity ? { full_access_worker_identity: 'separate' } : {}),
             allow_image_content: config.allowImageContent,
-            ...(modelBroker ? { model_broker_models: MODEL_BROKER_MODELS } : {}),
             interrupted_recovered_on_boot: interruptedCount,
           }),
         )
@@ -366,7 +361,7 @@ export async function startRemoteCodingServer(config: ServerConfig, options: {
         // stateless transports after the outer ownership check, so each sees the current catalog.
         const issueSession = !staticProvider && sessionId === undefined && initializeRequest !== undefined
         const mcpServer = createMcpServer(
-          { config, store, workspaces, jobs, github, runtimes, modelBroker, agents, activeProvider: requestedProvider, sessionId, onMountHarness },
+          { config, store, workspaces, jobs, github, runtimes, agents, activeProvider: requestedProvider, sessionId, onMountHarness },
           access,
         )
         const transport = new StreamableHTTPServerTransport({
@@ -456,7 +451,6 @@ export async function startRemoteCodingServer(config: ServerConfig, options: {
       if (closePromise) return closePromise
       closing = true
       const drained = new Promise<void>((resolve) => httpServer.close(() => resolve()))
-      modelBroker?.close()
       closePromise = Promise.all([drained, jobs.shutdown(), runtimes.shutdown(), agents?.close()]).then(() => {})
       return closePromise
     },

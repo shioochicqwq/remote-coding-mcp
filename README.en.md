@@ -105,7 +105,7 @@ Native macOS / Windows CI and portable package builds have passed; live external
 
 ## Delegate work to a local Agent
 
-With DSH delegation enabled in the Linux sandbox, submit a coding task from the current ChatGPT or Gemini chat using `agent_submit`, check progress with `agent_status`, and continue the same local conversation with `agent_message`. This is separate from `exec`, `call_model`, and workspace `runtime_provider`. It is disabled by default and never publishes or deploys automatically. See [configuration, tools and examples](docs/AGENT-DELEGATION.md).
+With DSH delegation enabled in the Linux sandbox, submit a coding task from the current ChatGPT or Gemini chat using `agent_submit`, check progress with `agent_status`, and continue the same local conversation with `agent_message`. This is separate from `exec` and workspace `runtime_provider`. It is disabled by default and never publishes or deploys automatically. See [configuration, tools and examples](docs/AGENT-DELEGATION.md).
 
 ## Coding Tools and Runtimes
 
@@ -158,7 +158,7 @@ Run `rcm --help` for configuration, workspace maintenance, updates, and uninstal
 ## Documentation
 
 - [Deployment and upgrades](docs/DEPLOYMENT.md) · [Runtime tools](docs/RUNTIMES.md) · [Security model](docs/SECURITY.md)
-- [Architecture](docs/ARCHITECTURE.md) · [Model Broker](docs/MODELS.md) · [Troubleshooting](docs/TROUBLESHOOTING.md)
+- [Architecture](docs/ARCHITECTURE.md) · [Troubleshooting](docs/TROUBLESHOOTING.md)
 - [Harness reuse decisions](docs/REUSE-DECISION.md) · [Contributing](CONTRIBUTING.md) · [Security reporting](SECURITY.md) · [MIT License](LICENSE)
 
 ## Acknowledgments

@@ -27,7 +27,7 @@ test('Windows OAuth policy requires explicit native full access and separate loc
     oauthClientRegistry: 'C:\\rcm\\clients', dataDir: 'C:\\rcm\\data', workspaceDir: 'C:\\rcm\\workspaces',
     githubToken: 'fixture-only', githubApiBaseUrl: 'https://api.github.com', allowedRepos: ['demo/repo'],
     runtimeProvider: 'native', runtimeToolMode: 'compatible', enabledRuntimeProviders: ['native'],
-    modelBrokerSocket: '', allowProtectedBranchPush: false,
+    allowProtectedBranchPush: false,
   })
   assert.doesNotThrow(() => assertSafeStartup(cfg, 'win32'))
   for (const patch of [{ allowWindowsOAuth: false }, { allowUnsandboxedExec: false }, { authMode: 'none' as const }, { workspaceDir: cfg.dataDir }, { workspaceDir: cfg.dataDir + '\\nested' }]) {
@@ -62,7 +62,7 @@ test('native Windows ACL, exclusive lifecycle lock and OAuth code exchange/rotat
     authMode: 'oauth21', execBackend: 'local', allowUnsandboxedExec: true, allowWindowsOAuth: true,
     oauthClientRegistry: registry, dataDir, workspaceDir, githubToken: 'fixture-only', githubApiBaseUrl: 'https://api.github.com',
     allowedRepos: ['demo/repo'], runtimeProvider: 'native', runtimeToolMode: 'compatible', enabledRuntimeProviders: ['native'],
-    modelBrokerSocket: '', allowProtectedBranchPush: false,
+    allowProtectedBranchPush: false,
   })
   const app = await startRemoteCodingServer(config)
   try {

@@ -133,7 +133,7 @@ test('agent startup refuses ordinary full-access unless independently configured
   const config = loadConfig({ deploymentProfile: 'isolated', execBackend: 'local', allowUnsandboxedExec: true,
     githubToken: 'fixture', allowedRepos: ['demo/repo'], githubApiBaseUrl: 'https://api.github.com', authMode: 'oauth21',
     oauthClientRegistry: '/var/rcm-fixture/clients', publicBaseUrl: 'http://127.0.0.1', host: '127.0.0.1',
-    runtimeProvider: 'native', runtimeToolMode: 'compatible', modelBrokerSocket: '',
+    runtimeProvider: 'native', runtimeToolMode: 'compatible',
     agentDsh: { runtimeDir: '/opt/example-dsh', nodePath: '/opt/example-dsh/node', modelKeyFile: '/var/rcm-fixture/key',
       messagesUrl: 'https://example.test/v1/messages', models: ['fixture'] } })
   await assert.rejects(createDshAgentAdapter(config, {} as WorkspaceManager), /non-root isolated Linux|separate worker identity/)

@@ -45,7 +45,7 @@ for (const route of ['/mcp', '/mcp/pi', '/mcp/codex', '/mcp/dsh']) {
   // Every catalog carries the delegation tools; only the native catalog has exec.
   assert.ok(names.includes('agent_submit'), `${route} has agent_submit`)
   if (route === '/mcp') assert.ok(names.includes('exec'), '/mcp has exec')
-  assert.ok(!names.includes('call_model') || true)
+  assert.ok(!names.includes('call_model'), `${route} must not expose the retired inference tool`)
 }
 const caps = JSON.parse((await rpc('tools/call', { name: 'agent_capabilities', arguments: {} })).content[0].text)
 assert.equal(caps.isolation, 'rcm_linux_bubblewrap')

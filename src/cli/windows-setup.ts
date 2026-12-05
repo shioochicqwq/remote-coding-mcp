@@ -67,7 +67,7 @@ export async function runWindowsSetup(parsed: ParsedFlags, output: Output): Prom
     // Owner-password is a compatibility file; manual client registry remains mandatory.
     try { await fs.writeFile(layout.ownerPasswordFile, randomBytes(32).toString('hex') + '\n', { flag: 'wx', mode: 0o600 }) }
     catch (err) { if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err }
-    await writeManagedFile(layout.envFile, mergeEnvText(existingEnv, desired, ['MODEL_BROKER_SOCKET', 'PI_INSTALL_PATH', 'DSH_INSTALL_PATH', 'CODEX_INSTALL_PATH', 'RUNTIME_INSTALL_PATH', 'RUNTIME_PRESET']).text, { mode: 0o600 })
+    await writeManagedFile(layout.envFile, mergeEnvText(existingEnv, desired, ['PI_INSTALL_PATH', 'DSH_INSTALL_PATH', 'CODEX_INSTALL_PATH', 'RUNTIME_INSTALL_PATH', 'RUNTIME_PRESET']).text, { mode: 0o600 })
     assertWindowsPrivatePaths([layout.githubTokenFile, layout.ownerPasswordFile, layout.envFile])
     const client = await connectGemini({ layout, output })
     if (json) output.jsonOut({ ok: true, service: { installed: false, started: false }, endpoint: origin + '/mcp', client_id: client.clientId, secret_file: client.secretFile })

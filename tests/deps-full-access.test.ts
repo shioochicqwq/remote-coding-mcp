@@ -39,7 +39,7 @@ async function fixture(t: TestContext) {
     deploymentProfile: 'isolated', execBackend: 'local', allowUnsandboxedExec: true,
     authMode: 'oauth21', oauthClientRegistry: registry, oauthAdminPassword: '',
     allowedRepos: [repository], githubToken: 'fixture-unused', githubApiBaseUrl: 'https://api.github.com',
-    allowProtectedBranchPush: false, modelBrokerSocket: '',
+    allowProtectedBranchPush: false,
     runtimeProvider: 'native', runtimeToolMode: 'compatible', enabledRuntimeProviders: ['native'],
     maxConcurrentJobs: 2, maxJobTimeoutMs: 20_000,
     dependencyAllowHosts: ['registry.npmjs.org'],
@@ -149,7 +149,7 @@ test('dependencies mode fails closed without an allowlist, and stays off by defa
     deploymentProfile: 'isolated', execBackend: 'local', allowUnsandboxedExec: true,
     authMode: 'bearer', bearerToken: 'e'.repeat(32), oauthClientRegistry: '', oauthAdminPassword: '',
     allowedRepos: ['demo/never'], githubToken: 'fixture-unused', githubApiBaseUrl: 'https://api.github.com',
-    allowProtectedBranchPush: false, modelBrokerSocket: '',
+    allowProtectedBranchPush: false,
     runtimeProvider: 'native', runtimeToolMode: 'compatible', enabledRuntimeProviders: ['native'],
     dependencyAllowHosts: [],
   })

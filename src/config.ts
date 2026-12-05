@@ -4,7 +4,6 @@ import type { AgentDshConfig } from './delegation/dsh.js'
 import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import { parseDependencyAllowHosts } from './net/host-policy.js'
-import { assertModelBrokerSocketPath } from './net/model-broker.js'
 import { evaluateRuntimeMatrix, type RuntimeProviderId, type RuntimeToolMode } from './runtime/provider.js'
 
 export const SERVICE_VERSION = '0.5.1-agent.1'
@@ -62,8 +61,6 @@ export interface ServerConfig {
   runtimeInstallPaths: Partial<Record<RuntimeProviderId, string>>
   /** Opt-in flag to allow MCP ImageContent blocks from read(encoding="image"). Default false (TextContent + base64 only). */
   allowImageContent: boolean
-  /** Administrator-selected absolute Unix socket path. Empty disables the model tool. */
-  modelBrokerSocket: string
   /** Separate opt-in for the complete DSH agent, not the DSH tool bridge. */
   agentDsh?: AgentDshConfig
   /** Administrator-provisioned Linux subprocess service for ordinary full-access runtimes. */
@@ -107,7 +104,7 @@ export function assertSafeStartup(config: ServerConfig, platform: NodeJS.Platfor
   if (platform === 'win32' && (config.deploymentProfile !== 'development' || config.authMode === 'oauth21')) {
     if (!config.allowWindowsOAuth || config.deploymentProfile !== 'isolated' || config.authMode !== 'oauth21' ||
         config.execBackend !== 'local' || !config.allowUnsandboxedExec || !config.oauthClientRegistry ||
-        config.runtimeProvider !== 'native' || config.enabledRuntimeProviders.some(id => id !== 'native') || config.modelBrokerSocket) {
+        config.runtimeProvider !== 'native' || config.enabledRuntimeProviders.some(id => id !== 'native')) {
       throw new Error('Native Windows is an experimental development target unless opting in to the single-user native OAuth profile (ALLOW_WINDOWS_OAUTH=1); use WSL2 for sandbox isolation.')
     }
     const dirs = [config.dataDir, config.workspaceDir, config.oauthClientRegistry]
@@ -124,7 +121,6 @@ export function assertSafeStartup(config: ServerConfig, platform: NodeJS.Platfor
       ![config.workerIdentity.socketPath, config.workerIdentity.scratchDir].every(value => path.isAbsolute(value) && path.normalize(value) === value && value !== '/'))) {
     throw new Error('Independent full-access workers require non-root Linux, distinct identities, canonical paths, and isolated manual OAuth mode.')
   }
-  if (config.modelBrokerSocket) assertModelBrokerSocketPath(config.modelBrokerSocket)
   const containerBindAllowed = platform === 'linux' && parseBoolEnv('ALLOW_CONTAINER_BIND', false) &&
     (config.host === '0.0.0.0' || config.host === '::')
   if (!isLoopbackHost(config.host) && !containerBindAllowed) throw new Error('The service must listen on loopback.')
@@ -288,7 +284,6 @@ export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig 
       DSH_NODE_PATH: process.env.DSH_NODE_PATH?.trim() || undefined,
     },
     allowImageContent,
-    modelBrokerSocket: process.env.MODEL_BROKER_SOCKET ?? '',
     workerIdentity: process.env.RCM_WORKER_SOCKET ? {
       socketPath: process.env.RCM_WORKER_SOCKET,
       scratchDir: process.env.RCM_WORKER_SCRATCH ?? '',

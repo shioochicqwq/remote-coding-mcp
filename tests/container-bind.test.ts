@@ -45,7 +45,7 @@ test('a container-profile server requires the configured bearer for MCP', { skip
       host: '0.0.0.0', port: 0, publicBaseUrl: 'http://127.0.0.1:3101',
       dataDir: join(root, 'control'), workspaceDir: join(root, 'workspaces'),
       deploymentProfile: 'development', authMode: 'bearer', bearerToken: token,
-      runtimeProvider: 'native', enabledRuntimeProviders: ['native'], modelBrokerSocket: '',
+      runtimeProvider: 'native', enabledRuntimeProviders: ['native'],
     }))
     const rpc = (authorization?: string) => fetch(`http://127.0.0.1:${app!.port}/mcp`, {
       method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', ...(authorization ? { authorization } : {}) },

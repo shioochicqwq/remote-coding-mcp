@@ -107,7 +107,7 @@ test('real DSH in RCM sandbox via MCP: tool loop, reconnect, follow-up, permissi
     dataDir: path.join(root, 'state'), workspaceDir: path.join(root, 'workspaces'),
     deploymentProfile: 'isolated', execBackend: 'sandbox', allowUnsandboxedExec: false,
     authMode: 'oauth21', oauthClientRegistry: registry, oauthAdminPassword: '', allowedRepos: [repo],
-    githubToken: 'fixture-unused', githubApiBaseUrl: 'https://api.github.com', modelBrokerSocket: '',
+    githubToken: 'fixture-unused', githubApiBaseUrl: 'https://api.github.com',
     runtimeProvider: 'native', runtimeToolMode: 'compatible', enabledRuntimeProviders: ['native'], workspaceSharing: 'all',
     agentDsh: { runtimeDir: runtimeDir!, nodePath: nodePath!, modelKeyFile: liveKey ?? keyPath, messagesUrl: messagesUrl!, models: [model] },
   })

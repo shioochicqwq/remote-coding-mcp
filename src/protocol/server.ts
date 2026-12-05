@@ -7,13 +7,6 @@ import type { McpAuthorization } from '../auth/oauth.js'
 import type { WorkspaceFileOperation } from '../runtime/file-worker.js'
 import { runWorkspaceFileOperationResult, type WorkspaceFileResult } from '../runtime/sandbox-runner.js'
 import { GitHubClient } from '../github/client.js'
-import {
-  MODEL_BROKER_DEFAULT_OUTPUT_TOKENS,
-  MODEL_BROKER_MAX_OUTPUT_TOKENS,
-  MODEL_BROKER_MODELS,
-  MODEL_BROKER_PROMPT_MAX_LENGTH,
-  type ModelBrokerClient,
-} from '../net/model-broker.js'
 import { type ExecResult, JobManager } from '../runtime/job-manager.js'
 import {
   batchEditWorkspaceFile,
@@ -98,17 +91,6 @@ type ToolMeta = {
 
 type ToolHandler = (args: any, extra: { signal: AbortSignal }) => Promise<ReturnType<typeof textOk> | ReturnType<typeof fileResultOk> | ReturnType<typeof textErr>>
 
-const CALL_MODEL = 'call_model'
-const callModelInput = z.strictObject({
-  workspace_id: z.string().min(1).describe('ID of a workspace owned by the authenticated caller.'),
-  model: z.enum(MODEL_BROKER_MODELS).describe('Public model alias.'),
-  prompt: z.string().min(1).max(MODEL_BROKER_PROMPT_MAX_LENGTH)
-    .refine((prompt) => prompt.length <= MODEL_BROKER_PROMPT_MAX_LENGTH, `Prompt must not exceed ${MODEL_BROKER_PROMPT_MAX_LENGTH} UTF-16 units.`)
-    .describe(`Explicit text sent to the model (up to ${MODEL_BROKER_PROMPT_MAX_LENGTH} UTF-16 units). No workspace files are read or attached automatically.`),
-  max_output_tokens: z.number().int().min(1).max(MODEL_BROKER_MAX_OUTPUT_TOKENS).optional()
-    .describe(`Maximum tokens to generate (default ${MODEL_BROKER_DEFAULT_OUTPUT_TOKENS}).`),
-})
-
 function jsonSchemaPropertyToZod(schema: Record<string, unknown>, required: boolean): z.ZodTypeAny {
   const desc = typeof schema.description === 'string' ? schema.description : undefined
   let base: z.ZodTypeAny
@@ -161,7 +143,6 @@ export interface McpAppDeps {
   jobs: JobManager
   github: GitHubClient
   runtimes?: RuntimePool
-  modelBroker?: ModelBrokerClient
   agents?: AgentManager
   /** Active harness for this MCP endpoint or session; exposes only this harness's tool catalog. */
   activeProvider?: RuntimeProviderId
@@ -181,8 +162,8 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
   const activeProvider: RuntimeProviderId = deps.activeProvider ?? deps.config.runtimeProvider
   const activeExternal = activeProvider === 'native' ? undefined : deps.runtimes?.get(activeProvider)
   function addTool(name: string, meta: ToolMeta, handler: ToolHandler): void {
-    // Reserve this control-plane name even if an external harness advertises it.
-    if (name === CALL_MODEL || AGENT_TOOL_NAMES.has(name)) return
+    // Reserve the removed inference name and Agent control-plane names even if an external harness advertises it.
+    if (name === 'call_model' || AGENT_TOOL_NAMES.has(name)) return
     if (deps.config.deploymentProfile === 'preview' && name !== 'list_workspaces') return
     if (!access.canWrite && !meta.annotations.readOnlyHint) return
     ;(server.registerTool as Function)(name, meta, handler)
@@ -209,38 +190,10 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
     return (await fileOperationResult(workspaceId, input)).text
   }
 
-  const broker = deps.modelBroker
   const principal = access.principal
   if (deps.agents && principal && deps.config.authMode === 'oauth21' && deps.config.deploymentProfile === 'isolated') {
     registerAgentTools(server, deps.agents, principal, access.canWrite)
   }
-  if (broker && deps.config.authMode === 'oauth21' && deps.config.deploymentProfile !== 'preview' && access.canWrite && principal) {
-    const handler: ToolHandler = async (args: z.infer<typeof callModelInput>, { signal }) => {
-      try {
-        const ws = await deps.workspaces.requireWorkspace(args.workspace_id, principal)
-        // Model credentials stay tied to the workspace owner even when the checkout is shared.
-        if (ws.principal !== principal) throw new Error('Workspace owner mismatch.')
-      } catch {
-        return textErr('Workspace not found or not accessible.')
-      }
-      try {
-        return textOk(await broker.generate({
-          model: args.model,
-          prompt: args.prompt,
-          max_output_tokens: args.max_output_tokens ?? MODEL_BROKER_DEFAULT_OUTPUT_TOKENS,
-        }, signal))
-      } catch (err) {
-        return textErr(err)
-      }
-    }
-    ;(server.registerTool as Function)(CALL_MODEL, {
-      title: 'Call Model',
-      description: 'Generate text with an approved model for an owned workspace using only the supplied prompt. The prompt leaves the workspace; do not send secrets.',
-      inputSchema: callModelInput,
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
-    } satisfies ToolMeta, handler)
-  }
-
   // ── 1. Workspace Management ──────────────────────────────────────────────
 
   addTool(
