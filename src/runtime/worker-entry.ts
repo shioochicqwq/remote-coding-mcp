@@ -104,7 +104,8 @@ function servePeer(socket: Socket, roots: readonly string[]): { stop(): void; do
           })
           child = launched
           state = 'running'
-          jobTimer = setTimeout(fail, WORKER_JOB_TIMEOUT_MS)
+          // The control service owns cancellation/deadlines for delegated Agent turns.
+          if (request.lifetime !== 'managed') jobTimer = setTimeout(fail, WORKER_JOB_TIMEOUT_MS)
           childClosed = new Promise(resolve => launched.once('close', (code, signal) => {
             terminal(cancelled ? exitStatus(null, 'SIGTERM') : exitStatus(code, signal))
             resolve()
@@ -253,7 +254,7 @@ async function shimMain(): Promise<number> {
   delete process.env[WORKER_LAUNCH_ENV]
   delete process.env[WORKER_SOCKET_ENV]
   if (!launch || !endpoint) throw new Error()
-  decodeWorkerLaunch(launch)
+  const request = decodeWorkerLaunch(launch)
   assertWorkerSocket(endpoint)
   const socket = createConnection(endpoint)
   let cancellation: NodeJS.Signals | undefined
@@ -337,7 +338,8 @@ async function shimMain(): Promise<number> {
     if (cancellation) send(socket, WorkerFrame.Cancel)
   })
   const startup = setTimeout(destroy, WORKER_HEADER_TIMEOUT_MS + TERMINAL_GRACE_MS)
-  const lifetime = setTimeout(destroy, WORKER_JOB_TIMEOUT_MS + WORKER_HEADER_TIMEOUT_MS + TERMINAL_GRACE_MS)
+  const lifetime = request.lifetime === 'managed' ? undefined :
+    setTimeout(destroy, WORKER_JOB_TIMEOUT_MS + WORKER_HEADER_TIMEOUT_MS + TERMINAL_GRACE_MS)
   try {
     for await (const { type, payload } of readWorkerFrames(socket)) {
       if (exit !== undefined) throw new Error()

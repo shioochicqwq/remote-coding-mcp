@@ -6,7 +6,7 @@ const prompt = z.string().min(1).max(32768).describe('Complete coding instructio
 const taskId = z.string().regex(/^agent_task_[a-f0-9]{24}$/).describe('RCM task ID from agent_submit or agent_message.')
 const sessionId = z.string().regex(/^agent_session_[a-f0-9]{24}$/).describe('RCM conversation ID, not the harness-native session ID.')
 const workspaceId = z.string().regex(/^ws_[a-f0-9]{24}$/).describe('RCM workspace ID owned by this OAuth client.')
-const timeout = z.number().int().min(1000).max(3600000).optional().describe('Total time budget in milliseconds, including queue time. See agent_capabilities for this host’s limit.')
+const timeout = z.number().int().positive().optional().describe('Execution time budget in milliseconds, excluding queue and workspace lease waits. Omit for no task deadline.')
 const requestId = z.string().min(1).max(128).optional().describe('Reuse this request ID for retries of the same submission and arguments.')
 export const AGENT_TOOL_NAMES = new Set(['agent_submit', 'agent_status', 'agent_message', 'agent_cancel', 'agent_list', 'agent_capabilities'])
 
@@ -22,7 +22,7 @@ export function registerAgentTools(server: McpServer, manager: AgentManager, pri
   }
   register('agent_capabilities', 'Agent Capabilities', 'List the configured coding Agent harness, allowed models, session support and limits. Not a model health probe.', z.strictObject({}), true,
     () => ({ ...manager.capabilities(), resume_after_turn: true, live_message_injection: false, cancel: true, interactive_approval: false,
-      approval_policy: 'escalation_denied', isolation: 'rcm_linux_bubblewrap', unavailable_harnesses: ['codex', 'pi', 'antigravity'] }))
+      approval_policy: 'escalation_denied', unavailable_harnesses: ['codex', 'pi', 'antigravity'] }))
   register('agent_submit', 'Submit Agent Task', 'Start a full local Agent turn in an owned workspace and get a durable task ID. Use agent_status to poll, then independently review changes. The task continues after MCP disconnect.', z.strictObject({
     workspace_id: workspaceId, prompt, harness: z.enum(['auto', 'dsh', 'codex', 'pi']).optional(), model: z.string().min(1).max(96).optional(), session_id: sessionId.optional(),
     timeout_ms: timeout, client_request_id: requestId,

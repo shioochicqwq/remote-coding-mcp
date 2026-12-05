@@ -198,7 +198,7 @@ export async function startRemoteCodingServer(config: ServerConfig, options: {
             runtime_provider: config.runtimeProvider,
             runtime_tool_mode: config.runtimeToolMode,
             enabled_runtime_providers: runtimes.enabledProviderIds(),
-            ...(agents ? { agent_delegation: { harness: 'dsh', isolation: 'sandbox' } } : {}),
+            ...(agents ? { agent_delegation: { harness: 'dsh', isolation: config.execBackend === 'sandbox' ? 'sandbox' : 'full-access' } } : {}),
             ...(config.workerIdentity ? { full_access_worker_identity: 'separate' } : {}),
             allow_image_content: config.allowImageContent,
             interrupted_recovered_on_boot: interruptedCount,

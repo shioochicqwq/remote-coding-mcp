@@ -56,3 +56,41 @@ test('Agent model relay exposes one fixed Messages endpoint with bounded credent
     await new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections() })
   }
 })
+
+
+test('Full Access relay requires a short-lived loopback token and never forwards it', async () => {
+  const upstreamKey = 'synthetic-provider-key'
+  const seen: (string | undefined)[] = []
+  const upstream = http.createServer((req, res) => {
+    seen.push(req.headers['x-api-key'] as string | undefined)
+    req.resume()
+    res.writeHead(200, { 'Content-Type': 'application/json' }).end('{}')
+  })
+  await new Promise<void>(resolve => upstream.listen(0, '127.0.0.1', resolve))
+  const address = upstream.address()
+  assert.ok(address && typeof address !== 'string')
+  const controller = new AbortController()
+  const relay = await startAgentModelRelay({ url: new URL(`http://127.0.0.1:${address.port}/v1/messages`), key: upstreamKey,
+    model: 'fixture', signal: controller.signal, transport: 'loopback' })
+  try {
+    assert.ok(relay.loopback)
+    assert.equal(new URL(relay.loopback.baseUrl).hostname, '127.0.0.1')
+    const request = (key?: string) => fetch(`${relay.loopback!.baseUrl}/v1/messages`, { method: 'POST',
+      headers: key ? { 'x-api-key': key } : {}, body: JSON.stringify({ model: 'fixture', messages: [], max_tokens: 10 }),
+      signal: AbortSignal.timeout(5000) })
+    for (const key of [undefined, upstreamKey, '0'.repeat(64)]) {
+      const resp = await request(key)
+      assert.equal(resp.status, 401)
+      await resp.body?.cancel()
+    }
+    assert.deepEqual(seen, [])
+    const response = await request(relay.loopback.token)
+    assert.equal(response.status, 200)
+    await response.body?.cancel()
+    assert.deepEqual(seen, [upstreamKey])
+  } finally {
+    controller.abort()
+    await relay.close()
+    await new Promise<void>(resolve => { upstream.close(() => resolve()); upstream.closeAllConnections() })
+  }
+})

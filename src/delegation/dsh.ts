@@ -1,10 +1,12 @@
-import { spawn } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
+import { promisify } from 'node:util'
 import { accessSync, closeSync, constants, realpathSync, statSync, readFileSync } from 'node:fs'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import type { ServerConfig } from '../config.js'
 import { BWRAP, SANDBOX_NODE, buildSandboxLaunch, pinWorkspaceCheckout } from '../runtime/sandbox.js'
+import { launchIdentity } from '../runtime/worker-launch.js'
 import type { WorkspaceManager } from '../workspace/manager.js'
 import type { WorkspaceRecord } from '../workspace/store.js'
 import type { AgentAdapter, AgentEvent, AgentWorkspaceSnapshot } from './manager.js'
@@ -48,10 +50,11 @@ export class DshEvents {
   private invalid = false
   private readonly shellCalls = new Map<string, { name: string; command?: string }>()
 
-  constructor(private readonly expected?: string, private readonly modelKey?: string) {}
+  constructor(private readonly expected?: string, private readonly modelKey?: string, private readonly relayToken?: string) {}
 
   private sanitize(value: string, limit: number): string {
-    return safeText(this.modelKey ? value.split(this.modelKey).join('[redacted]') : value, limit)
+    for (const secret of [this.modelKey, this.relayToken]) if (secret) value = value.split(secret).join('[redacted]')
+    return safeText(value, limit)
   }
 
   event(raw: string): AgentEvent | undefined {
@@ -114,11 +117,9 @@ export class DshEvents {
   }
 }
 
-function policy(model: string): string {
-  // The outer RCM bubblewrap jail is the enforcement boundary. Running DSH's
-  // nested sandbox would require new user namespaces, which RCM prohibits.
-  // Disable alternate agent loops, external tools, promptable escalation and
-  // optional background jobs. This overlay is mounted read-only and regenerated.
+function policy(model: string, mode: string): string {
+  // No nested DSH sandbox: use RCM's bubblewrap or the separate Full Access UID.
+  // Disable alternate agent loops, external tools, escalation and background jobs.
   const disabled = [
     'plugin-manager', 'session-title-llm', 'session-telemetry-otel', 'llm-pi-ai',
     'tool-web', 'web-search-deepseek', 'web-fetch-http', 'web-deepseek-api', 'mcp-resources',
@@ -130,11 +131,11 @@ function policy(model: string): string {
     { id: 'agent-default-model', config: { provider: 'deepseek-official', model } },
     { id: 'llm-deepseek', config: { models: [{ id: model }], maxTokens: 8192 } },
     { id: 'tool-bash', config: { enableRunInBackground: false, promoteOnTimeout: false } },
-    { id: 'permission', config: { defaultPreset: 'rcm-jail', presets: { 'rcm-jail': { sandbox: 'danger-full-access', approval: 'never' } } } },
+    { id: 'permission', config: { defaultPreset: mode, presets: { [mode]: { sandbox: 'danger-full-access', approval: 'never' } } } },
   ])
 }
 
-function cleanLaunch(config: AgentDshConfig) {
+function cleanLaunch(config: AgentDshConfig, sandbox: boolean) {
   if (![config.runtimeDir, config.nodePath, config.modelKeyFile].every(value => path.isAbsolute(value))) throw new Error('Agent DSH paths must be absolute.')
   const runtime = realpathSync(config.runtimeDir)
   const node = realpathSync(config.nodePath)
@@ -143,7 +144,7 @@ function cleanLaunch(config: AgentDshConfig) {
   const manifest = JSON.parse(readFileSync(path.join(runtime, DSH_MANIFEST), 'utf8'))
   if (manifest.name !== '@deepseek-ai/dsh' || manifest.version !== '0.2.3-alpha.2') throw new Error('Unsupported DSH launcher version; use the reviewed 0.2.3-alpha.2 distribution.')
   accessSync(node, constants.X_OK)
-  accessSync(BWRAP, constants.X_OK)
+  if (sandbox) accessSync(BWRAP, constants.X_OK)
   return { runtime, node }
 }
 
@@ -169,9 +170,9 @@ async function snapshot(workspaces: WorkspaceManager, workspace: WorkspaceRecord
   }
 }
 
-async function runProcess(launch: ReturnType<typeof buildSandboxLaunch>, prompt: string, signal: AbortSignal, observe: (line: string) => Promise<void>, pinned?: number) {
+async function runProcess(launch: ReturnType<typeof buildSandboxLaunch> & { cwd?: string }, prompt: string, signal: AbortSignal, observe: (line: string) => Promise<void>, pinned?: number) {
   signal.throwIfAborted()
-  const child = spawn(launch.file, launch.args, { cwd: '/', env: launch.env, stdio: ['pipe', 'pipe', 'pipe', ...(pinned === undefined ? [] : [pinned])] })
+  const child = spawn(launch.file, launch.args, { cwd: launch.cwd ?? '/', env: launch.env, stdio: ['pipe', 'pipe', 'pipe', ...(pinned === undefined ? [] : [pinned])] })
   if (!child.stdin || !child.stdout || !child.stderr) throw new Error('Could not open DSH worker pipes.')
   let timer: NodeJS.Timeout | undefined
   let closed = false
@@ -226,7 +227,10 @@ export async function createDshAgentAdapter(config: ServerConfig, workspaces: Wo
   }
   if (dsh.models.length === 0 || dsh.models.length > 8 || dsh.models.some(model => !MODEL_ID.test(model))) throw new Error('Provide one to eight approved DSH model IDs.')
   const models = [...new Set(dsh.models)]
-  const { runtime, node } = cleanLaunch(dsh)
+  const sandbox = config.execBackend === 'sandbox'
+  const worker = sandbox ? undefined : config.workerIdentity!
+  const mode = sandbox ? 'rcm-jail' : 'rcm-full-access'
+  const { runtime, node } = cleanLaunch(dsh, sandbox)
   const roots = [realpathSync(config.workspaceDir), realpathSync(config.dataDir)]
   const within = (root: string, candidate: string) => root === candidate || candidate.startsWith(root + path.sep)
   if (roots.some(root => within(runtime, root) || within(root, runtime) || within(root, node))) {
@@ -239,37 +243,84 @@ export async function createDshAgentAdapter(config: ServerConfig, workspaces: Wo
   }
   const url = validateMessagesUrl(dsh.messagesUrl)
   await readModelKey(keyPath) // Startup validation only; reread for rotation per turn.
+  if (worker) {
+    // A legacy daemon rejects the managed lifetime field; fail startup rather
+    // than silently imposing its fixed job timeout or using the control UID.
+    const probe = launchIdentity(worker, '/bin/bash', ['--noprofile', '--norc', '-ec', `
+      test "$(id -u)" = "$1"
+      test -x "$2" && test -r "$3"
+      for protected in "$2" "\${3%/*}" "$3" "$4"; do test ! -w "$protected"; done
+      test ! -r "$5" && test ! -x "$6"
+      test -z "$7" || test ! -x "$7"
+      printf ready
+    `, 'rcm-dsh-probe', `${worker.uid}`, node, path.join(runtime, DSH_ENTRY), runtime, keyPath,
+    config.oauthClientRegistry, process.env.CREDENTIALS_DIRECTORY ?? ''], {
+      cwd: worker.scratchDir, env: { PATH: '/usr/bin:/bin' }, lifetime: 'managed',
+    })
+    try {
+      const { stdout } = await promisify(execFile)(probe.file, probe.args, { cwd: probe.cwd, env: probe.env, timeout: 8000, maxBuffer: 4096 })
+      if (stdout !== 'ready') throw new Error()
+    } catch { throw new Error('Full Access Agent worker probe failed. Check the matching daemon (managed lifetime), read-only runtime and credential isolation.') }
+  }
   return {
-    id: 'dsh', models, defaultModel: models[0]!,
+    id: 'dsh', models, defaultModel: models[0]!, isolation: sandbox ? 'rcm_linux_bubblewrap' : 'rcm_full_access_worker',
     snapshot: workspace => snapshot(workspaces, workspace),
     async run(input) {
       if (!models.includes(input.model) || (input.nativeSessionId && !NATIVE_SESSION.test(input.nativeSessionId))) throw new Error('Invalid DSH turn configuration.')
-      const policyDir = await fs.mkdtemp(path.join(os.tmpdir(), 'rcm-agent-policy-'))
+      const runPolicy = policy(input.model, mode)
+      const key = await readModelKey(keyPath)
+      const relay = await startAgentModelRelay({ url, key, model: input.model, signal: input.signal, transport: worker ? 'loopback' : undefined })
+      const events = new DshEvents(input.nativeSessionId, key, relay.loopback?.token)
+      const observe = async (line: string) => {
+        const event = events.event(line)
+        if (event) await input.emit(event)
+      }
+      const args = ['--json', '--permission-mode', mode, '--approval-policy', 'never',
+        ...(input.nativeSessionId ? ['--session-id', input.nativeSessionId] : []), '-']
+      let result: Awaited<ReturnType<typeof runProcess>>
       try {
-        const policyFile = path.join(policyDir, 'dsh.json')
-        await fs.writeFile(policyFile, policy(input.model), { flag: 'wx', mode: 0o600 })
-        const key = await readModelKey(keyPath)
-        const relay = await startAgentModelRelay({ url, key, model: input.model, signal: input.signal })
-        try {
-          const args = [
-            `/runtime/dsh/${DSH_ENTRY}`, '--profile', 'headless', '--patch', '/runtime/dsh-policy.yml', '--json',
-            '--permission-mode', 'rcm-jail', '--approval-policy', 'never',
-            ...(input.nativeSessionId ? ['--session-id', input.nativeSessionId] : []), '-',
-          ]
-          const pinned = pinWorkspaceCheckout(config.workspaceDir, input.workspace.checkoutDir)
+        if (worker) {
+          if (!relay.loopback) throw new Error('Full Access model relay did not bind loopback.')
+          // Only the worker accesses this state; the control process must not
+          // read mutable worker paths or trust logs as control-plane metadata.
+          const session = path.basename(input.sessionDirectory)
+          if (!/^agent_session_[a-f0-9]{24}$/.test(session)) throw new Error('Invalid Agent session directory.')
+          const home = path.join(worker.scratchDir, 'agent-dsh', session)
+          const launch = launchIdentity(worker, '/bin/bash', ['--noprofile', '--norc', '-ec', `
+            umask 077
+            mkdir -p -- "$DSH_HOME"
+            overlay=$(mktemp -- "$DSH_HOME/.overlay.XXXXXXXX")
+            trap 'unlink -- "$overlay"' EXIT
+            printf '%s' "$RCM_DSH_OVERLAY" > "$overlay"
+            unset RCM_DSH_OVERLAY
+            node=$1 entry=$2; shift 2
+            "$node" "$entry" --profile headless --patch "$overlay" "$@"
+          `, 'rcm-dsh-worker', node, path.join(runtime, DSH_ENTRY), ...args], {
+            cwd: input.workspace.checkoutDir, lifetime: 'managed', env: {
+              PATH: `${path.dirname(node)}:/usr/local/bin:/usr/bin:/bin`, LANG: 'C.UTF-8', HOME: input.workspace.checkoutDir,
+              DSH_HOME: home, DSH_TELEMETRY_DISABLED: '1', GIT_TERMINAL_PROMPT: '0',
+              RCM_DSH_OVERLAY: runPolicy, DEEPSEEK_API_KEY: relay.loopback.token, DEEPSEEK_BASE_URL: relay.loopback.baseUrl,
+            },
+          })
+          result = await runProcess(launch, INSTRUCTION + input.prompt, input.signal, observe)
+        } else {
+          if (!relay.socketPath) throw new Error('Sandbox model relay socket was not created.')
+          const policyDir = await fs.mkdtemp(path.join(os.tmpdir(), 'rcm-agent-policy-'))
           try {
-            const launch = buildSandboxLaunch({ workspaceDir: input.workspace.checkoutDir, workspaceFd: 3, command: SANDBOX_NODE, args,
-              nodeExecutable: node, egressSocket: relay.socketPath,
-              dsh: { runtimeDir: runtime, sessionDir: input.sessionDirectory, policyFile } })
-            const events = new DshEvents(input.nativeSessionId, key)
-            const result = await runProcess(launch, INSTRUCTION + input.prompt, input.signal, async line => {
-              const event = events.event(line)
-              if (event) await input.emit(event)
-            }, pinned)
-            return { ...events.outcome(result.code, result.processSignal, relay.failure()), ...(result.failure ? { failure: result.failure } : {}) }
-          } finally { closeSync(pinned) }
-        } finally { await relay.close() }
-      } finally { await fs.rm(policyDir, { recursive: true, force: true }) }
+            const policyFile = path.join(policyDir, 'dsh.json')
+            await fs.writeFile(policyFile, runPolicy, { flag: 'wx', mode: 0o600 })
+            const pinned = pinWorkspaceCheckout(config.workspaceDir, input.workspace.checkoutDir)
+            try {
+              const launch = buildSandboxLaunch({ workspaceDir: input.workspace.checkoutDir, workspaceFd: 3, command: SANDBOX_NODE,
+                args: [`/runtime/dsh/${DSH_ENTRY}`, '--profile', 'headless', '--patch', '/runtime/dsh-policy.yml', ...args],
+                nodeExecutable: node, egressSocket: relay.socketPath,
+                dsh: { runtimeDir: runtime, sessionDir: input.sessionDirectory, policyFile } })
+              result = await runProcess(launch, INSTRUCTION + input.prompt, input.signal, observe, pinned)
+            } finally { closeSync(pinned) }
+          } finally { await fs.rm(policyDir, { recursive: true, force: true }) }
+        }
+      } finally { await relay.close() }
+      return { ...events.outcome(result.code, result.processSignal, relay.failure()), ...(result.failure ? { failure: result.failure } : undefined) }
     },
   }
 }

@@ -17,12 +17,15 @@ const liveUrl = process.env.RCM_TEST_AGENT_DSH_MODEL_URL
 const liveKey = process.env.RCM_TEST_AGENT_DSH_MODEL_KEY_FILE
 const model = process.env.RCM_TEST_AGENT_DSH_MODEL ?? 'deepseek-flash'
 const fixtureKey = 'fixture-harness-upstream-key'
+const fullRoot = process.env.RCM_TEST_AGENT_FULL_ACCESS_ROOT
+const workerUid = Number(process.env.RCM_TEST_AGENT_FULL_ACCESS_UID ?? 65534)
 
 // A deterministic Messages endpoint, not a substitute for a real model acceptance.
 function scriptedModel() {
   let calls = 0
   let resumeHistory = false
   let holdReached = false
+  let boundaryObserved = false
   const server = http.createServer(async (req, res) => {
     const chunks: Buffer[] = []
     for await (const chunk of req) chunks.push(chunk as Buffer)
@@ -33,6 +36,8 @@ function scriptedModel() {
     assert.ok(body.tools.some((tool: { name: string }) => tool.name === 'bash'))
     assert.equal(body.tools.some((tool: { name: string }) => /subagent|workflow/i.test(tool.name)), false)
     const messages = JSON.stringify(body.messages)
+    if (body.messages.at(-1)?.content?.some?.((part: { type?: string; content?: unknown }) => part.type === 'tool_result' &&
+      JSON.stringify(part.content).includes('rcm-fixture-boundary-ok'))) boundaryObserved = true
     if (messages.includes('RCM_FAIL')) {
       res.writeHead(400, { 'Content-Type': 'application/json' }).end(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: 'synthetic upstream failure' } }))
       return
@@ -51,7 +56,9 @@ function scriptedModel() {
       : readDone ? makeTool(turnTwo
         ? `printf 'revised\\n' > note.txt; grep -qx revised note.txt && echo check-revised-ok`
         : `printf 'initial\\n' > note.txt; grep -qx initial note.txt && echo check-initial-ok`)
-        : makeTool('test ! -e /etc/hostname && cat note.txt')
+        : makeTool(fullRoot
+          ? `test -r /etc/hostname && test "$(id -u)" = ${workerUid} && test ! -r '${fullRoot}/private/model.key' && : > /dev/tcp/127.0.0.1/${(server.address() as { port: number }).port} && printf 'rcm-fixture-boundary-ok\\n' && cat note.txt`
+          : `test ! -e /etc/hostname && ! ( : > /dev/tcp/127.0.0.1/${(server.address() as { port: number }).port} ) 2>/dev/null && printf 'rcm-fixture-boundary-ok\\n' && cat note.txt`)
     const reason = block.type === 'tool_use' ? 'tool_use' : 'end_turn'
     const id = `msg_${calls}`
     if (!body.stream) {
@@ -68,10 +75,10 @@ function scriptedModel() {
     send('message_stop')
     res.end()
   })
-  return { server, history: () => resumeHistory, held: () => holdReached }
+  return { server, history: () => resumeHistory, held: () => holdReached, checkedBoundary: () => boundaryObserved }
 }
 
-test('real DSH in RCM sandbox via MCP: tool loop, reconnect, follow-up, permissions and cancellation', {
+test(`real DSH in RCM ${fullRoot ? 'Full Access worker' : 'sandbox'} via MCP: tool loop, reconnect, follow-up, permissions and cancellation`, {
   skip: !runtimeDir || !nodePath || process.platform !== 'linux', timeout: 400_000,
 }, async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'rcm-agent-dsh-test-'))
@@ -79,7 +86,8 @@ test('real DSH in RCM sandbox via MCP: tool loop, reconnect, follow-up, permissi
   const registry = path.join(root, 'clients')
   const seed = path.join(root, 'seed')
   const bare = path.join(root, 'remote.git')
-  const keyPath = path.join(root, 'model.key')
+  if (fullRoot) assert.match(fullRoot, /^\/var\/tmp\/rcm-agent-worker-[a-zA-Z0-9]+$/)
+  const keyPath = fullRoot ? path.join(fullRoot, 'private', 'model.key') : path.join(root, 'model.key')
   const fixture = liveUrl ? undefined : scriptedModel()
   let app: RunningServer | undefined
   t.after(async () => {
@@ -104,8 +112,10 @@ test('real DSH in RCM sandbox via MCP: tool loop, reconnect, follow-up, permissi
     messagesUrl = `http://127.0.0.1:${address.port}/v1/messages`
   }
   const config = loadConfig({ host: '127.0.0.1', port: 0, publicBaseUrl: 'http://127.0.0.1',
-    dataDir: path.join(root, 'state'), workspaceDir: path.join(root, 'workspaces'),
-    deploymentProfile: 'isolated', execBackend: 'sandbox', allowUnsandboxedExec: false,
+    dataDir: fullRoot ? path.join(fullRoot, 'control') : path.join(root, 'state'), workspaceDir: path.join(fullRoot ?? root, 'workspaces'),
+    deploymentProfile: 'isolated', execBackend: fullRoot ? 'local' : 'sandbox', allowUnsandboxedExec: Boolean(fullRoot),
+    workerIdentity: fullRoot ? { socketPath: path.join(fullRoot, 'socket', 'worker.sock'), workspaceDir: path.join(fullRoot, 'workspaces'),
+      scratchDir: path.join(fullRoot, 'scratch'), uid: workerUid } : undefined,
     authMode: 'oauth21', oauthClientRegistry: registry, oauthAdminPassword: '', allowedRepos: [repo],
     githubToken: 'fixture-unused', githubApiBaseUrl: 'https://api.github.com',
     runtimeProvider: 'native', runtimeToolMode: 'compatible', enabledRuntimeProviders: ['native'], workspaceSharing: 'all',
@@ -148,7 +158,11 @@ test('real DSH in RCM sandbox via MCP: tool loop, reconnect, follow-up, permissi
   const owner = await register('owner')
   let call = await connect(owner)
   const other = await connect(await register('other'))
-  assert.equal((await call('agent_capabilities')).harnesses[0].id, 'dsh')
+  const caps = await call('agent_capabilities')
+  assert.equal(caps.harnesses[0].id, 'dsh')
+  assert.equal(caps.isolation, fullRoot ? 'rcm_full_access_worker' : 'rcm_linux_bubblewrap')
+  assert.equal(caps.limits.default_timeout_ms, null)
+  assert.equal(caps.limits.max_timeout_ms, null)
   const { workspace_id } = await call('open_workspace', { repository: repo, task: 'DSH turn fixture' })
   const prompt = 'RCM_INITIAL: Read note.txt with bash, replace its content with exactly initial followed by a newline, and verify with grep -qx initial note.txt. Report the result. No other changes.'
   assert.ok((await other('agent_submit', { workspace_id, prompt }, true)).isError)
@@ -191,6 +205,7 @@ test('real DSH in RCM sandbox via MCP: tool loop, reconnect, follow-up, permissi
   assert.match(await call('read', { workspace_id, file_path: 'note.txt' }), /1\|revised/)
   assert.match(await call('exec', { workspace_id, command: 'grep -qx revised note.txt', sync_wait_ms: 1000 }), /exit_code: 0/)
   if (fixture) {
+    assert.ok(fixture.checkedBoundary(), 'the DSH bash tool observed the expected execution boundary')
     assert.ok(fixture.history(), 'native DSH supplied the first turn on resume')
     const abnormal = await call('agent_submit', { workspace_id, prompt: 'RCM_FAIL', timeout_ms: 30000 })
     const failed = await poll(abnormal.task_id, 'failed')

@@ -40,7 +40,7 @@ for (const route of ['/mcp', '/mcp/pi', '/mcp/codex', '/mcp/dsh']) {
   assert.ok(result.tools.some(tool => tool.name === 'agent_submit'), `${route} includes delegation`)
 }
 const caps = JSON.parse(await tool('agent_capabilities'))
-assert.equal(caps.isolation, 'rcm_linux_bubblewrap')
+assert.equal(caps.isolation, 'rcm_full_access_worker')
 assert.equal(caps.harnesses[0]?.id, 'dsh')
 console.log('OAuth and all four runtime tool catalogs passed')
 if (workspaceId) {
@@ -75,5 +75,5 @@ if (workspaceId) {
   }
   const checked = await tool('exec', { workspace_id: workspaceId, sync_wait_ms: 2500, command: 'grep -qx worker-coexist-verified note.txt' })
   assert.match(checked, /exit_code: 0/)
-  console.log('Separate ordinary exec UID, denied credential paths, sandboxed DSH and independent verification passed')
+  console.log('Separate ordinary exec UID, denied credential paths, Full Access DSH and independent verification passed')
 }
