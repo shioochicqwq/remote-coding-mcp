@@ -301,6 +301,7 @@ export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig 
       messagesUrl: process.env.AGENT_DSH_MESSAGES_URL ?? 'https://api.deepseek.com/anthropic/v1/messages',
       modelKeyFile: process.env.AGENT_DSH_MODEL_KEY_FILE ?? (credentials ? path.join(credentials, 'agent-model-key') : ''),
       models: (process.env.AGENT_DSH_MODELS ?? 'deepseek-flash').split(',').map(model => model.trim()).filter(Boolean),
+      importRoot: process.env.AGENT_DSH_IMPORT_ROOT?.trim() || undefined,
     } : undefined,
     workspaceSharing: (process.env.WORKSPACE_SHARING ?? '').trim().toLowerCase() === 'explicit' ? 'explicit' : 'all',
     ...overrides,

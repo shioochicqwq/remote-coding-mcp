@@ -190,3 +190,8 @@
 
 - Linux 的 `local` 后端可把 Native 命令和外部工具运行时移入单独 Unix 身份，保留普通作业网络和工作区路径。启动先验证私有控制目录、身份及工作区映射；委派仍强制 bubblewrap，工作区写租约不变。
 - 在共存模式，控制侧原生文件操作和 checkout Git 通过 bubblewrap，并使用已打开的 checkout 描述符固定挂载目标。模型密钥、OAuth、任务与原生会话不进入普通作业的挂载视图。
+
+## 2026-12-04 — 旧 DSH 会话导入
+
+- 新增 `agent_sessions` / `agent_adopt`：从只读导入根列出本机旧 DSH 会话，过滤子会话、空白会话和临时测试会话；经显式同意后复制为新 RCM 会话，并把副本的 cwd 重写到沙箱 `/workspace`。
+- DSH headless 会拒绝带 agent preset 的会话；导入时去掉 preset 字段与对应事件，源日志只读。该能力是尽力迁移，不是上游支持的会话升级。

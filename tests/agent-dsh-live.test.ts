@@ -47,7 +47,8 @@ function scriptedModel() {
     const toolDone = messages.includes(turnTwo ? 'check-revised-ok' : 'check-initial-ok')
     const readDone = messages.includes(turnTwo ? 'initial' : 'original') && body.messages.at(-1)?.content?.some?.((part: { type?: string; content?: unknown }) => part.type === 'tool_result')
     const makeTool = (command: string) => ({ type: 'tool_use' as const, id: `toolu_${++calls}`, name: 'bash', input: { description: 'Check and update fixture file', command, timeoutMs: 3000 } })
-    const block = toolDone ? { type: 'text' as const, text: `Changed note.txt and verified with grep. ${turnTwo ? 'Revision' : 'Initial'} complete.` }
+    const historyContinued = messages.includes('RCM_INITIAL')
+    const block = toolDone ? { type: 'text' as const, text: `Changed note.txt and verified with grep. ${turnTwo ? 'Revision' : 'Initial'} complete. History: ${historyContinued ? 'session-history-continued' : 'fresh'}.` }
       : readDone ? makeTool(turnTwo
         ? `printf 'revised\\n' > note.txt; grep -qx revised note.txt && echo check-revised-ok`
         : `printf 'initial\\n' > note.txt; grep -qx initial note.txt && echo check-initial-ok`)
@@ -80,6 +81,8 @@ test('real DSH in RCM sandbox via MCP: tool loop, reconnect, follow-up, permissi
   const seed = path.join(root, 'seed')
   const bare = path.join(root, 'remote.git')
   const keyPath = path.join(root, 'model.key')
+  const importRoot = path.join(root, 'dsh-import')
+  await fs.mkdir(importRoot, { recursive: true })
   const fixture = liveUrl ? undefined : scriptedModel()
   let app: RunningServer | undefined
   t.after(async () => {
@@ -109,7 +112,7 @@ test('real DSH in RCM sandbox via MCP: tool loop, reconnect, follow-up, permissi
     authMode: 'oauth21', oauthClientRegistry: registry, oauthAdminPassword: '', allowedRepos: [repo],
     githubToken: 'fixture-unused', githubApiBaseUrl: 'https://api.github.com', modelBrokerSocket: '',
     runtimeProvider: 'native', runtimeToolMode: 'compatible', enabledRuntimeProviders: ['native'], workspaceSharing: 'all',
-    agentDsh: { runtimeDir: runtimeDir!, nodePath: nodePath!, modelKeyFile: liveKey ?? keyPath, messagesUrl: messagesUrl!, models: [model] },
+    agentDsh: { runtimeDir: runtimeDir!, nodePath: nodePath!, modelKeyFile: liveKey ?? keyPath, messagesUrl: messagesUrl!, models: [model], importRoot },
   })
   const boot = () => startRemoteCodingServer(config, { testLocalRemotes: new Map([[repo, bare]]) })
   app = await boot()
@@ -192,6 +195,25 @@ test('real DSH in RCM sandbox via MCP: tool loop, reconnect, follow-up, permissi
   assert.match(await call('exec', { workspace_id, command: 'grep -qx revised note.txt', sync_wait_ms: 1000 }), /exit_code: 0/)
   if (fixture) {
     assert.ok(fixture.history(), 'native DSH supplied the first turn on resume')
+    // Copy the real DSH session into an import root, then adopt it through MCP.
+    const sessionsRoot = path.join(config.dataDir, 'agent-delegation', 'sessions', revision.session_id)
+    const projects = await fs.readdir(sessionsRoot)
+    const project = projects.find(name => name.startsWith('--workspace'))
+    assert.ok(project, 'imported session directory exists')
+    const nativeId = (await fs.readdir(path.join(sessionsRoot, project!)))[0]
+    assert.ok(nativeId)
+    const destination = path.join(importRoot, project!, nativeId!)
+    await fs.mkdir(destination, { recursive: true })
+    await fs.copyFile(path.join(sessionsRoot, project!, nativeId!, 'session.v4.jsonl.zstd'), path.join(destination, 'session.v4.jsonl.zstd'))
+    const listed = await call('agent_sessions')
+    assert.ok(listed.sessions.some((item: { native_session_id: string }) => item.native_session_id === nativeId), 'advertised session is listed')
+    assert.ok((await call('agent_adopt', { workspace_id, native_session_id: nativeId, prompt: 'RCM_REVISION: continue', model }, true)).isError, 'adoption needs explicit consent')
+    const adopted = await call('agent_adopt', { workspace_id, native_session_id: nativeId, prompt: 'RCM_REVISION: continue the adopted conversation', consent_adopt: true, model, client_request_id: 'adopt-' + nativeId!.slice(-8) })
+    assert.ok(adopted.session_id && adopted.session_id !== revision.session_id)
+    const adoptedResult = await poll(adopted.task.task_id, 'completed')
+    assert.match(adoptedResult.status.final_report ?? '', /session-history-continued/, 'adopted session carried the old conversation')
+    assert.match(await call('read', { workspace_id, file_path: 'note.txt' }), /revised/)
+
     const abnormal = await call('agent_submit', { workspace_id, prompt: 'RCM_FAIL', timeout_ms: 30000 })
     const failed = await poll(abnormal.task_id, 'failed')
     assert.match(failed.status.failure, /upstream.*400/i)

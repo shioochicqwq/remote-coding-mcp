@@ -7,6 +7,7 @@ import { WORKSPACE_ID } from '../workspace/grants.js'
 import type { WorkspaceManager, WorkspaceLease } from '../workspace/manager.js'
 import type { WorkspaceRecord } from '../workspace/store.js'
 import { DelegationStore, NATIVE_ID, SESSION_ID, TASK_ID, type DelegationTask, type DelegationEvent, type SnapshotDto } from './store.js'
+import { importSessionInto, listImportableSessions, zstdSessionSupport } from './session-import.js'
 
 export type AgentHarnessId = 'dsh' | 'codex' | 'pi'
 export type AgentEvent =
@@ -160,6 +161,10 @@ export class AgentManager {
   capabilities() {
     return {
       harnesses: [{ id: this.adapter.id, models: [...this.adapter.models], default_model: this.adapter.defaultModel, interactive_approval: false }],
+      session_import: {
+        available: Boolean(this.config.agentDsh?.importRoot && zstdSessionSupport()),
+        note: 'Old DSH sessions are copied into a new RCM session and re-pointed at the workspace; sub-sessions, blank and temporary-test sessions are excluded.',
+      },
       limits: {
         max_saved_tasks: MAX_TASK_RECORDS, max_pending: MAX_PENDING, max_pending_per_principal: MAX_PENDING_PER_PRINCIPAL,
         max_running: this.maxRunning, max_prompt_bytes: MAX_PROMPT_BYTES, max_timeout_ms: this.maxTimeoutMs,
@@ -489,6 +494,62 @@ export class AgentManager {
       final_report: task.finalReport === undefined ? undefined : this.clean(task.finalReport, MAX_REPORT_BYTES, nativeId),
       failure: task.failure === undefined ? undefined : this.clean(task.failure, 2048, nativeId),
       changes: task.changes ? { before: cleanSnapshot(task.changes.before), after: cleanSnapshot(task.changes.after) } : undefined,
+    }
+  }
+
+  /** Read-only list of local DSH sessions that may be imported into a workspace. */
+  async importable(limit?: number) {
+    const root = this.config.agentDsh?.importRoot
+    if (!root || !zstdSessionSupport()) return { available: false, sessions: [] }
+    try {
+      const sessions = await listImportableSessions(root, boundedInteger(limit, 30, MAX_LIST, 1))
+      return { available: true, sessions }
+    } catch {
+      return { available: true, sessions: [] }
+    }
+  }
+
+  /**
+   * Copy an existing DSH session into a NEW RCM session whose cwd is the
+   * workspace mount, then run the supplied instruction as its first turn.
+   * Only sessions passing the listing filters are accepted; the source log is
+   * read-only. Returns the new session/task IDs, never the native ID.
+   */
+  async adopt(principal: string, input: {
+    workspaceId: string; nativeSessionId: string; prompt: string; model?: string;
+    timeoutMs?: number; requestId?: string
+  }) {
+    this.assertAccepting()
+    const root = this.config.agentDsh?.importRoot
+    if (!root || !zstdSessionSupport()) throw new Error('Session import is not configured on this host.')
+    if (typeof input.prompt !== 'string' || !input.prompt.trim() || input.prompt.includes('\0') ||
+        Buffer.byteLength(input.prompt) > MAX_PROMPT_BYTES) throw new Error(`Provide a non-empty prompt up to ${MAX_PROMPT_BYTES} bytes.`)
+    const model = input.model ?? this.adapter.defaultModel
+    if (!this.adapter.models.includes(model)) throw new Error('Agent model is unavailable.')
+    const ws = await this.ownerWorkspace(principal, input.workspaceId)
+    const listed = await listImportableSessions(root, MAX_LIST)
+    const source = listed.find(item => item.native_session_id === input.nativeSessionId)
+    if (!source) throw new Error('Session not found or not importable (sub-session, blank, or temporary test session).')
+    const sessionId = await this.serialize(async () => {
+      this.assertAccepting()
+      const id = `agent_session_${crypto.randomBytes(12).toString('hex')}`
+      const directory = await this.store.sessionDirectory(id, true)
+      try {
+        await importSessionInto(directory, source.file, source.native_session_id)
+      } catch (error) {
+        await fs.rm(directory, { recursive: true, force: true }).catch(() => {})
+        throw error instanceof Error ? error : new Error('Session import failed.')
+      }
+      this.sessions.set(id, { id, principal, workspaceId: ws.id, harness: this.adapter.id, model, nativeId: source.native_session_id })
+      return id
+    })
+    try {
+      const task = await this.submit(principal, { workspaceId: ws.id, sessionId, prompt: input.prompt,
+        model, timeoutMs: input.timeoutMs, requestId: input.requestId })
+      return { session_id: sessionId, source: { title: source.title, messages: source.messages, source_cwd: source.cwd }, task }
+    } catch (error) {
+      this.sessions.delete(sessionId)
+      throw error
     }
   }
 

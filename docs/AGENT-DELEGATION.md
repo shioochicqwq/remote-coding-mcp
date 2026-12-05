@@ -20,6 +20,26 @@ The key is a one-line private file readable by the RCM service identity with no 
 
 The worker reuses RCM's bubblewrap file, PID, and network namespaces, not DSH's nested sandbox. DSH's inner `rcm-jail` preset relies on the **outer** RCM kernel boundary, denies extra approvals, and removes optional delegation, workflow and web tools. It sees only the checkout, the required read-only runtimes, an ephemeral home, its own durable session log directory, and a per-turn model-only socket. It does not mount operator credentials, the control plane, other workspaces, the package-network proxy or host network. The host-side relay is fixed to the configured model and endpoint, drops inbound credentials/unknown request fields, limits requests and bytes, and does not follow redirects. Its key is never passed to DSH. The configured model service **does** receive the prompt and the context/tool results that DSH uses. Do not use it with repositories whose contents may not be sent to that service. Ordinary full-access execution requires the dedicated worker identity. Both modes share the same per-workspace lease; the checkout remains shared and is not a secret store.
 
+## Importing existing local DSH sessions
+
+`agent_sessions` lists DSH sessions from the operator-configured import root
+(`AGENT_DSH_IMPORT_ROOT`, a read-only copy of a DSH `sessions/` directory).
+Sub-sessions (`origin: subagent` / `delegationDepth > 0`), sessions without any user
+message, and sessions recorded under `/tmp` or `/var/tmp` are excluded.
+
+`agent_adopt` copies one of those sessions into a **new** RCM session and rewrites the copy's
+recorded working directory to the sandbox workspace mount (`/workspace`), so DSH headless can
+adopt it. The rewrite drops the `agentPreset` field and `agent-preset/selected` events that
+headless refuses, and re-points working-directory text in user messages. The source session is
+only read and is never modified; the returned `session_id` is new. `consent_adopt: true` is
+required.
+
+Limits: headless rejects any session recorded under an agent preset or as a subagent, so only
+sessions created by a preset-free composition (RCM's own headless runs) are guaranteed to adopt.
+Desktop DSH sessions record `agentPreset: "standard"`; stripping that field is a best-effort
+copy, not a supported upstream migration, and their history may reference paths that no longer
+exist. Do not rely on imported sessions for audit continuity.
+
 ## MCP tools
 
 All six tools return one MCP `TextContent` containing a JSON object. They are visible only on an enabled OAuth instance. Mutations additionally require `mcp:write`; an OAuth principal may delegate only on its **owned** workspace, even if other users share the checkout. A new OAuth access token for the same registered client can reconnect to its task/session. Never give another client raw DSH session IDs; RCM exposes only opaque `agent_session_…` IDs.

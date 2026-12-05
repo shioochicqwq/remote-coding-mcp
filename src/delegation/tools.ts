@@ -8,7 +8,7 @@ const sessionId = z.string().regex(/^agent_session_[a-f0-9]{24}$/).describe('RCM
 const workspaceId = z.string().regex(/^ws_[a-f0-9]{24}$/).describe('RCM workspace ID owned by this OAuth client.')
 const timeout = z.number().int().min(1000).max(3600000).optional().describe('Total time budget in milliseconds, including queue time. See agent_capabilities for this host’s limit.')
 const requestId = z.string().min(1).max(128).optional().describe('Reuse this request ID for retries of the same submission and arguments.')
-export const AGENT_TOOL_NAMES = new Set(['agent_submit', 'agent_status', 'agent_message', 'agent_cancel', 'agent_list', 'agent_capabilities'])
+export const AGENT_TOOL_NAMES = new Set(['agent_submit', 'agent_status', 'agent_message', 'agent_cancel', 'agent_list', 'agent_capabilities', 'agent_sessions', 'agent_adopt'])
 
 export function registerAgentTools(server: McpServer, manager: AgentManager, principal: string, canWrite: boolean): void {
   const register = (name: string, title: string, description: string, schema: z.ZodObject, read: boolean, run: (args: any, signal: AbortSignal) => unknown) => {
@@ -23,6 +23,15 @@ export function registerAgentTools(server: McpServer, manager: AgentManager, pri
   register('agent_capabilities', 'Agent Capabilities', 'List the configured coding Agent harness, allowed models, session support and limits. Not a model health probe.', z.strictObject({}), true,
     () => ({ ...manager.capabilities(), resume_after_turn: true, live_message_injection: false, cancel: true, interactive_approval: false,
       approval_policy: 'escalation_denied', isolation: 'rcm_linux_bubblewrap', unavailable_harnesses: ['codex', 'pi', 'antigravity'] }))
+  register('agent_sessions', 'List Importable Agent Sessions', 'List local DSH sessions that can be imported into a workspace. Sub-sessions, blank sessions and temporary /tmp sessions are excluded. Read-only.', z.strictObject({
+    limit: z.number().int().min(1).max(100).optional(),
+  }), true, args => manager.importable(args.limit))
+  register('agent_adopt', 'Adopt Agent Session', 'Copy an existing local DSH session into a NEW RCM session whose working directory is the given owned workspace, then run the supplied instruction. The source session is only read; the new session ID is returned.', z.strictObject({
+    workspace_id: workspaceId, native_session_id: z.string().regex(/^session-[A-Za-z0-9-]{8,}$/).describe('Native DSH session ID from agent_sessions.'),
+    prompt: prompt, consent_adopt: z.literal(true).describe('Explicit confirmation that the old session log is copied and re-pointed at this workspace.'),
+    model: z.string().min(1).max(96).optional(), timeout_ms: timeout, client_request_id: requestId,
+  }), false, args => manager.adopt(principal, { workspaceId: args.workspace_id, nativeSessionId: args.native_session_id,
+    prompt: args.prompt, model: args.model, timeoutMs: args.timeout_ms, requestId: args.client_request_id }))
   register('agent_submit', 'Submit Agent Task', 'Start a full local Agent turn in an owned workspace and get a durable task ID. Use agent_status to poll, then independently review changes. The task continues after MCP disconnect.', z.strictObject({
     workspace_id: workspaceId, prompt, harness: z.enum(['auto', 'dsh', 'codex', 'pi']).optional(), model: z.string().min(1).max(96).optional(), session_id: sessionId.optional(),
     timeout_ms: timeout, client_request_id: requestId,
