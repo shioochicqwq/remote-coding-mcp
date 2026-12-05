@@ -206,7 +206,7 @@ export function apply(ctx, config = {}) {
             const sessions = (Array.isArray(listed?.items) ? listed.items : [])
               .filter(item => item && typeof item.sessionId === 'string')
               .sort((a, b) => Number(b.updatedAt ?? 0) - Number(a.updatedAt ?? 0))
-              .slice(0, 100)
+              .slice(0, 500)
               .map(item => {
                 const values = item.projections?.values ?? {}
                 const model = values.modelSelection?.lastUsed ?? values.modelSelection?.next

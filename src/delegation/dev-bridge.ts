@@ -99,7 +99,7 @@ export async function listDevSessions(socketPath: string, timeoutMs = 8000): Pro
       if (message.type === 'error') return finish(new Error(typeof message.error === 'string' ? clean(message.error, 500) : 'The dev DSH session list is unavailable.'))
       if (message.type !== 'sessions' || !Array.isArray(message.sessions)) return finish(new Error('The dev DSH session list returned invalid data.'))
       const sessions: DevHarnessSessionInfo[] = []
-      for (const raw of message.sessions.slice(0, 100)) {
+      for (const raw of message.sessions.slice(0, 500)) {
         if (!raw || typeof raw !== 'object') continue
         const item = raw as Record<string, unknown>
         if (typeof item.session_id !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{7,127}$/.test(item.session_id)) continue

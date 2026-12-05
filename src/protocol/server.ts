@@ -200,14 +200,17 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
         {
           title: 'List Dev DSH Sessions',
           description: 'Read-only metadata for sessions visible to the existing dev DSH harness. Never returns prompts, transcripts, tool output, or credentials.',
-          inputSchema: { limit: z.number().int().min(1).max(50).optional().describe('Maximum sessions to return (default 20).') },
+          inputSchema: { limit: z.number().int().min(1).max(50).optional().describe('Maximum sessions to return (default 20).'), offset: z.number().int().min(0).max(100000).optional().describe('Zero-based session offset for pagination (default 0).') },
           annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
         },
         async (args) => {
           try {
             const sessions = await listDevSessions(deps.config.agentDevBridge!.socketPath)
             const limit = typeof args.limit === 'number' ? args.limit : 20
-            return textOk(JSON.stringify({ total: sessions.length, count: Math.min(sessions.length, limit), sessions: sessions.slice(0, limit) }, null, 2))
+            const offset = typeof args.offset === 'number' ? args.offset : 0
+            const page = sessions.slice(offset, offset + limit)
+            return textOk(JSON.stringify({ total: sessions.length, offset, count: page.length,
+              next_offset: offset + page.length < sessions.length ? offset + page.length : null, sessions: page }, null, 2))
           } catch (err) { return textErr(err) }
         },
       )
