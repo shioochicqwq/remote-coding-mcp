@@ -537,6 +537,7 @@ export class AgentManager {
         Buffer.byteLength(input.prompt) > MAX_PROMPT_BYTES) throw new Error(`Provide a non-empty prompt up to ${MAX_PROMPT_BYTES} bytes.`)
     const model = input.model ?? this.adapter.defaultModel
     if (!this.adapter.models.includes(model)) throw new Error('Agent model is unavailable.')
+    const isolation = this.adapter.isolation ?? SANDBOX
     const ws = await this.ownerWorkspace(principal, input.workspaceId)
     const listed = await listImportableSessions(root, MAX_LIST)
     const source = listed.find(item => item.native_session_id === input.nativeSessionId)
@@ -551,7 +552,7 @@ export class AgentManager {
         await fs.rm(directory, { recursive: true, force: true }).catch(() => {})
         throw error instanceof Error ? error : new Error('Session import failed.')
       }
-      this.sessions.set(id, { id, principal, workspaceId: ws.id, harness: this.adapter.id, model, nativeId: source.native_session_id })
+      this.sessions.set(id, { id, principal, workspaceId: ws.id, harness: this.adapter.id, model, isolation, nativeId: source.native_session_id })
       return id
     })
     try {
