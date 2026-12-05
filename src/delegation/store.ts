@@ -24,7 +24,7 @@ const event = z.discriminatedUnion('kind', [
 const record = z.object({
   id: z.string().regex(TASK_ID), sessionId: z.string().regex(SESSION_ID), workspaceId: z.string().regex(WORKSPACE_ID),
   principal: z.string().min(1).max(256), harness: z.enum(['dsh', 'codex', 'pi']), model: z.string().min(1).max(256),
-  isolation: z.enum(['rcm_linux_bubblewrap', 'rcm_full_access_worker']).optional(),
+  isolation: z.enum(['rcm_linux_bubblewrap', 'rcm_full_access_worker', 'existing_dev_harness']).optional(),
   status: z.enum(['queued', 'running', 'completed', 'failed', 'timed_out', 'cancelled', 'interrupted']),
   createdAt: z.number(), startedAt: z.number().nullable(), endedAt: z.number().nullable(), timeoutMs: z.number().int().nonnegative(),
   exitCode: z.number().nullable(), signal: z.string().nullable(), finalReport: z.string().optional(), failure: z.string().optional(),

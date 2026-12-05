@@ -1,12 +1,13 @@
 import os from 'node:os'
 import type { WorkerIdentity } from './runtime/worker-launch.js'
 import type { AgentDshConfig } from './delegation/dsh.js'
+import type { AgentDevBridgeConfig } from './delegation/dev-bridge.js'
 import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import { parseDependencyAllowHosts } from './net/host-policy.js'
 import { evaluateRuntimeMatrix, type RuntimeProviderId, type RuntimeToolMode } from './runtime/provider.js'
 
-export const SERVICE_VERSION = '0.5.1-agent.1'
+export const SERVICE_VERSION = '0.5.2-agent.1'
 
 export type AuthMode = 'oauth21' | 'bearer' | 'none'
 export type ExecBackend = 'local' | 'podman' | 'sandbox'
@@ -63,6 +64,8 @@ export interface ServerConfig {
   allowImageContent: boolean
   /** Separate opt-in for the complete DSH agent, not the DSH tool bridge. */
   agentDsh?: AgentDshConfig
+  /** Full Access handoff to the already-running dev DSH Web harness. */
+  agentDevBridge?: AgentDevBridgeConfig
   /** Administrator-provisioned Linux subprocess service for ordinary full-access runtimes. */
   workerIdentity?: WorkerIdentity
   /**
@@ -113,6 +116,16 @@ export function assertSafeStartup(config: ServerConfig, platform: NodeJS.Platfor
         normalized.some((dir, i) => normalized.some((other, j) => i !== j && (dir === other || other.startsWith(dir + '\\'))))) {
       throw new Error('Windows OAuth requires separate canonical local-drive directories.')
     }
+  }
+  if (config.agentDsh && config.agentDevBridge) throw new Error('Configure either the managed DSH agent or the dev DSH bridge, not both.')
+  if (config.agentDevBridge && (platform !== 'linux' || !process.getuid?.() || config.deploymentProfile !== 'isolated' ||
+      config.execBackend !== 'local' || config.allowUnsandboxedExec !== true || config.authMode !== 'oauth21' ||
+      !config.oauthClientRegistry || !config.workerIdentity || !path.isAbsolute(config.agentDevBridge.socketPath) ||
+      path.normalize(config.agentDevBridge.socketPath) !== config.agentDevBridge.socketPath ||
+      config.agentDevBridge.models.length < 1 || config.agentDevBridge.models.length > 8 ||
+      !config.agentDevBridge.models.every(model => /^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,95}$/.test(model)) ||
+      !config.agentDevBridge.models.includes(config.agentDevBridge.defaultModel))) {
+    throw new Error('The dev DSH bridge requires non-root isolated Linux Full Access, manual OAuth, a separate ordinary worker, and a canonical socket path.')
   }
   if (config.workerIdentity && (platform !== 'linux' || config.deploymentProfile !== 'isolated' ||
       !process.getuid?.() || config.execBackend !== 'local' || config.allowUnsandboxedExec !== true || config.authMode !== 'oauth21' ||
@@ -289,6 +302,11 @@ export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig 
       scratchDir: process.env.RCM_WORKER_SCRATCH ?? '',
       uid: Number(process.env.RCM_WORKER_UID),
       workspaceDir: overrides.workspaceDir ?? workspaceDir,
+    } : undefined,
+    agentDevBridge: process.env.AGENT_DSH_BRIDGE_SOCKET ? {
+      socketPath: path.resolve(process.env.AGENT_DSH_BRIDGE_SOCKET),
+      models: (process.env.AGENT_DSH_BRIDGE_MODELS ?? 'gpt-6.2-sol').split(',').map(model => model.trim()).filter(Boolean),
+      defaultModel: (process.env.AGENT_DSH_BRIDGE_DEFAULT_MODEL ?? 'gpt-6.2-sol').trim(),
     } : undefined,
     agentDsh: process.env.AGENT_DSH_RUNTIME_DIR ? {
       runtimeDir: process.env.AGENT_DSH_RUNTIME_DIR,

@@ -1,0 +1,14 @@
+# Apply with: dsh --profile web --patch /home/dev/dsh/rcm-dev-dsh/deploy/dsh-dev-bridge/cordis.yml
+# Inserted relative paths are resolved beside this file.
+- insert:
+    - id: rcm-dev-agent-bridge
+      name: './plugin.mjs'
+      config:
+        socketPath: /home/dev/.dsh/run/rcm-dev-agent.sock
+        visibleRoot: /home/dev/rcm-workspaces
+        statePath: /home/dev/.dsh/run/rcm-dev-agent-sessions.json
+        defaultModel: gpt-6.2-sol
+        models:
+          - id: gpt-6.2-sol
+            provider: cpa
+        approvalPolicy: ask

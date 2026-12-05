@@ -1,0 +1,18 @@
+[Unit]
+Description=Forward the RCM socket to the dev DSH bridge
+After=rcm-dev-agent.socket
+Requires=rcm-dev-agent.socket
+After=rcm-dev-agent.socket
+
+[Service]
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd --exit-idle-time=5min /home/dev/.dsh/run/rcm-dev-agent.sock
+Restart=on-failure
+RestartSec=1
+User=root
+Group=root
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadOnlyPaths=/home/dev/.dsh/run
+RestrictAddressFamilies=AF_UNIX

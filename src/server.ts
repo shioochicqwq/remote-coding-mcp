@@ -16,6 +16,7 @@ import { assertSafeStartup, SERVICE_VERSION, type ServerConfig } from './config.
 import { GitHubClient } from './github/client.js'
 import { AgentManager } from './delegation/manager.js'
 import { createDshAgentAdapter } from './delegation/dsh.js'
+import { createDevBridgeAgentAdapter, probeDevBridge } from './delegation/dev-bridge.js'
 import { createMcpServer } from './protocol/server.js'
 import { verifyWorkerIdentity } from './runtime/worker-launch.js'
 import { JobManager } from './runtime/job-manager.js'
@@ -83,7 +84,10 @@ export async function startRemoteCodingServer(config: ServerConfig, options: {
   if (config.workerIdentity) await verifyWorkerIdentity(config.workerIdentity, config.workspaceDir, config.dataDir)
 
   const sourceCommit = process.env.RCM_SOURCE_COMMIT
-  const agentAdapter = await createDshAgentAdapter(config, workspaces)
+  if (config.agentDevBridge) await probeDevBridge(config.agentDevBridge.socketPath)
+  const agentAdapter = config.agentDevBridge
+    ? createDevBridgeAgentAdapter(config, workspaces)
+    : await createDshAgentAdapter(config, workspaces)
   const agents = agentAdapter ? new AgentManager(config, workspaces, agentAdapter) : undefined
   await agents?.init()
 
@@ -198,7 +202,7 @@ export async function startRemoteCodingServer(config: ServerConfig, options: {
             runtime_provider: config.runtimeProvider,
             runtime_tool_mode: config.runtimeToolMode,
             enabled_runtime_providers: runtimes.enabledProviderIds(),
-            ...(agents ? { agent_delegation: { harness: 'dsh', isolation: config.execBackend === 'sandbox' ? 'sandbox' : 'full-access' } } : {}),
+            ...(agents ? { agent_delegation: { harness: 'dsh', isolation: config.agentDevBridge ? 'dev-harness' : config.execBackend === 'sandbox' ? 'sandbox' : 'full-access' } } : {}),
             ...(config.workerIdentity ? { full_access_worker_identity: 'separate' } : {}),
             allow_image_content: config.allowImageContent,
             interrupted_recovered_on_boot: interruptedCount,

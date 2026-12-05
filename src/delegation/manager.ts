@@ -29,6 +29,8 @@ export interface AgentAdapter {
   defaultModel: string
   isolation?: AgentIsolation
   run(input: {
+    taskId: string
+    principal: string
     workspace: WorkspaceRecord
     sessionDirectory: string
     nativeSessionId?: string
@@ -353,7 +355,7 @@ export class AgentManager {
       if (timeoutMs > 0) pending.clearExecutionTimeout = startExecutionTimeout(timeoutMs, () => this.stop(pending, 'timed_out'))
       let acceptingEvents = true
       try {
-        result = await this.adapter.run({ workspace: ws, sessionDirectory: directory, nativeSessionId: session.nativeId,
+        result = await this.adapter.run({ taskId: pending.id, principal: pending.principal, workspace: ws, sessionDirectory: directory, nativeSessionId: session.nativeId,
           model: session.model, prompt: pending.prompt, signal,
           emit: event => acceptingEvents ? this.emit(pending, session, event) : Promise.resolve() })
       } finally {

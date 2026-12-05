@@ -51,3 +51,7 @@
 ## D009 — 委派执行沿用 MCP 权限模式，时限按执行计
 
 更新 D007 的执行模式：Sandbox 继续用原有 bubblewrap；显式 Full Access 的委派与普通命令一样在独立 worker UID 下运行，不经过 bubblewrap，也不降级到同一控制 UID。真实模型密钥仍留控制面，Full Access 只得到当轮固定模型 relay 的短期令牌。保留 owner 授权、租约、并发和取消；切换模式不自动迁移 cwd 绑定的 DSH 会话。任务只在指定 `timeout_ms` 时启用执行计时，不计排队和等锁时间；普通执行与模型单次请求的资源限制独立。
+
+## D010 — 已运行的 dev Harness 作为 Full Access Agent
+
+新增显式 `AGENT_DSH_BRIDGE_SOCKET` 模式更新 D009 的 Full Access 委派：RCM 不直接以 dev 执行 headless 子进程，而是通过受限 socket 把任务交给已运行的 dev DSH Web Harness。RCM 仍负责 OAuth 所有权、任务队列和 workspace 租约；bridge 只接受规范 workspace ID，新建专用 DSH Session，不自动答复工具审批，只由 dev owner 在原生 Web UI 决定。模型和 GitHub 凭据留在各自既有账户；socket 只对 RCM 服务组和 dev 开放，普通工具继续使用独立 worker。模型网关不可用时必须如实报告，不得把不可用模型列为可用。
