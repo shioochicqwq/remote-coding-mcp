@@ -55,6 +55,76 @@ export async function probeDevBridge(socketPath: string, timeoutMs = 3000): Prom
   })
 }
 
+
+export interface DevHarnessSessionInfo {
+  session_id: string
+  cwd?: string
+  workspace_id?: string
+  updated_at?: number
+  running: boolean
+  agent_available: boolean
+  blank: boolean
+  origin?: 'subagent'
+  parent_session_id?: string
+  format_status?: 'current' | 'migration-required'
+  title?: string
+  model?: { provider: string; model: string }
+}
+
+/** Read-only metadata from the dev DSH harness; no prompts, transcripts or tool output. */
+export async function listDevSessions(socketPath: string, timeoutMs = 8000): Promise<DevHarnessSessionInfo[]> {
+  return new Promise((resolve, reject) => {
+    const socket = createConnection(socketPath)
+    let pending = Buffer.alloc(0)
+    let settled = false
+    const finish = (error?: Error, sessions?: DevHarnessSessionInfo[]) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      socket.destroy()
+      if (error) reject(error)
+      else resolve(sessions ?? [])
+    }
+    const timer = setTimeout(() => finish(new Error('The dev DSH session list timed out.')), timeoutMs)
+    socket.on('error', () => finish(new Error('The dev DSH session list is unavailable.')))
+    socket.on('close', () => { if (!settled) finish(new Error('The dev DSH session list closed unexpectedly.')) })
+    socket.on('connect', () => { socket.write(JSON.stringify({ type: 'list' }) + '\n') })
+    socket.on('data', chunk => {
+      pending = Buffer.concat([pending, chunk as Buffer])
+      if (pending.length > MAX_LINE) return finish(new Error('The dev DSH session list exceeded its limit.'))
+      const newline = pending.indexOf(10)
+      if (newline < 0) return
+      let message: Record<string, unknown>
+      try { message = JSON.parse(pending.subarray(0, newline).toString('utf8')) } catch { return finish(new Error('The dev DSH session list returned invalid data.')) }
+      if (message.type === 'error') return finish(new Error(typeof message.error === 'string' ? clean(message.error, 500) : 'The dev DSH session list is unavailable.'))
+      if (message.type !== 'sessions' || !Array.isArray(message.sessions)) return finish(new Error('The dev DSH session list returned invalid data.'))
+      const sessions: DevHarnessSessionInfo[] = []
+      for (const raw of message.sessions.slice(0, 100)) {
+        if (!raw || typeof raw !== 'object') continue
+        const item = raw as Record<string, unknown>
+        if (typeof item.session_id !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{7,127}$/.test(item.session_id)) continue
+        const model = item.model && typeof item.model === 'object' ? item.model as Record<string, unknown> : undefined
+        sessions.push({
+          session_id: item.session_id,
+          cwd: typeof item.cwd === 'string' ? clean(item.cwd, 512) : undefined,
+          workspace_id: typeof item.workspace_id === 'string' && /^ws_[a-f0-9]{24}$/.test(item.workspace_id) ? item.workspace_id : undefined,
+          updated_at: Number.isSafeInteger(item.updated_at) ? Number(item.updated_at) : undefined,
+          running: item.running === true,
+          agent_available: item.agent_available === true,
+          blank: item.blank === true,
+          origin: item.origin === 'subagent' ? 'subagent' : undefined,
+          parent_session_id: typeof item.parent_session_id === 'string' ? clean(item.parent_session_id, 128) : undefined,
+          format_status: item.format_status === 'migration-required' ? 'migration-required' : item.format_status === 'current' ? 'current' : undefined,
+          title: typeof item.title === 'string' ? clean(item.title, 240) : undefined,
+          model: model && typeof model.provider === 'string' && typeof model.model === 'string'
+            ? { provider: clean(model.provider, 80), model: clean(model.model, 120) } : undefined,
+        })
+      }
+      finish(undefined, sessions)
+    })
+  })
+}
+
 export function createDevBridgeAgentAdapter(config: ServerConfig, workspaces: WorkspaceManager): AgentAdapter | undefined {
   const bridge = config.agentDevBridge
   if (!bridge) return undefined

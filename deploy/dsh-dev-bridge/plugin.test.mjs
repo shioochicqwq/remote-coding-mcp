@@ -25,6 +25,7 @@ const ctx = {
     async resolveAgent() { return { agent: { id: sessionId, session: { header: { cwd: path.join(visibleRoot, workspaceId, 'checkout') } } } } },
     async selectModel() {}, async rename() {},
     async state() { return { active: false, queue: [] } },
+    async list() { return { items: [{ sessionId, cwd: path.join(visibleRoot, workspaceId, 'checkout'), updatedAt: 123, running: false, agentAvailable: true, blank: false, projections: { values: { title: 'Fixture session', modelSelection: { lastUsed: { provider: 'fixture', model: 'fixture' }, next: null } } } }] } },
     async prompt() {
       const message = { id: 'msg-1', source: { rpcId: taskId } }
       handlers.get('agent/inbox/inserted')?.({ agent: { id: sessionId }, message })
@@ -52,6 +53,18 @@ for (let i = 0; i < 100 && !lines.includes('"type":"result"'); i++) await new Pr
 assert.match(lines, /"type":"result"/)
 assert.match(lines, /fixture done/)
 socket.destroy()
+const listSocket = connect(socketPath)
+let listLines = ''
+listSocket.setEncoding('utf8')
+listSocket.on('data', chunk => { listLines += chunk })
+await new Promise((resolve, reject) => { listSocket.once('connect', resolve); listSocket.once('error', reject) })
+listSocket.write(JSON.stringify({ type: 'list' }) + '\n')
+for (let i = 0; i < 100 && !listLines.includes('"type":"sessions"'); i++) await new Promise(r => setTimeout(r, 10))
+assert.match(listLines, /"type":"sessions"/)
+assert.match(listLines, /Fixture session/)
+assert.match(listLines, /fixture/)
+assert.doesNotMatch(listLines, /transcript|prompt|tool output/)
+listSocket.destroy()
 for (const dispose of disposers.reverse()) { try { await dispose?.() } catch {} }
 await rm(root, { recursive: true, force: true })
 console.log('dev bridge plugin fixture passed')

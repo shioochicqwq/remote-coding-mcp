@@ -205,3 +205,8 @@
 - 增加 `AGENT_DSH_BRIDGE_SOCKET` Full Access 路径：RCM 只负责队列、租约和任务状态，已运行的 dev DSH Web 创建原生 Session 并执行；工具审批留在 DSH owner UI。
 - 通过 `/run/rcm-dev-agent/bridge.sock` 的受限 systemd socket proxy 和 dev-owned 内部 socket 交接，不向 RCM 下发 Web token、模型 key 或 GitHub 凭据；普通 `exec` 仍走独立 worker。
 - 增加 idmapped workspace view、插件协议回归和本地固定模型测试；模型网关当前配额与 DeepSeek 402 仍限制真实模型验收。
+
+## 2026-12-05 — ChatGPT 可查看 dev DSH 旧会话元数据
+
+- 新增 `agent_dev_sessions` 只读工具，按 `AGENT_DSH_SESSION_CLIENT_IDS` OAuth 客户端白名单注册；当前只允许 ChatGPT。
+- 工具仅返回原生 session ID、cwd、映射 workspace、更新时间、运行/在线/blank/origin/format 状态、标题和最后模型；不返回 prompt、transcript、工具输出或凭据。Gemini 不注册该工具。

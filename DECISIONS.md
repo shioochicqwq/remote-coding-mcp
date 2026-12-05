@@ -55,3 +55,7 @@
 ## D010 — 已运行的 dev Harness 作为 Full Access Agent
 
 新增显式 `AGENT_DSH_BRIDGE_SOCKET` 模式更新 D009 的 Full Access 委派：RCM 不直接以 dev 执行 headless 子进程，而是通过受限 socket 把任务交给已运行的 dev DSH Web Harness。RCM 仍负责 OAuth 所有权、任务队列和 workspace 租约；bridge 只接受规范 workspace ID，新建专用 DSH Session，不自动答复工具审批，只由 dev owner 在原生 Web UI 决定。模型和 GitHub 凭据留在各自既有账户；socket 只对 RCM 服务组和 dev 开放，普通工具继续使用独立 worker。模型网关不可用时必须如实报告，不得把不可用模型列为可用。
+
+## D011 — dev DSH 旧会话信息按 OAuth 客户端最小暴露
+
+新增 `agent_dev_sessions` 只读元数据接口；只有配置在 `AGENT_DSH_SESSION_CLIENT_IDS` 中的 OAuth 客户端可见。返回字段限于会话身份、cwd/映射 workspace、时间、运行状态、标题和模型，不提供 transcript、prompt、工具输出或凭据。默认不开放；当前仅 ChatGPT。完整记录导出和继续/删除操作不在本决策范围内。
