@@ -1,0 +1,283 @@
+// RCM -> existing dev DSH Web handoff.
+//
+// This plugin runs inside the user's existing Harness. It never receives an
+// owner Web token, an OAuth token, a model key, or a GitHub credential. The
+// private socket is fronted by a root-owned systemd proxy whose peer socket is
+// readable only by the RCM service group.
+import { createServer } from 'node:net'
+import { existsSync, readFileSync, unlinkSync } from 'node:fs'
+import { mkdir, readFile, realpath, rename, writeFile } from 'node:fs/promises'
+import path from 'node:path'
+
+const NAME = 'rcm-dev-agent-bridge'
+const MAX_LINE = 1024 * 1024
+const TASK_ID = /^agent_task_[a-f0-9]{24}$/
+const WORKSPACE_ID = /^ws_[a-f0-9]{24}$/
+const MAX_TOOL_NAME = 128
+
+export const name = NAME
+export const inject = ['sessionController']
+
+function lineReader(socket, onLine) {
+  let buffer = ''
+  let failed = false
+  socket.setEncoding('utf8')
+  socket.on('data', chunk => {
+    if (failed) return
+    buffer += chunk
+    if (buffer.length > MAX_LINE) { failed = true; socket.destroy(); return }
+    for (;;) {
+      const newline = buffer.indexOf('\n')
+      if (newline < 0) break
+      const line = buffer.slice(0, newline)
+      buffer = buffer.slice(newline + 1)
+      if (!line) continue
+      try { onLine(JSON.parse(line)) } catch { failed = true; socket.end(JSON.stringify({ type: 'error', error: 'Invalid bridge request.' }) + '\n'); return }
+    }
+  })
+  socket.on('error', () => { failed = true })
+}
+
+function send(socket, value) {
+  if (socket.destroyed || !socket.writable) return false
+  return socket.write(JSON.stringify(value) + '\n')
+}
+
+function cleanText(value, max = 1000) {
+  return String(value ?? '').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '').slice(0, max)
+}
+
+function messageText(message) {
+  const content = message?.content
+  if (!Array.isArray(content)) return ''
+  return content.filter(part => part?.type === 'text' && typeof part.text === 'string').map(part => part.text).join('\n').slice(0, 16000)
+}
+
+function modelFor(config, id) {
+  return (config.models ?? []).find(model => model.id === id) ?? (config.models ?? []).find(model => model.id === config.defaultModel)
+}
+
+export function apply(ctx, config = {}) {
+
+  const socketPath = typeof config.socketPath === 'string' ? config.socketPath : ''
+  const visibleRoot = typeof config.visibleRoot === 'string' ? config.visibleRoot : ''
+  const statePath = typeof config.statePath === 'string' ? config.statePath : path.join(path.dirname(socketPath), 'sessions.json')
+  if (!path.isAbsolute(socketPath) || !path.isAbsolute(visibleRoot)) {
+    throw new Error('rcm-dev-agent-bridge requires an absolute socket path and visible workspace root.')
+  }
+  if (socketPath.length > 100) throw new Error('rcm-dev-agent-bridge socket path is too long.')
+  const consumers = new Map()
+  const sessions = new Map()
+
+  const saveSessions = async () => {
+    await mkdir(path.dirname(statePath), { recursive: true, mode: 0o700 })
+    const tmp = `${statePath}.${process.pid}.tmp`
+    await writeFile(tmp, JSON.stringify([...sessions.values()]), { mode: 0o600 })
+    await rename(tmp, statePath)
+  }
+  try {
+    if (existsSync(statePath)) {
+      const parsed = JSON.parse(readFileSync(statePath, 'utf8'))
+      if (Array.isArray(parsed)) for (const entry of parsed) {
+        if (entry && typeof entry.sessionId === 'string' && WORKSPACE_ID.test(entry.workspaceId) && typeof entry.cwd === 'string') {
+          sessions.set(entry.sessionId, { sessionId: entry.sessionId, workspaceId: entry.workspaceId, cwd: entry.cwd })
+        }
+      }
+    }
+  } catch (error) {
+    ctx.logger?.warn?.(`${NAME}: ignored invalid session state: ${String(error)}`)
+  }
+
+  const visibleWorkspace = async workspaceId => {
+    if (!WORKSPACE_ID.test(workspaceId)) throw new Error('Invalid workspace ID.')
+    const expected = path.join(visibleRoot, workspaceId, 'checkout')
+    const parent = path.dirname(expected)
+    if (await realpath(parent) !== parent) throw new Error('Unsafe workspace parent.')
+    if (await realpath(expected) !== expected) throw new Error('Workspace checkout is not canonical.')
+    return expected
+  }
+
+  const notify = (consumer, event) => {
+    if (consumer.finished) return
+    send(consumer.socket, event)
+  }
+
+  const finish = (consumer, result) => {
+    if (consumer.finished) return
+    send(consumer.socket, { type: 'result', ...result })
+    consumer.finished = true
+    consumer.socket.end()
+    consumers.delete(consumer.sessionId)
+  }
+
+  const fail = (consumer, message) => {
+    if (consumer.finished) return
+    finish(consumer, { exitCode: null, failure: cleanText(message, 1800) })
+  }
+
+  const cancelConsumer = (consumer) => {
+    if (consumer.finished) return
+    consumer.cancelled = true
+    if (consumer.messageId && !consumer.turn) {
+      void Promise.resolve(ctx.sessionController.updateQueue({ sessionId: consumer.sessionId, itemId: consumer.messageId, action: { kind: 'remove' } }))
+        .catch(() => {})
+    }
+    try { ctx.sessionController.cancel({ sessionId: consumer.sessionId }) } catch {}
+  }
+
+  const onInserted = ({ agent, message }) => {
+    const consumer = [...consumers.values()].find(item => item.sessionId === agent?.id && item.requestId === message?.source?.rpcId)
+    if (consumer) consumer.messageId = message.id
+  }
+  const onClaimed = ({ agent, message, turn }) => {
+    const consumer = [...consumers.values()].find(item => item.sessionId === agent?.id && item.requestId === message?.source?.rpcId)
+    if (!consumer || consumer.finished) return
+    consumer.messageId = message.id
+    consumer.turn = turn
+    send(consumer.socket, { type: 'progress', text: 'DSH claimed the RCM prompt.' })
+  }
+  const onEvent = (session, event) => {
+    const consumer = consumers.get(session?.id)
+    if (!consumer || consumer.finished) return
+    if (event.type === 'turn/start') {
+      if (consumer.turn === undefined) consumer.startedTurn = event.data?.turn
+      return
+    }
+    if (event.type === 'tool/call') {
+      consumer.toolNames.set(event.data.callId, event.data.name)
+      notify(consumer, { type: 'tool', name: cleanText(event.data.name, MAX_TOOL_NAME), status: 'started' })
+      return
+    }
+    if (event.type === 'tool/result') {
+      const name = consumer.toolNames.get(event.data.callId)
+      if (name) notify(consumer, { type: 'tool', name: cleanText(name, MAX_TOOL_NAME), status: 'reported_completed' })
+      return
+    }
+    if (event.type === 'assistant/message' && event.data?.turn === (consumer.turn ?? consumer.startedTurn)) {
+      const text = messageText(event.data.message)
+      if (text) consumer.finalReport = text
+      return
+    }
+    if (event.type === 'turn/end' && event.data?.turn === (consumer.turn ?? consumer.startedTurn)) {
+      if (consumer.turn === undefined) {
+        fail(consumer, 'DSH ended the turn before the RCM prompt was claimed.')
+        return
+      }
+      const reason = event.data?.reason?.kind
+      if (reason === 'completed') finish(consumer, { exitCode: 0, finalReport: consumer.finalReport })
+      else if (reason === 'aborted' || reason === 'interrupted') finish(consumer, { exitCode: null, failure: `DSH turn ${reason}.` })
+      else finish(consumer, { exitCode: 1, failure: `DSH turn ended with ${cleanText(reason, 80)}.` })
+    }
+  }
+
+  // The native owner approval answerer is deliberately not called here. An
+  // approval remains pending until the user answers it in the DSH Web UI.
+  const approvalTimer = setInterval(() => {
+    for (const consumer of consumers.values()) {
+      if (consumer.finished || !consumer.sessionId) continue
+      void ctx.sessionController.state({ sessionId: consumer.sessionId }, AbortSignal.timeout(5000)).then(state => {
+        if (state?.pendingInput?.includes?.('approval')) {
+          const now = Date.now()
+          if (!consumer.lastApproval || now - consumer.lastApproval > 5000) {
+            consumer.lastApproval = now
+            notify(consumer, { type: 'approval', text: 'A native DSH approval is pending in the dev Web UI.' })
+          }
+        }
+      }).catch(() => {})
+    }
+  }, 1000)
+  approvalTimer.unref?.()
+
+  const handle = async (socket) => {
+    let consumer
+    let headerSeen = false
+    lineReader(socket, async request => {
+      if (!consumer) {
+        if (!request || request.type !== 'start' || !TASK_ID.test(request.taskId) || !WORKSPACE_ID.test(request.workspaceId) ||
+            typeof request.prompt !== 'string' || !request.prompt.trim() || request.prompt.length > 32768) {
+          socket.end(JSON.stringify({ type: 'error', error: 'Invalid RCM bridge request.' }) + '\n')
+          return
+        }
+        headerSeen = true
+        try {
+          const cwd = await visibleWorkspace(request.workspaceId)
+          let sessionId = typeof request.sessionId === 'string' ? request.sessionId : ''
+          let resumed = false
+          if (sessionId) {
+            const known = sessions.get(sessionId)
+            if (!known || known.workspaceId !== request.workspaceId) throw new Error('Unknown bridge session for this workspace.')
+            const resolved = await ctx.sessionController.resolveAgent(sessionId)
+            if (resolved.error) throw new Error(resolved.error.message)
+            if (resolved.agent.session.header.cwd !== cwd) throw new Error('Bridge session changed working directory.')
+            resumed = true
+          } else {
+            const created = await ctx.sessionController.create({ cwd })
+            sessionId = created.sessionId
+            sessions.set(sessionId, { sessionId, workspaceId: request.workspaceId, cwd })
+            await saveSessions()
+          }
+          const resolved = await ctx.sessionController.resolveAgent(sessionId)
+          if (resolved.error) throw new Error(resolved.error.message)
+          const agent = resolved.agent
+          const model = modelFor(config, request.model)
+          if (!resumed) {
+            if (model) await ctx.sessionController.selectModel({ sessionId, provider: model.provider, model: model.id })
+            const presets = ctx.get('permissionPresets')
+            if (presets && config.permissionPreset) presets.set(agent.session, config.permissionPreset)
+            const approval = ctx.get('approval')
+            if (approval) approval.setPolicy(agent, config.approvalPolicy ?? 'ask')
+            await ctx.sessionController.rename({ sessionId, title: `RCM ${request.workspaceId} ${request.taskId}` })
+          }
+          const state = await ctx.sessionController.state({ sessionId }, AbortSignal.timeout(5000))
+          if (state?.running || (state?.queue?.length ?? 0) > 0) throw new Error('The dev DSH session is already busy; choose an idle session.')
+          consumer = {
+            socket, sessionId, workspaceId: request.workspaceId, requestId: request.taskId,
+            prompt: request.prompt, turn: undefined, startedTurn: undefined, messageId: undefined,
+            toolNames: new Map(), finalReport: '', finished: false, lastApproval: 0,
+          }
+          consumers.set(sessionId, consumer)
+          send(socket, { type: 'session', sessionId })
+          send(socket, { type: 'progress', text: resumed ? 'Resumed the existing DSH session; submitting the RCM turn.' : 'Created a new DSH session; submitting the RCM turn.' })
+          await ctx.sessionController.prompt({ requestId: request.taskId, sessionId, mode: 'queue', content: [{ type: 'text', text: request.prompt }] }, AbortSignal.timeout(10000))
+          send(socket, { type: 'progress', text: 'DSH accepted the RCM prompt.' })
+          return
+        } catch (error) {
+          if (consumer) fail(consumer, error?.message ?? 'The DSH bridge could not start the turn.')
+          else socket.end(JSON.stringify({ type: 'error', error: cleanText(error?.message ?? 'The DSH bridge could not start the turn.', 1800) }) + '\n')
+          return
+        }
+      }
+      if (request.type === 'cancel') {
+        cancelConsumer(consumer)
+        send(socket, { type: 'cancelled' })
+        consumer.finished = true
+        consumers.delete(consumer.sessionId)
+        socket.end()
+      }
+    })
+    socket.on('close', () => {
+      if (!headerSeen) return
+      if (consumer && !consumer.finished) cancelConsumer(consumer)
+      if (consumer) consumers.delete(consumer.sessionId)
+    })
+  }
+
+  ctx.effect(() => {
+    const server = createServer(socket => { void handle(socket) })
+    void mkdir(path.dirname(socketPath), { recursive: true, mode: 0o700 }).then(() => new Promise((resolve, reject) => {
+      server.once('error', reject)
+      server.listen(socketPath, () => { server.removeListener('error', reject); resolve() })
+    })).catch(error => ctx.logger?.error?.(`${NAME}: socket startup failed: ${String(error)}`))
+    const inserted = ctx.on('agent/inbox/inserted', onInserted)
+    const claimed = ctx.on('agent/inbox/claimed', onClaimed)
+    const events = ctx.on('session/event', onEvent)
+    return () => {
+      clearInterval(approvalTimer)
+      try { inserted?.() } catch {}
+      try { claimed?.() } catch {}
+      try { events?.() } catch {}
+      server.close()
+      try { unlinkSync(socketPath) } catch {}
+    }
+  }, 'rcm-dev-agent-bridge: listener')
+}

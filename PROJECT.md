@@ -199,3 +199,9 @@
 
 - 委派任务默认不计时；显式时限只从实际执行开始计，独立于普通作业时限。保留并发、独占租约和手动取消。
 - Sandbox 委派维持 bubblewrap；Full Access 委派复用普通隔离 worker 身份、路径与网络，不套额外沙箱。旧 worker 必须升级；模型上游凭据仍由控制侧保管，模式切换后旧会话须恢复原模式才能接续。
+
+## 2026-12-05 — dev DSH Web 委派桥接
+
+- 增加 `AGENT_DSH_BRIDGE_SOCKET` Full Access 路径：RCM 只负责队列、租约和任务状态，已运行的 dev DSH Web 创建原生 Session 并执行；工具审批留在 DSH owner UI。
+- 通过 `/run/rcm-dev-agent/bridge.sock` 的受限 systemd socket proxy 和 dev-owned 内部 socket 交接，不向 RCM 下发 Web token、模型 key 或 GitHub 凭据；普通 `exec` 仍走独立 worker。
+- 增加 idmapped workspace view、插件协议回归和本地固定模型测试；模型网关当前配额与 DeepSeek 402 仍限制真实模型验收。

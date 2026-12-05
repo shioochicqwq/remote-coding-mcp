@@ -1,0 +1,15 @@
+[Unit]
+Description=RCM to dev DSH Web bridge
+Before=rcm-dev-agent.service
+
+[Socket]
+ListenStream=/run/rcm-dev-agent/bridge.sock
+DirectoryMode=0755
+SocketUser=dev
+SocketGroup=remote-coding-mcp
+SocketMode=0660
+RemoveOnStop=yes
+FileDescriptorName=rcm-dev-agent
+
+[Install]
+WantedBy=sockets.target
