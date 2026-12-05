@@ -193,6 +193,46 @@ export function apply(ctx, config = {}) {
     let headerSeen = false
     lineReader(socket, async request => {
       if (!consumer) {
+        if (request?.type === 'list') {
+          headerSeen = true
+          try {
+            const listed = await ctx.sessionController.list({}, AbortSignal.timeout(5000))
+            const workspaceFromCwd = cwd => {
+              if (typeof cwd !== 'string') return undefined
+              const relative = path.relative(visibleRoot, cwd)
+              const match = /^(ws_[a-f0-9]{24})\/checkout(?:\/|$)/.exec(relative)
+              return match?.[1]
+            }
+            const sessions = (Array.isArray(listed?.items) ? listed.items : [])
+              .filter(item => item && typeof item.sessionId === 'string')
+              .sort((a, b) => Number(b.updatedAt ?? 0) - Number(a.updatedAt ?? 0))
+              .slice(0, 100)
+              .map(item => {
+                const values = item.projections?.values ?? {}
+                const model = values.modelSelection?.lastUsed ?? values.modelSelection?.next
+                return {
+                  session_id: item.sessionId,
+                  cwd: typeof item.cwd === 'string' ? cleanText(item.cwd, 512) : undefined,
+                  workspace_id: workspaceFromCwd(item.cwd),
+                  updated_at: Number.isSafeInteger(item.updatedAt) ? item.updatedAt : undefined,
+                  running: item.running === true,
+                  agent_available: item.agentAvailable === true,
+                  blank: item.blank === true,
+                  origin: item.origin === 'subagent' ? 'subagent' : undefined,
+                  parent_session_id: typeof item.parentSessionId === 'string' ? item.parentSessionId : undefined,
+                  format_status: item.formatStatus === 'migration-required' ? 'migration-required' : item.formatStatus === 'current' ? 'current' : undefined,
+                  title: typeof values.title === 'string' ? cleanText(values.title, 240) : undefined,
+                  model: model && typeof model.provider === 'string' && typeof model.model === 'string'
+                    ? { provider: cleanText(model.provider, 80), model: cleanText(model.model, 120) } : undefined,
+                }
+              })
+            send(socket, { type: 'sessions', sessions })
+          } catch {
+            send(socket, { type: 'error', error: 'The dev DSH session list is unavailable.' })
+          }
+          socket.end()
+          return
+        }
         if (!request || request.type !== 'start' || !TASK_ID.test(request.taskId) || !WORKSPACE_ID.test(request.workspaceId) ||
             typeof request.prompt !== 'string' || !request.prompt.trim() || request.prompt.length > 32768) {
           socket.end(JSON.stringify({ type: 'error', error: 'Invalid RCM bridge request.' }) + '\n')

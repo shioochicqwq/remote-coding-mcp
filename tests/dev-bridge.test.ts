@@ -4,7 +4,7 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
-import { createDevBridgeAgentAdapter } from '../src/delegation/dev-bridge.js'
+import { createDevBridgeAgentAdapter, listDevSessions } from '../src/delegation/dev-bridge.js'
 import type { ServerConfig } from '../src/config.js'
 import type { WorkspaceManager } from '../src/workspace/manager.js'
 
@@ -69,6 +69,32 @@ test('dev DSH bridge maps session, progress, tool, approval and final result', a
     assert.ok(events.some(event => (event as { kind: string }).kind === 'session'))
     assert.ok(events.some(event => (event as { kind: string }).kind === 'approval'))
     assert.ok(events.some(event => (event as { kind: string }).kind === 'tool'))
+  } finally {
+    await new Promise<void>(resolve => { server.close(() => resolve()) })
+    await fs.rm(root, { recursive: true, force: true })
+  }
+})
+
+test('dev DSH bridge reads metadata but not transcript fields', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'rcm-dev-bridge-'))
+  const socketPath = path.join(root, 'bridge.sock')
+  const server = lineServer((line, socket) => {
+    assert.equal(line.type, 'list')
+    socket.end(JSON.stringify({ type: 'sessions', sessions: [{
+      session_id: 'f3ef4b7e-862b-4b39-a35f-af348578209f', cwd: '/home/dev/private/project', updated_at: 123, running: false,
+      agent_available: true, blank: false, title: 'Fixture title', model: { provider: 'fixture', model: 'fixture' },
+      prompt: 'must not be returned', transcript: 'must not be returned',
+    }] }) + '\n')
+  })
+  await new Promise<void>(resolve => server.listen(socketPath, resolve))
+  try {
+    const sessions = await listDevSessions(socketPath)
+    assert.deepEqual(sessions, [{
+      session_id: 'f3ef4b7e-862b-4b39-a35f-af348578209f', cwd: '/home/dev/private/project', workspace_id: undefined, updated_at: 123,
+      running: false, agent_available: true, blank: false, origin: undefined, parent_session_id: undefined,
+      format_status: undefined, title: 'Fixture title', model: { provider: 'fixture', model: 'fixture' },
+    }])
+    assert.ok(!JSON.stringify(sessions).includes('must not be returned'))
   } finally {
     await new Promise<void>(resolve => { server.close(() => resolve()) })
     await fs.rm(root, { recursive: true, force: true })

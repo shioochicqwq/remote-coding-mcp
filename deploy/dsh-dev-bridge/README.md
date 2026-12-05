@@ -43,6 +43,8 @@ AGENT_DSH_BRIDGE_DEFAULT_MODEL=deepseek-flash
 
 5. Restart the dev DSH Web service only after confirming no unsaved interactive work. Restart RCM. The first task creates a dedicated DSH Session; the owner must open that Session in DSH Web to answer approvals. Reusing the same native session is allowed only through the same RCM opaque session ID and only while it is idle.
 
+Set `AGENT_DSH_SESSION_CLIENT_IDS` on RCM to a comma-separated allowlist when a specific trusted OAuth client needs the read-only `agent_dev_sessions` metadata tool. The tool returns session IDs, cwd, workspace mapping, timestamps, running/live flags, title and last model; it never returns prompts, transcripts, tool output or credentials. It is not registered for clients outside the allowlist.
+
 The plugin's `permissionPreset` setting is intentionally omitted in `cordis.yml`; new Sessions inherit the dev profile's native preset. `approvalPolicy: ask` means the bridge does not grant escalation. The owner Web answerer remains the only approval path.
 
 ## Verification

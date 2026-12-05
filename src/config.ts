@@ -7,7 +7,7 @@ import path from 'node:path'
 import { parseDependencyAllowHosts } from './net/host-policy.js'
 import { evaluateRuntimeMatrix, type RuntimeProviderId, type RuntimeToolMode } from './runtime/provider.js'
 
-export const SERVICE_VERSION = '0.5.2-agent.1'
+export const SERVICE_VERSION = '0.5.3-agent.1'
 
 export type AuthMode = 'oauth21' | 'bearer' | 'none'
 export type ExecBackend = 'local' | 'podman' | 'sandbox'
@@ -66,6 +66,8 @@ export interface ServerConfig {
   agentDsh?: AgentDshConfig
   /** Full Access handoff to the already-running dev DSH Web harness. */
   agentDevBridge?: AgentDevBridgeConfig
+  /** OAuth client IDs allowed the read-only dev DSH session listing. */
+  devSessionClientIds?: string[]
   /** Administrator-provisioned Linux subprocess service for ordinary full-access runtimes. */
   workerIdentity?: WorkerIdentity
   /**
@@ -303,6 +305,7 @@ export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig 
       uid: Number(process.env.RCM_WORKER_UID),
       workspaceDir: overrides.workspaceDir ?? workspaceDir,
     } : undefined,
+    devSessionClientIds: (process.env.AGENT_DSH_SESSION_CLIENT_IDS ?? '').split(',').map(value => value.trim()).filter(Boolean),
     agentDevBridge: process.env.AGENT_DSH_BRIDGE_SOCKET ? {
       socketPath: path.resolve(process.env.AGENT_DSH_BRIDGE_SOCKET),
       models: (process.env.AGENT_DSH_BRIDGE_MODELS ?? 'gpt-6.2-sol').split(',').map(model => model.trim()).filter(Boolean),
