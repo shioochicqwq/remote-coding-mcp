@@ -20,6 +20,8 @@ export interface AgentDshConfig {
   messagesUrl: string
   modelKeyFile: string
   models: string[]
+  /** Operator-provided read-only copy of DSH `sessions/` used for adoption. */
+  importRoot?: string
 }
 
 const DSH_MANIFEST = 'node_modules/@deepseek-ai/dsh/package.json'
@@ -191,7 +193,8 @@ async function runProcess(launch: ReturnType<typeof buildSandboxLaunch> & { cwd?
   })
   child.stdin.on('error', () => {})
   child.stdin.end(prompt)
-  child.stderr.resume() // Raw diagnostics can contain prompts, paths or upstream data.
+  if (process.env.RCM_AGENT_DEBUG_STDERR === '1') child.stderr.on('data', (chunk: Buffer) => process.stderr.write(chunk))
+  else child.stderr.resume() // Raw diagnostics can contain prompts, paths or upstream data.
   let bytes = 0, count = 0
   let pending = Buffer.alloc(0)
   let streamFailure = false
@@ -231,6 +234,14 @@ export async function createDshAgentAdapter(config: ServerConfig, workspaces: Wo
   const worker = sandbox ? undefined : config.workerIdentity!
   const mode = sandbox ? 'rcm-jail' : 'rcm-full-access'
   const { runtime, node } = cleanLaunch(dsh, sandbox)
+  const importRoot = dsh.importRoot
+  if (importRoot !== undefined) {
+    if (!path.isAbsolute(importRoot) || !statSync(importRoot).isDirectory()) throw new Error('The DSH session import root must be an absolute directory.')
+    const resolvedImport = realpathSync(importRoot)
+    if ([realpathSync(config.workspaceDir), realpathSync(config.dataDir)].some(root => resolvedImport === root || resolvedImport.startsWith(root + path.sep))) {
+      throw new Error('The DSH session import root must be separate from workspace and control storage.')
+    }
+  }
   const roots = [realpathSync(config.workspaceDir), realpathSync(config.dataDir)]
   const within = (root: string, candidate: string) => root === candidate || candidate.startsWith(root + path.sep)
   if (roots.some(root => within(runtime, root) || within(root, runtime) || within(root, node))) {

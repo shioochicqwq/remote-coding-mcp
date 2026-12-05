@@ -212,3 +212,7 @@
 - 工具仅返回原生 session ID、cwd、映射 workspace、更新时间、运行/在线/blank/origin/format 状态、标题和最后模型；不返回 prompt、transcript、工具输出或凭据。Gemini 不注册该工具。
 
 - 追加 `agent_dev_sessions` 的 `offset` 分页，单次上限提升到 500；当前 dev 有 112 个会话目录，旧实现只显示最近 100 条。
+## 2026-12-04 — 旧 DSH 会话导入
+
+- 新增 `agent_sessions` / `agent_adopt`：从只读导入根列出本机旧 DSH 会话，过滤子会话、空白会话和临时测试会话；经显式同意后复制为新 RCM 会话，并把副本的 cwd 重写到沙箱 `/workspace`。
+- DSH headless 会拒绝带 agent preset 的会话；导入时去掉 preset 字段与对应事件，源日志只读。该能力是尽力迁移，不是上游支持的会话升级。
