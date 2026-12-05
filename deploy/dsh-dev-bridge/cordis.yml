@@ -7,8 +7,10 @@
         socketPath: /home/dev/.dsh/run/rcm-dev-agent.sock
         visibleRoot: /home/dev/rcm-workspaces
         statePath: /home/dev/.dsh/run/rcm-dev-agent-sessions.json
-        defaultModel: gpt-6.2-sol
+        defaultModel: deepseek-flash
         models:
+          - id: deepseek-flash
+            provider: deepseek-official
           - id: gpt-6.2-sol
             provider: cpa
         approvalPolicy: ask

@@ -37,8 +37,8 @@ It is a host's authorized view, not a new secret store. The whole workspace volu
 
 ```dotenv
 AGENT_DSH_BRIDGE_SOCKET=/run/rcm-dev-agent/bridge.sock
-AGENT_DSH_BRIDGE_MODELS=gpt-6.2-sol
-AGENT_DSH_BRIDGE_DEFAULT_MODEL=gpt-6.2-sol
+AGENT_DSH_BRIDGE_MODELS=deepseek-flash,gpt-6.2-sol
+AGENT_DSH_BRIDGE_DEFAULT_MODEL=deepseek-flash
 ```
 
 5. Restart the dev DSH Web service only after confirming no unsaved interactive work. Restart RCM. The first task creates a dedicated DSH Session; the owner must open that Session in DSH Web to answer approvals. Reusing the same native session is allowed only through the same RCM opaque session ID and only while it is idle.
