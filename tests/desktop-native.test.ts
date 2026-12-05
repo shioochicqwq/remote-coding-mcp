@@ -35,7 +35,7 @@ test('native user-mode MCP handshake, real Git clone, file tools and shell on de
     deploymentProfile: 'development', execBackend: 'local',
     authMode: 'bearer', bearerToken, allowedRepos: [repo], githubToken: '',
     runtimeProvider: 'native', runtimeToolMode: 'compatible', enabledRuntimeProviders: ['native'],
-    maxJobTimeoutMs: 15_000, modelBrokerSocket: '',
+    maxJobTimeoutMs: 15_000,
   })
   const app = await startRemoteCodingServer(config)
   server = app

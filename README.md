@@ -103,6 +103,10 @@ curl -fsSL https://raw.githubusercontent.com/shioochicqwq/remote-coding-mcp/main
 
 macOS / Windows 原生 CI 与便携包构建已通过；实际公网隧道与 Windows 普通用户 OAuth 连接仍需验收。便携包目前是 CI 构建产物，尚非正式桌面发行版。Termux 尚需设备验证。
 
+## 将任务委派给本地 Agent
+
+启用 Linux 沙箱中的 DSH 委派后，可在 ChatGPT / Gemini 的当前聊天通过 `agent_submit` 提交完整开发任务，用 `agent_status` 查看结果，再用 `agent_message` 在同一个 Agent 会话追加修正。它与 `exec` 及工作区的 `runtime_provider` 是不同的能力。默认关闭，不自动发布或部署；详见[配置、工具及例子](docs/AGENT-DELEGATION.md)。
+
 ## 编码工具与运行时
 
 ```text
@@ -154,7 +158,7 @@ Native 提供 `open_workspace`、`list_workspaces`、`read`、`grep`、`write`�
 ## 进阶文档
 
 - [部署与升级](docs/DEPLOYMENT.md) · [运行时工具](docs/RUNTIMES.md) · [安全模型](docs/SECURITY.md)
-- [架构](docs/ARCHITECTURE.md) · [Model Broker](docs/MODELS.md) · [故障排查](docs/TROUBLESHOOTING.md)
+- [架构](docs/ARCHITECTURE.md) · [故障排查](docs/TROUBLESHOOTING.md)
 - [Harness 复用决策](docs/REUSE-DECISION.md) · [参与贡献](CONTRIBUTING.md) · [安全报告](SECURITY.md) · [MIT License](LICENSE)
 
 ## 致谢

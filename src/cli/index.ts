@@ -11,7 +11,6 @@ import { isServiceAction, runLogs, runServiceAction, runStatus } from './service
 import { runClient } from './client.js'
 import { runWorkspace } from './workspace.js'
 import { runRuntime } from './runtime.js'
-import { runModel } from './model.js'
 import { runProxy } from './proxy.js'
 import { runUi } from './ui.js'
 import { runUninstall } from './uninstall.js'
@@ -41,7 +40,6 @@ export const MAIN_USAGE = [
   'Advanced & low-level commands:',
   '  client create|export|list|revoke          manage OAuth clients directly',
   '  workspace list|clean|share|unshare        inspect, clean, or share workspace checkouts',
-  '  model setup|status|test                   configure, inspect and probe the model broker',
   '  proxy init <caddy|cloudflared|tailscale>  generate HTTPS reverse-proxy config snippets',
   '  serve                                    start configured OAuth service in foreground (Termux / experimental Windows)',
   '  dev [--init]                              start local dev server with .env loading',
@@ -145,7 +143,6 @@ export async function main(argv: readonly string[]): Promise<number> {
     if (command === 'client') return await runClient(rest)
     if (command === 'workspace') return await runWorkspace(rest)
     if (command === 'runtime') return await runRuntime(rest)
-    if (command === 'model') return await runModel(rest)
     if (command === 'proxy') return await runProxy(rest)
     if (command === 'uninstall') return await runUninstall(rest)
     throw new CliError(`Unknown command "${command}".`, 'Run "rcm --help" to list commands.')

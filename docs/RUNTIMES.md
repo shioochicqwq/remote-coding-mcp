@@ -1,6 +1,6 @@
 # Pluggable Harness Runtimes
 
-A **Coding Runtime** in Remote Coding MCP is the **tool and execution layer** (file I/O, search, editing, and shell execution) — **not AI model selection**. Model reasoning stays in Gemini App (or your MCP client); optional external model calls are configured separately through the Model Broker ([`MODELS.md`](MODELS.md)).
+A **Coding Runtime** in Remote Coding MCP is the **tool and execution layer** (file I/O, search, editing, and shell execution) — **not AI model selection**. Model reasoning stays in Gemini App (or your MCP client). For complete local Agent turns, see [Agent delegation](AGENT-DELEGATION.md).
 
 Remote Coding MCP separates three independent dimensions and binds the coding harness **per workspace** at creation time:
 

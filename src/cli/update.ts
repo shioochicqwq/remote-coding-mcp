@@ -22,7 +22,6 @@ import {
   type Output,
 } from './util.js'
 import { isFullAccess, loadServerEnv, waitForHealth } from './serverenv.js'
-import { inspectSystemdUnit, MODEL_BROKER_UNIT } from './model.js'
 import { nodeVersionOk } from './probe.js'
 
 export function updateHelp(): string {
@@ -291,28 +290,6 @@ export async function runUpdate(argv: readonly string[]): Promise<number> {
     }
     await run(systemctl, ['enable', `${layout.unitName}.service`], { timeoutMs: 30_000 })
 
-    let modelBrokerRestarted: boolean | null = null
-    let modelBrokerError: string | null = null
-    const [modelSvc, modelSock] = await Promise.all([
-      inspectSystemdUnit(`${MODEL_BROKER_UNIT}.service`),
-      inspectSystemdUnit(`${MODEL_BROKER_UNIT}.socket`),
-    ])
-    const modelBrokerActiveOrEnabled =
-      (modelSvc.available && (modelSvc.activeState === 'active' || modelSvc.unitFileState === 'enabled')) ||
-      (modelSock.available && (modelSock.activeState === 'active' || modelSock.unitFileState === 'enabled'))
-    if (modelBrokerActiveOrEnabled) {
-      const modelRestart = await run(systemctl, ['restart', `${MODEL_BROKER_UNIT}.service`], { timeoutMs: 30_000 })
-      if (modelRestart.code === 0) {
-        modelBrokerRestarted = true
-      } else {
-        modelBrokerRestarted = false
-        modelBrokerError = firstLine(modelRestart.stderr) || `exit ${modelRestart.code}`
-        output.warn(
-          `failed to restart ${MODEL_BROKER_UNIT}.service (${modelBrokerError}); run "sudo systemctl restart ${MODEL_BROKER_UNIT}.service" and check "rcm model status"`,
-        )
-      }
-    }
-
     if (output.json) {
       output.jsonOut({
         from: currentVersion,
@@ -321,8 +298,6 @@ export async function runUpdate(argv: readonly string[]): Promise<number> {
         release_dir: targetRelease,
         health: health.health,
         isolation: fullAccessBefore ? 'none (full access)' : 'bubblewrap sandbox',
-        model_broker_restarted: modelBrokerRestarted,
-        model_broker_error: modelBrokerError,
         rolled_back: false,
       })
     } else {
@@ -330,9 +305,6 @@ export async function runUpdate(argv: readonly string[]): Promise<number> {
       output.line(`release: ${targetRelease}`)
       output.line(`health:  ok, version ${health.health?.version ?? 'unknown'} on ${env.host}:${env.port}`)
       output.line(`isolation: ${fullAccessBefore ? 'none (full access)' : 'bubblewrap sandbox'} (preserved from isolated.env)`)
-      if (modelBrokerRestarted === true) {
-        output.line(`model-broker: restarted ${MODEL_BROKER_UNIT}.service`)
-      }
     }
     return 0
   } catch (error) {

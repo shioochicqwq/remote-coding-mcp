@@ -55,7 +55,7 @@ export function configHelp(): string {
     '  endpoint    Update public HTTPS endpoint and reverse proxy configuration',
     '  runtime     Switch or configure coding runtimes',
     '  gemini      View, register, or rotate the Gemini OAuth connection',
-    '  advanced    Show pointers for model broker and low-level environment settings',
+    '  advanced    Show pointers for low-level environment settings',
   ].join('\n')
 }
 
@@ -364,7 +364,6 @@ export async function applyConfigSection(
   // advanced
   output.line('Advanced settings:')
   output.line(`  Environment file:  ${layout.envFile}`)
-  output.line('  Model broker:      rcm model setup | status | test')
   output.line('  Multi-runtime:     rcm runtime detect | status | use | enable | disable')
   output.line('  Reverse proxy:     rcm proxy init caddy | cloudflared | tailscale')
   output.line('  OAuth clients:     rcm client create | export | list | revoke')
@@ -440,7 +439,7 @@ export async function runConfig(argv: readonly string[]): Promise<number> {
       const menu: PromptChoice<ConfigSection>[] = [
         ...(isDarwin ? [] : linuxSettings),
         { value: 'gemini', label: 'Gemini connection', detail: 'view, register, or rotate Gemini OAuth client' },
-        { value: 'advanced', label: 'Advanced settings', detail: 'model broker, env file, low-level tools' },
+        { value: 'advanced', label: 'Advanced settings', detail: 'env file, low-level tools' },
       ]
       section = await prompter.choose<ConfigSection>('What would you like to configure?', menu, isDarwin ? 'advanced' : 'endpoint')
     }

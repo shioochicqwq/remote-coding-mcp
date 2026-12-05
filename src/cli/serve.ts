@@ -45,7 +45,7 @@ export async function runServe(argv: readonly string[]): Promise<number> {
     const { loadConfig } = await import('../config.js')
     const { startRemoteCodingServer } = await import('../server.js')
     const running = await startRemoteCodingServer(loadConfig({ githubToken, oauthAdminPassword,
-      ...(windows ? { allowWindowsOAuth: true, runtimeProvider: 'native' as const, runtimeToolMode: 'compatible' as const, enabledRuntimeProviders: ['native' as const], runtimeInstallPath: '', runtimeInstallPaths: {}, modelBrokerSocket: '' } : {}),
+      ...(windows ? { allowWindowsOAuth: true, runtimeProvider: 'native' as const, runtimeToolMode: 'compatible' as const, enabledRuntimeProviders: ['native' as const], runtimeInstallPath: '', runtimeInstallPaths: {} } : {}),
     }))
     console.log('WARNING: Jobs share the current OS account, files and network; no execution sandbox.')
     console.log(`RCM listening on ${running.baseUrl}/mcp (Ctrl+C to stop)`)

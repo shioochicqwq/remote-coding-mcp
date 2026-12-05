@@ -1,0 +1,586 @@
+import crypto from 'node:crypto'
+import fs from 'node:fs/promises'
+import path from 'node:path'
+import type { ServerConfig } from '../config.js'
+import { listManualClients } from '../auth/client-registry.js'
+import { WORKSPACE_ID } from '../workspace/grants.js'
+import type { WorkspaceManager, WorkspaceLease } from '../workspace/manager.js'
+import type { WorkspaceRecord } from '../workspace/store.js'
+import { DelegationStore, NATIVE_ID, SESSION_ID, TASK_ID, type DelegationTask, type DelegationEvent, type SnapshotDto } from './store.js'
+
+export type AgentHarnessId = 'dsh' | 'codex' | 'pi'
+export type AgentEvent =
+  | { kind: 'session'; nativeSessionId: string }
+  | { kind: 'progress'; text: string }
+  | { kind: 'tool'; name: string; command?: string; exitCode?: number; status?: string }
+  | { kind: 'approval'; text: string }
+export interface AgentWorkspaceSnapshot {
+  branch?: string
+  commit?: string
+  changes: { path: string; status: string }[]
+  diffStat?: string
+  truncated?: boolean
+}
+export interface AgentAdapter {
+  id: AgentHarnessId
+  models: readonly string[]
+  defaultModel: string
+  run(input: {
+    workspace: WorkspaceRecord
+    sessionDirectory: string
+    nativeSessionId?: string
+    model: string
+    prompt: string
+    signal: AbortSignal
+    emit: (event: AgentEvent) => Promise<void>
+  }): Promise<{ exitCode: number | null; signal?: string | null; finalReport?: string; failure?: string }>
+  /** Optional offline read-only observation, called while the manager holds the write lease. */
+  snapshot?(workspace: WorkspaceRecord): Promise<AgentWorkspaceSnapshot>
+}
+
+type SubmitInput = {
+  workspaceId: string; prompt: string; harness?: string; model?: string; sessionId?: string;
+  timeoutMs?: number; requestId?: string;
+}
+type Stop = 'cancelled' | 'timed_out' | 'interrupted'
+type Session = { id: string; principal: string; workspaceId: string; harness: AgentHarnessId; model: string; nativeId?: string }
+interface Pending {
+  id: string
+  workspaceId: string
+  sessionId: string
+  principal: string
+  prompt: string
+  controller: AbortController
+  timer: NodeJS.Timeout
+  launched: boolean
+  finalizing: boolean
+  stop?: Stop
+  done: Promise<void>
+  resolve: () => void
+}
+
+const MAX_PENDING = 32
+export const MAX_TASK_RECORDS = 1024
+const MAX_PENDING_PER_PRINCIPAL = 8
+const MAX_PROMPT_BYTES = 32 * 1024
+const MAX_EVENT_COUNT = 128
+const MAX_EVENT_BYTES = 64 * 1024
+const MAX_REPORT_BYTES = 16 * 1024
+const MAX_PAGE = 32
+const MAX_WAITERS = 128
+const MAX_WAIT_MS = 10_000
+const MAX_LIST = 50
+const MAX_SNAPSHOT_CHANGES = 64
+const DEFAULT_TIMEOUT_MS = 15 * 60_000
+const MAX_TIMEOUT_MS = 60 * 60_000
+const TERMINAL = (task: DelegationTask): boolean => task.status !== 'queued' && task.status !== 'running'
+
+function id(prefix: string): string {
+  return `${prefix}_${crypto.randomBytes(12).toString('hex')}`
+}
+
+function hash(parts: readonly unknown[]): string {
+  return crypto.createHash('sha256').update(JSON.stringify(parts)).digest('hex')
+}
+
+function boundedInteger(value: number | undefined, fallback: number, max: number, min = 0): number {
+  if (value === undefined) return fallback
+  if (!Number.isSafeInteger(value) || value < min || value > max) throw new Error(`Value must be an integer between ${min} and ${max}.`)
+  return value
+}
+
+function excerpt(text: string, maxBytes: number): string {
+  // Limit the initial allocation even if a faulty adapter sends an enormous string.
+  const bytes = Buffer.from(text.slice(0, maxBytes), 'utf8')
+  if (bytes.length <= maxBytes) return bytes.toString('utf8')
+  let end = maxBytes
+  while (end > 0 && (bytes[end] & 0xc0) === 0x80) end--
+  return bytes.subarray(0, end).toString('utf8')
+}
+
+export class AgentManager {
+  private readonly store: DelegationStore
+  private readonly tasks = new Map<string, DelegationTask>()
+  private readonly sessions = new Map<string, Session>()
+  private readonly requests = new Map<string, string>()
+  private readonly pending = new Map<string, Pending>()
+  private readonly dispatching = new Set<string>()
+  private readonly waiters = new Map<string, Set<() => void>>()
+  private readonly slotWaiters: (() => void)[] = []
+  private waiterCount = 0
+  private slots = 0
+  private mutation: Promise<unknown> = Promise.resolve()
+  private initialized = false
+  private closing = false
+  private storageFailed = false
+  private readonly maxTimeoutMs: number
+  private readonly defaultTimeoutMs: number
+  private readonly maxRunning: number
+
+  constructor(
+    private readonly config: ServerConfig,
+    private readonly workspaces: WorkspaceManager,
+    private readonly adapter: AgentAdapter,
+  ) {
+    this.store = new DelegationStore(config.dataDir)
+    this.maxRunning = Math.min(MAX_PENDING, config.maxConcurrentJobs)
+    this.maxTimeoutMs = Math.min(MAX_TIMEOUT_MS, config.maxJobTimeoutMs)
+    this.defaultTimeoutMs = Math.min(DEFAULT_TIMEOUT_MS, this.maxTimeoutMs)
+  }
+
+  async init(): Promise<number> {
+    if (this.initialized || this.closing) throw new Error('Agent manager cannot be initialized twice.')
+    let count = 0
+    const saved = await this.store.init(MAX_TASK_RECORDS)
+    for (const task of saved.sort((a, b) => a.createdAt - b.createdAt)) {
+      const previous = this.sessions.get(task.sessionId)
+      if (previous && (previous.principal !== task.principal || previous.workspaceId !== task.workspaceId ||
+          previous.harness !== task.harness || previous.model !== task.model ||
+          (previous.nativeId && task.nativeSessionId && previous.nativeId !== task.nativeSessionId))) {
+        throw new Error('Inconsistent saved agent session.')
+      }
+      this.sessions.set(task.sessionId, { id: task.sessionId, principal: task.principal, workspaceId: task.workspaceId,
+        harness: task.harness, model: task.model, nativeId: previous?.nativeId ?? task.nativeSessionId })
+      if (task.requestKey) {
+        if (this.requests.has(task.requestKey)) throw new Error('Duplicate saved agent request.')
+        this.requests.set(task.requestKey, task.id)
+      }
+      if (!TERMINAL(task)) {
+        task.status = 'interrupted'
+        task.endedAt = Date.now()
+        task.failure = 'The service stopped before the turn completed.'
+        await this.save(task)
+        count++
+      } else this.tasks.set(task.id, task)
+    }
+    this.initialized = true
+    return count
+  }
+
+  capabilities() {
+    return {
+      harnesses: [{ id: this.adapter.id, models: [...this.adapter.models], default_model: this.adapter.defaultModel, interactive_approval: false }],
+      limits: {
+        max_saved_tasks: MAX_TASK_RECORDS, max_pending: MAX_PENDING, max_pending_per_principal: MAX_PENDING_PER_PRINCIPAL,
+        max_running: this.maxRunning, max_prompt_bytes: MAX_PROMPT_BYTES, max_timeout_ms: this.maxTimeoutMs,
+        default_timeout_ms: this.defaultTimeoutMs, max_event_count: MAX_EVENT_COUNT, max_event_bytes: MAX_EVENT_BYTES,
+        max_status_events: MAX_PAGE, max_status_wait_ms: MAX_WAIT_MS, max_list: MAX_LIST,
+      },
+    }
+  }
+
+  private serialize<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.mutation.then(fn, fn)
+    this.mutation = next.catch(() => {})
+    return next
+  }
+
+  private async ownerWorkspace(principal: string, workspaceId: string): Promise<WorkspaceRecord> {
+    const unavailable = () => new Error('Owned workspace not found.')
+    if (typeof principal !== 'string' || !principal || principal.length > 256 || !WORKSPACE_ID.test(workspaceId)) throw unavailable()
+    try {
+      if (this.config.oauthClientRegistry && !(await listManualClients(this.config.oauthClientRegistry))
+        .some(client => client.clientId === principal)) throw unavailable()
+      const ws = await this.workspaces.requireWorkspace(workspaceId, principal)
+      if (ws.id !== workspaceId || ws.principal !== principal ||
+          path.resolve(ws.checkoutDir) !== path.resolve(this.config.workspaceDir, workspaceId, 'checkout')) throw unavailable()
+      return ws
+    } catch { throw unavailable() }
+  }
+
+  private async checkCheckout(ws: WorkspaceRecord): Promise<void> {
+    const root = await fs.realpath(this.config.workspaceDir)
+    const parent = path.join(root, ws.id)
+    if (!(await fs.lstat(parent)).isDirectory()) throw new Error('Unsafe workspace checkout parent.')
+    const canonical = path.join(parent, 'checkout')
+    if (await fs.realpath(ws.checkoutDir) !== canonical || !(await fs.lstat(canonical)).isDirectory()) {
+      throw new Error('Unsafe workspace checkout.')
+    }
+  }
+
+  private assertAccepting(): void {
+    if (!this.initialized || this.closing || this.storageFailed) throw new Error('Agent delegation is unavailable.')
+  }
+
+  private async save(task: DelegationTask, create = false): Promise<void> {
+    try { await this.store.save(task, create) } catch {
+      this.storageFailed = true
+      throw new Error('Agent task state could not be saved.')
+    }
+    this.tasks.set(task.id, task)
+    this.notify(task.id)
+  }
+
+  async submit(principal: string, input: SubmitInput) {
+    this.assertAccepting()
+    if (typeof input.prompt !== 'string' || !input.prompt.trim() || input.prompt.includes('\0') ||
+        Buffer.byteLength(input.prompt) > MAX_PROMPT_BYTES) throw new Error(`Provide a non-empty prompt up to ${MAX_PROMPT_BYTES} bytes.`)
+    if (input.requestId !== undefined && (typeof input.requestId !== 'string' || !/^[\x21-\x7e]{1,128}$/.test(input.requestId))) {
+      throw new Error('request_id must contain 1–128 visible ASCII characters without spaces.')
+    }
+    const timeoutMs = boundedInteger(input.timeoutMs, this.defaultTimeoutMs, this.maxTimeoutMs, 1000)
+    const ws = await this.ownerWorkspace(principal, input.workspaceId)
+    return this.serialize(async () => {
+      this.assertAccepting()
+      const session = input.sessionId === undefined ? undefined : this.sessions.get(input.sessionId)
+      if (input.sessionId !== undefined && (!session || session.principal !== principal || session.workspaceId !== ws.id)) {
+        throw new Error('Agent session not found.')
+      }
+      const harness = input.harness ?? session?.harness ?? this.adapter.id
+      if (harness !== this.adapter.id || (session && harness !== session.harness)) throw new Error('Agent harness is unavailable.')
+      const model = input.model ?? session?.model ?? this.adapter.defaultModel
+      if (!this.adapter.models.includes(model) || (session && model !== session.model)) throw new Error('Agent model is unavailable.')
+      const fingerprint = hash([ws.id, input.sessionId, harness, model, timeoutMs, input.prompt])
+      const requestKey = input.requestId === undefined ? undefined : hash([principal, input.requestId])
+      const previousId = requestKey ? this.requests.get(requestKey) : undefined
+      if (previousId) {
+        const previous = this.tasks.get(previousId)!
+        if (previous.fingerprint !== fingerprint) throw new Error('request_id already refers to a different agent request.')
+        return this.summary(previous)
+      }
+      if (session && [...this.pending.values()].some(task => task.sessionId === session.id)) {
+        throw new Error('An agent turn is already active for this session.')
+      }
+      if (session && !session.nativeId) throw new Error('This agent session did not establish a resumable session.')
+      if (this.pending.size >= MAX_PENDING || [...this.pending.values()].filter(task => task.principal === principal).length >= MAX_PENDING_PER_PRINCIPAL) {
+        throw new Error('Agent task queue is full. Try again after a pending task completes.')
+      }
+      if (this.tasks.size >= MAX_TASK_RECORDS) throw new Error('Agent history is full; ask the operator to archive completed task records offline.')
+      const task: DelegationTask = {
+        id: id('agent_task'), sessionId: session?.id ?? id('agent_session'), workspaceId: ws.id, principal,
+        harness, model, status: 'queued', createdAt: Date.now(), startedAt: null, endedAt: null,
+        timeoutMs, exitCode: null, signal: null, requestKey, fingerprint, events: [], outputCapped: false,
+      }
+      await this.save(task, true)
+      if (requestKey) this.requests.set(requestKey, task.id)
+      if (!session) this.sessions.set(task.sessionId, { id: task.sessionId, principal, workspaceId: ws.id, harness, model })
+      const controller = new AbortController()
+      let resolve!: () => void
+      const done = new Promise<void>(finish => { resolve = finish })
+      const timer = setTimeout(() => this.stop(pending, 'timed_out'), Math.max(0, task.createdAt + timeoutMs - Date.now()))
+      const pending: Pending = { id: task.id, workspaceId: ws.id, sessionId: task.sessionId, principal,
+        prompt: input.prompt, controller, timer, launched: false, finalizing: false, done, resolve }
+      this.pending.set(task.id, pending)
+      if (this.closing) this.stop(pending, 'interrupted')
+      else this.dispatch(ws.id)
+      return this.summary(task)
+    })
+  }
+
+  async message(principal: string, sessionId: string, prompt: string, options: { timeoutMs?: number; requestId?: string } = {}) {
+    this.assertAccepting()
+    const session = SESSION_ID.test(sessionId) ? this.sessions.get(sessionId) : undefined
+    if (!session || session.principal !== principal) throw new Error('Agent session not found.')
+    return this.submit(principal, { workspaceId: session.workspaceId, sessionId, prompt, ...options })
+  }
+
+  private dispatch(workspaceId: string): void {
+    if (this.closing || this.dispatching.has(workspaceId)) return
+    const next = [...this.pending.values()].find(item => item.workspaceId === workspaceId && !item.stop && !item.launched)
+    if (!next) return
+    this.dispatching.add(workspaceId)
+    next.launched = true
+    void this.run(next).finally(() => {
+      this.dispatching.delete(workspaceId)
+      this.complete(next)
+      this.dispatch(workspaceId)
+    }).catch(() => { /* runner and storage errors are handled inside run */ })
+  }
+
+  private async acquireSlot(signal: AbortSignal): Promise<boolean> {
+    if (signal.aborted) return false
+    if (this.slots < this.maxRunning) {
+      this.slots++
+      return true
+    }
+    return new Promise<boolean>(resolve => {
+      const grant = () => {
+        signal.removeEventListener('abort', cancel)
+        this.slots++
+        resolve(true)
+      }
+      const cancel = () => {
+        const index = this.slotWaiters.indexOf(grant)
+        if (index !== -1) this.slotWaiters.splice(index, 1)
+        resolve(false)
+      }
+      this.slotWaiters.push(grant)
+      signal.addEventListener('abort', cancel, { once: true })
+    })
+  }
+
+  private releaseSlot(): void {
+    this.slots--
+    this.slotWaiters.shift()?.()
+  }
+
+  private async run(pending: Pending): Promise<void> {
+    const { signal } = pending.controller
+    let lease: WorkspaceLease | undefined
+    let hasSlot = false
+    let result: Awaited<ReturnType<AgentAdapter['run']>> | undefined
+    let failure: string | undefined
+    let before: SnapshotDto | undefined
+    let after: SnapshotDto | undefined
+    try {
+      if (signal.aborted) return
+      lease = await this.workspaces.acquireWorkspaceLease(pending.workspaceId, 'write', { timeoutMs: Infinity, signal })
+      hasSlot = await this.acquireSlot(signal)
+      if (!hasSlot || signal.aborted) return
+      if (this.storageFailed) throw new Error('Agent task storage failed.')
+      let ws = await this.ownerWorkspace(pending.principal, pending.workspaceId)
+      await this.checkCheckout(ws)
+      const session = this.sessions.get(pending.sessionId)!
+      const directory = await this.store.sessionDirectory(session.id, !session.nativeId)
+      before = await this.snapshot(ws, session)
+      if (signal.aborted) return
+      await this.serialize(async () => {
+        if (signal.aborted) return
+        const task = this.tasks.get(pending.id)!
+        await this.save({ ...task, status: 'running', startedAt: Date.now() })
+      })
+      // Revalidate after potentially slow snapshot, state write, and lease/slot waiting.
+      ws = await this.ownerWorkspace(pending.principal, pending.workspaceId)
+      await this.checkCheckout(ws)
+      if (signal.aborted) return
+      let acceptingEvents = true
+      try {
+        result = await this.adapter.run({ workspace: ws, sessionDirectory: directory, nativeSessionId: session.nativeId,
+          model: session.model, prompt: pending.prompt, signal,
+          emit: event => acceptingEvents ? this.emit(pending, session, event) : Promise.resolve() })
+      } finally {
+        acceptingEvents = false
+        // This timer bounds the turn, not the best-effort observation after the child exits.
+        clearTimeout(pending.timer)
+        pending.finalizing = true
+        after = await this.snapshot(ws, session)
+      }
+    } catch {
+      if (!signal.aborted) failure = 'The agent turn could not be completed.'
+    } finally {
+      clearTimeout(pending.timer)
+      pending.finalizing = true
+      try { await this.finish(pending, result, failure, before, after) }
+      finally {
+        lease?.release()
+        if (hasSlot) this.releaseSlot()
+      }
+    }
+  }
+
+  private async snapshot(ws: WorkspaceRecord, session: Session): Promise<SnapshotDto | undefined> {
+    if (!this.adapter.snapshot) return undefined
+    try {
+      const result = await this.adapter.snapshot(ws)
+      const clean = (s: string, n: number) => this.clean(s, n, session.nativeId)
+      return {
+        branch: result.branch === undefined ? undefined : clean(result.branch, 256),
+        commit: result.commit === undefined ? undefined : clean(result.commit, 128),
+        changes: result.changes.slice(0, MAX_SNAPSHOT_CHANGES).map(change => ({ path: clean(change.path, 512), status: clean(change.status, 16) })),
+        diff_stat: result.diffStat === undefined ? undefined : clean(result.diffStat, 2048),
+        truncated: Boolean(result.truncated || result.changes.length > MAX_SNAPSHOT_CHANGES),
+      }
+    } catch { return undefined }
+  }
+
+  private clean(value: string, maxBytes: number, nativeId?: string): string {
+    let text = value.slice(0, maxBytes * 2)
+    for (const secret of [nativeId, this.config.githubToken, this.config.oauthAdminPassword, this.config.bearerToken,
+      this.config.dataDir, this.config.workspaceDir]) {
+      if (secret && secret !== path.parse(secret).root) text = text.split(secret).join('[redacted]')
+    }
+    return excerpt(text.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, ''), maxBytes)
+  }
+
+  private emit(pending: Pending, session: Session, event: AgentEvent): Promise<void> {
+    return this.serialize(async () => {
+      const task = this.tasks.get(pending.id)!
+      if (TERMINAL(task)) return
+      if (event.kind === 'session') {
+        if (typeof event.nativeSessionId !== 'string' || !NATIVE_ID.test(event.nativeSessionId) ||
+          (session.nativeId && session.nativeId !== event.nativeSessionId)) throw new Error('The agent reported an invalid session identifier.')
+        if (task.nativeSessionId !== event.nativeSessionId) {
+          await this.save({ ...task, nativeSessionId: event.nativeSessionId })
+          session.nativeId = event.nativeSessionId
+        }
+        return
+      }
+      if (task.outputCapped) return
+      const cursor = task.events.length + 1
+      const at = Date.now()
+      const clean = (value: string, max: number) => this.clean(value, max, session.nativeId)
+      const entry: DelegationEvent = event.kind === 'tool' ? {
+        kind: 'tool', cursor, at, name: clean(event.name, 128),
+        command: event.command === undefined ? undefined : clean(event.command, 1024),
+        exit_code: Number.isSafeInteger(event.exitCode) ? event.exitCode : undefined,
+        status: event.status === undefined ? undefined : clean(event.status, 128),
+      } : { kind: event.kind, cursor, at, text: clean(event.text, 1024) }
+      const events = [...task.events, entry]
+      if (events.length > MAX_EVENT_COUNT || Buffer.byteLength(JSON.stringify(events)) > MAX_EVENT_BYTES) {
+        await this.save({ ...task, outputCapped: true })
+      } else await this.save({ ...task, events })
+    })
+  }
+
+  private finish(pending: Pending, result?: Awaited<ReturnType<AgentAdapter['run']>>, runnerFailure?: string,
+    before?: SnapshotDto, after?: SnapshotDto): Promise<void> {
+    return this.serialize(async () => {
+      const task = this.tasks.get(pending.id)!
+      if (TERMINAL(task)) return
+      const nativeId = this.sessions.get(task.sessionId)?.nativeId
+      const exitCode = result && typeof result.exitCode === 'number' && Number.isSafeInteger(result.exitCode) ? result.exitCode : null
+      const failure = pending.stop === 'interrupted' ? 'The service stopped before the turn completed.'
+        : pending.stop === 'timed_out' ? 'The agent task timed out.'
+        : runnerFailure ?? (result?.failure && this.clean(result.failure, 2048, nativeId)) ?? (exitCode !== 0 && !pending.stop ? 'The agent did not complete successfully.' : undefined)
+      await this.save({ ...task,
+        status: pending.stop ?? (!failure && exitCode === 0 && !result?.signal ? 'completed' : 'failed'),
+        endedAt: Date.now(), exitCode,
+        signal: result?.signal ? this.clean(result.signal, 64, nativeId) : null,
+        finalReport: result?.finalReport === undefined ? undefined : this.clean(result.finalReport, MAX_REPORT_BYTES, nativeId),
+        failure: failure || undefined,
+        changes: before || after ? { before, after } : undefined,
+      })
+    })
+  }
+
+  private complete(pending: Pending): void {
+    clearTimeout(pending.timer)
+    this.pending.delete(pending.id)
+    pending.prompt = ''
+    pending.resolve()
+    this.notify(pending.id)
+  }
+
+  private stop(pending: Pending, reason: Stop): void {
+    if (pending.stop || pending.finalizing) return
+    pending.stop = reason
+    pending.controller.abort()
+    this.notify(pending.id)
+    if (!pending.launched) {
+      pending.finalizing = true
+      void this.finish(pending).finally(() => this.complete(pending)).catch(() => {})
+    }
+  }
+
+  private notify(taskId: string): void {
+    for (const fn of this.waiters.get(taskId) ?? []) fn()
+  }
+
+  private async requireTask(principal: string, taskId: string): Promise<DelegationTask> {
+    const task = TASK_ID.test(taskId) ? this.tasks.get(taskId) : undefined
+    if (!task || task.principal !== principal) throw new Error('Agent task not found.')
+    try { await this.ownerWorkspace(principal, task.workspaceId) } catch { throw new Error('Agent task not found.') }
+    return this.tasks.get(taskId)!
+  }
+
+  private summary(task: DelegationTask) {
+    const nativeId = this.sessions.get(task.sessionId)?.nativeId
+    const cleanSnapshot = (snapshot: SnapshotDto | undefined): SnapshotDto | undefined => snapshot && ({
+      ...snapshot, branch: snapshot.branch === undefined ? undefined : this.clean(snapshot.branch, 256, nativeId),
+      diff_stat: snapshot.diff_stat === undefined ? undefined : this.clean(snapshot.diff_stat, 2048, nativeId),
+      changes: snapshot.changes.map(change => ({ ...change, path: this.clean(change.path, 512, nativeId) })),
+    })
+    return {
+      task_id: task.id, session_id: task.sessionId, workspace_id: task.workspaceId,
+      harness: task.harness, model: task.model, status: task.status,
+      created_at: task.createdAt, started_at: task.startedAt, ended_at: task.endedAt, timeout_ms: task.timeoutMs,
+      exit_code: task.exitCode, signal: task.signal,
+      stop_requested: !TERMINAL(task) ? this.pending.get(task.id)?.stop : undefined,
+      final_report: task.finalReport === undefined ? undefined : this.clean(task.finalReport, MAX_REPORT_BYTES, nativeId),
+      failure: task.failure === undefined ? undefined : this.clean(task.failure, 2048, nativeId),
+      changes: task.changes ? { before: cleanSnapshot(task.changes.before), after: cleanSnapshot(task.changes.after) } : undefined,
+    }
+  }
+
+  async status(principal: string, taskId: string, options: { cursor?: number; limit?: number; waitMs?: number; signal?: AbortSignal } = {}) {
+    const cursor = boundedInteger(options.cursor, 0, Number.MAX_SAFE_INTEGER)
+    const limit = boundedInteger(options.limit, 16, MAX_PAGE, 1)
+    const waitMs = boundedInteger(options.waitMs, 0, MAX_WAIT_MS)
+    let task = await this.requireTask(principal, taskId)
+    if (!TERMINAL(task) && cursor >= task.events.length && waitMs > 0 && !options.signal?.aborted) {
+      if (this.waiterCount >= MAX_WAITERS) throw new Error('Too many pending agent status requests.')
+      await new Promise<void>(resolve => {
+        const set = this.waiters.get(taskId) ?? new Set<() => void>()
+        const finish = () => {
+          if (!set.delete(finish)) return
+          this.waiterCount--
+          if (!set.size) this.waiters.delete(taskId)
+          clearTimeout(timer)
+          options.signal?.removeEventListener('abort', finish)
+          resolve()
+        }
+        const timer = setTimeout(finish, waitMs)
+        this.waiters.set(taskId, set)
+        set.add(finish)
+        this.waiterCount++
+        options.signal?.addEventListener('abort', finish, { once: true })
+      })
+      task = await this.requireTask(principal, taskId)
+    }
+    const nativeId = this.sessions.get(task.sessionId)?.nativeId
+    const events = task.events.slice(cursor, cursor + limit).map(event => event.kind === 'tool' ? {
+      ...event,
+      name: this.clean(event.name, 128, nativeId),
+      command: event.command === undefined ? undefined : this.clean(event.command, 1024, nativeId),
+      status: event.status === undefined ? undefined : this.clean(event.status, 128, nativeId),
+    } : { ...event, text: this.clean(event.text, 1024, nativeId) })
+    return { ...this.summary(task), events, cursor, next_cursor: cursor + events.length, total_events: task.events.length,
+      has_more: cursor + events.length < task.events.length, output_capped: task.outputCapped }
+  }
+
+  async cancel(principal: string, taskId: string) {
+    await this.requireTask(principal, taskId)
+    const pending = this.pending.get(taskId)
+    if (pending) {
+      this.stop(pending, 'cancelled')
+      await this.waitBounded(pending.done, 250)
+    }
+    return this.summary(await this.requireTask(principal, taskId))
+  }
+
+  async list(principal: string, workspaceId?: string, limit?: number) {
+    const max = boundedInteger(limit, 20, MAX_LIST, 1)
+    if (workspaceId !== undefined) await this.ownerWorkspace(principal, workspaceId)
+    const tasks: ReturnType<AgentManager['summary']>[] = []
+    const authorized = new Map<string, boolean>()
+    for (const task of [...this.tasks.values()].sort((a, b) => (b.endedAt ?? b.startedAt ?? b.createdAt) - (a.endedAt ?? a.startedAt ?? a.createdAt))) {
+      if (task.principal !== principal || (workspaceId !== undefined && task.workspaceId !== workspaceId)) continue
+      if (!authorized.has(task.workspaceId)) {
+        const allowed = workspaceId !== undefined || await this.ownerWorkspace(principal, task.workspaceId).then(() => true, () => false)
+        authorized.set(task.workspaceId, allowed)
+      }
+      if (!authorized.get(task.workspaceId)) continue
+      tasks.push(this.summary(this.tasks.get(task.id)!))
+      if (tasks.length >= max) break
+    }
+    const compact = tasks.map(({ final_report: _report, changes: _changes, failure: _failure, ...task }) => task)
+    const uniqueSessions = new Map<string, typeof compact[number]>()
+    for (const task of compact) if (!uniqueSessions.has(task.session_id)) uniqueSessions.set(task.session_id, task)
+    const sessions = [...uniqueSessions.values()].map(task => ({
+      session_id: task.session_id, workspace_id: task.workspace_id, harness: task.harness, model: task.model,
+      latest_task_id: task.task_id, status: task.status, updated_at: task.ended_at ?? task.started_at ?? task.created_at,
+      resumable: Boolean(this.sessions.get(task.session_id)?.nativeId) && ![...this.pending.values()].some(item => item.sessionId === task.session_id),
+    }))
+    return { tasks: compact, sessions }
+
+  }
+
+  private async waitBounded(done: Promise<unknown>, ms: number): Promise<boolean> {
+    let timer: NodeJS.Timeout | undefined
+    try {
+      return await Promise.race([done.then(() => true), new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), ms) })])
+    } finally { clearTimeout(timer) }
+  }
+
+  async close(): Promise<void> {
+    this.closing = true
+    // Serialize with admissions, including one that may already have started its atomic write.
+    await this.mutation
+    const pending = [...this.pending.values()]
+    for (const task of pending) this.stop(task, 'interrupted')
+    if (!await this.waitBounded(Promise.all(pending.map(task => task.done)), 5000)) {
+      throw new Error('Could not confirm that all agent turns stopped.')
+    }
+    if (this.storageFailed) throw new Error('Some agent task state could not be saved.')
+  }
+}

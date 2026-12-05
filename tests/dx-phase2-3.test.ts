@@ -212,10 +212,11 @@ test('Caddy import detection never modifies main Caddyfile and rolls back failed
   try {
     const caddyDir = path.join(base, 'caddy')
     const sitesDir = path.join(caddyDir, 'sites-enabled')
-    fs.mkdirSync(sitesDir, { recursive: true })
+    fs.mkdirSync(caddyDir, { mode: 0o755 })
+    fs.mkdirSync(sitesDir, { mode: 0o755 })
     const caddyfile = path.join(caddyDir, 'Caddyfile')
     const originalCaddyfile = `# main\nimport ${sitesDir}/*.caddy\n`
-    fs.writeFileSync(caddyfile, originalCaddyfile, 'utf8')
+    fs.writeFileSync(caddyfile, originalCaddyfile, { encoding: 'utf8', mode: 0o644 })
 
     assert.equal(detectCaddyImportDir(caddyfile), sitesDir)
 
@@ -444,7 +445,8 @@ test('rcm --help groups commands into Getting started, Operations, and Advanced 
   assert.match(MAIN_USAGE, /Getting started:/)
   assert.match(MAIN_USAGE, /Operations:/)
   assert.match(MAIN_USAGE, /Advanced & low-level commands:/)
-  for (const cmd of ['setup', 'connect', 'status', 'doctor', 'config', 'runtime', 'logs', 'update', 'uninstall', 'client', 'workspace', 'model', 'proxy', 'dev', 'start|stop|restart']) {
+  for (const cmd of ['setup', 'connect', 'status', 'doctor', 'config', 'runtime', 'logs', 'update', 'uninstall', 'client', 'workspace', 'proxy', 'dev', 'start|stop|restart']) {
     assert.ok(MAIN_USAGE.includes(cmd), `MAIN_USAGE should include "${cmd}"`)
   }
+  assert.doesNotMatch(MAIN_USAGE, /^\s+model\b/m, 'removed model command must not be advertised')
 })

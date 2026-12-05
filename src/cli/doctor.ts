@@ -34,10 +34,8 @@ import {
 } from './probe.js'
 import { evaluateRuntimeMatrix, type RuntimeProviderId, type RuntimeToolMode } from '../runtime/provider.js'
 import { probeRuntimeProvider } from '../runtime/registry.js'
-import { assertModelBrokerSocketPath } from '../net/model-broker.js'
 import { resolveEnabledRuntimeProviders, resolveProviderInstallPath } from './runtime.js'
 import { inspectRuntimeInstallPath } from './setup-steps.js'
-import { inspectKeyFile, inspectSystemdUnit, MODEL_BROKER_UNIT, modelKeyPaths } from './model.js'
 import {
   dshBridgeEnv,
   fetchHealth,
@@ -103,7 +101,6 @@ export async function runDoctor(layout: Layout, options: DoctorOptions = {}): Pr
 
   checks.push(checkRuntime(layout, tools, userOwned))
   checks.push(await checkRuntimeProvider(env, fullAccess, { localHealth }))
-  checks.push(await checkModelBroker(layout, env))
   checks.push(userOwned
     ? makeCheck('sandbox', 'execution isolation', 'WARN', 'No supported kernel sandbox: jobs and the server share the current account, including its credentials and network.')
     : await checkSandbox(serviceUser, passwd !== null && isRoot(), fullAccess))
@@ -272,90 +269,6 @@ export async function checkRuntimeProvider(
     return makeCheck('runtime-provider', 'coding runtime providers', 'WARN', `${detail}; warnings: ${warnings.join('; ')}`)
   }
   return makeCheck('runtime-provider', 'coding runtime providers', 'PASS', detail)
-}
-
-export async function checkModelBroker(layout: Layout, env: ReturnType<typeof loadServerEnv>): Promise<Check> {
-  const socketPath = env.values.MODEL_BROKER_SOCKET?.trim()
-  if (!socketPath) {
-    return makeCheck('model-broker', 'model broker', 'PASS', 'not configured (optional; call_model disabled)')
-  }
-  const problems: string[] = []
-  const warnings: string[] = []
-  const details: string[] = [`socket=${socketPath}`]
-
-  try {
-    assertModelBrokerSocketPath(socketPath)
-  } catch (error) {
-    return makeCheck(
-      'model-broker',
-      'model broker',
-      'FAIL',
-      error instanceof Error ? error.message : String(error),
-      'Set MODEL_BROKER_SOCKET to a valid absolute Unix socket path (<= 107 bytes) or run "sudo rcm model setup".',
-    )
-  }
-
-  const sockStat = statOrNull(socketPath)
-  if (!sockStat) {
-    problems.push(`socket file is missing (${socketPath})`)
-  } else if (!sockStat.isSocket()) {
-    problems.push(`${socketPath} exists but is not a Unix socket`)
-  } else {
-    details.push(`mode=${octal(sockStat.mode)}`)
-    try {
-      fs.accessSync(socketPath, fs.constants.R_OK | fs.constants.W_OK)
-      details.push('accessible')
-    } catch {
-      warnings.push(`current user cannot access ${socketPath} (check SocketGroup/permissions)`)
-    }
-  }
-
-  const keys = modelKeyPaths(layout)
-  for (const [label, target] of [
-    ['deepseek key', keys.deepseek],
-    ['cpa key', keys.cpa],
-  ] as const) {
-    const info = inspectKeyFile(target)
-    if (!info.exists) {
-      warnings.push(`${label} missing (${target})`)
-    } else if (!info.modeOk) {
-      problems.push(`${label} has mode ${info.mode} (expected 0600)`)
-    }
-  }
-
-  if (which('systemctl')) {
-    const [sockUnit, svcUnit] = await Promise.all([
-      inspectSystemdUnit(`${MODEL_BROKER_UNIT}.socket`),
-      inspectSystemdUnit(`${MODEL_BROKER_UNIT}.service`),
-    ])
-    if (!sockUnit.available || sockUnit.loadState === 'not-found') {
-      warnings.push(`${MODEL_BROKER_UNIT}.socket is not installed`)
-    } else if (sockUnit.activeState !== 'active') {
-      problems.push(`${MODEL_BROKER_UNIT}.socket is ${sockUnit.activeState}/${sockUnit.subState}`)
-    } else {
-      details.push(`systemd socket=${sockUnit.activeState}/${sockUnit.subState}, service=${svcUnit.activeState}/${svcUnit.subState}`)
-    }
-  }
-
-  if (problems.length > 0) {
-    return makeCheck(
-      'model-broker',
-      'model broker',
-      'FAIL',
-      `${details.join(', ')}; ${problems.join('; ')}`,
-      'Run "sudo rcm model setup" or check "rcm model status" and "systemctl status remote-coding-mcp-models.socket".',
-    )
-  }
-  if (warnings.length > 0) {
-    return makeCheck(
-      'model-broker',
-      'model broker',
-      'WARN',
-      `${details.join(', ')}; ${warnings.join('; ')}`,
-      'Run "rcm model status" or "rcm model test" to verify broker health.',
-    )
-  }
-  return makeCheck('model-broker', 'model broker', 'PASS', details.join(', '))
 }
 
 async function checkSandbox(serviceUser: string, runAsServiceUser: boolean, fullAccess: boolean): Promise<Check> {
@@ -935,7 +848,6 @@ async function checkPublicUrl(env: ReturnType<typeof loadServerEnv>, layout: Lay
 const CHECK_IMPACT: Record<string, string> = {
   runtime: 'Missing or outdated runtime dependencies prevent the server or sandbox from starting.',
   'runtime-provider': 'Disabled or misconfigured coding runtimes cannot serve workspace tools.',
-  'model-broker': 'The call_model tool cannot reach upstream models until the broker socket and keys are healthy.',
   sandbox: 'Without a working bubblewrap sandbox, isolated mode refuses to run workspace commands.',
   configuration: 'Invalid isolated.env settings prevent the server from starting or enforcing security policies.',
   permissions: 'Unsafe permissions or ownership can block the service from reading credentials or expose secrets.',

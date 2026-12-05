@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, realpathSync, statSync } from 'node:fs'
+import { closeSync, constants, existsSync, lstatSync, openSync, realpathSync, statSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -20,6 +20,8 @@ export interface SandboxOptions {
   /** Exact checkout directory selected by the broker under a trusted, non-worker-writable parent. */
   workspaceDir: string
   workspaceMode?: 'ro' | 'rw'
+  /** Pin the validated checkout inode into the worker rather than bind by name. */
+  workspaceFd?: number
   /** In-sandbox working directory: `/workspace` (default) or a normalized path below it. */
   workingDir?: string
   /** Trusted absolute executable path inside the sandbox, not a command line. */
@@ -35,6 +37,8 @@ export interface SandboxOptions {
    * namespace stays unshared. The caller must create and tear down the socket.
    */
   egressSocket?: string
+  /** DSH delegation: read-only runtime + policy, a single session's private writable home. */
+  dsh?: { runtimeDir: string; sessionDir: string; policyFile: string }
 }
 
 export interface SandboxLaunch {
@@ -64,6 +68,22 @@ function hostSource(value: string, label: string, kind: 'file' | 'regular' | 'di
 
 function within(root: string, target: string): boolean {
   return target === root || target.startsWith(`${root}/`)
+}
+
+/** Walk the expected checkout from its operator-provisioned root without following either mutable component. */
+export function pinWorkspaceCheckout(root: string, checkout: string): number {
+  const workspaceId = path.basename(path.dirname(checkout))
+  if (!/^ws_[a-f0-9]{24}$/.test(workspaceId) || checkout !== path.join(root, workspaceId, 'checkout')) {
+    throw new Error('Cannot pin a checkout outside the workspace root.')
+  }
+  const dir = constants.O_RDONLY
+  const flags = dir | constants.O_NOFOLLOW | constants.O_DIRECTORY
+  const rootFd = openSync(root, flags)
+  try {
+    const parentFd = openSync(`/proc/self/fd/${rootFd}/${workspaceId}`, flags)
+    try { return openSync(`/proc/self/fd/${parentFd}/checkout`, flags) }
+    finally { closeSync(parentFd) }
+  } finally { closeSync(rootFd) }
 }
 
 export function sandboxWorkingDir(value: string): string {
@@ -142,6 +162,7 @@ export function buildSandboxLaunch(options: SandboxOptions): SandboxLaunch {
     throw new Error('Workspace must be a canonical directory, not a symbolic link.')
   }
   const workspaceMode = options.workspaceMode ?? 'rw'
+  if (options.workspaceFd !== undefined && options.workspaceFd !== 3) throw new Error('Invalid pinned workspace descriptor.')
   if (workspaceMode !== 'ro' && workspaceMode !== 'rw') throw new Error('Invalid workspace mount mode.')
   const workingDir = options.workingDir === undefined ? SANDBOX_WORKSPACE : sandboxWorkingDir(options.workingDir)
   const command = absolutePath(options.command, 'Sandbox command')
@@ -152,7 +173,7 @@ export function buildSandboxLaunch(options: SandboxOptions): SandboxLaunch {
     throw new Error('Sandbox arguments must be strings without NUL bytes.')
   }
 
-  const runtimeMount = (source: string | undefined, label: string, kind: 'file' | 'dir') => {
+  const runtimeMount = (source: string | undefined, label: string, kind: 'file' | 'dir' | 'regular') => {
     if (source === undefined) return undefined
     const resolved = hostSource(source, label, kind)
     if (within(workspace, resolved) || within(resolved, workspace)) {
@@ -170,6 +191,15 @@ export function buildSandboxLaunch(options: SandboxOptions): SandboxLaunch {
     socket: egressSocketSource(options.egressSocket, workspace),
     launcher: egressModuleArtifact('net-launcher.js'),
     bridge: egressModuleArtifact('net-bridge.js'),
+  }
+  const dsh = options.dsh && {
+    runtime: runtimeMount(options.dsh.runtimeDir, 'DSH runtime', 'dir')!,
+    session: runtimeMount(options.dsh.sessionDir, 'DSH session home', 'dir')!,
+    policy: runtimeMount(options.dsh.policyFile, 'DSH policy', 'regular')!,
+  }
+  if (dsh && (!node || !egress || command !== SANDBOX_NODE || options.dsh!.sessionDir !== dsh.session ||
+      within(dsh.runtime, dsh.session) || within(dsh.session, dsh.runtime) || within(dsh.session, dsh.policy))) {
+    throw new Error('Invalid DSH sandbox mounts.')
   }
   if (egress && !node) throw new Error('The dependency egress socket requires the trusted Node executable.')
 
@@ -197,9 +227,18 @@ export function buildSandboxLaunch(options: SandboxOptions): SandboxLaunch {
     '--dev', '/dev', '--size', String(16 * 1024 * 1024), '--tmpfs', '/dev/shm', '--remount-ro', '/dev',
     '--size', String(64 * 1024 * 1024), '--tmpfs', '/tmp', '--dir', '/tmp/home',
     '--dir', '/runtime/bin',
-    workspaceMode === 'ro' ? '--ro-bind' : '--bind', workspace, SANDBOX_WORKSPACE,
+    ...(options.workspaceFd !== undefined
+      ? [workspaceMode === 'ro' ? '--ro-bind-fd' : '--bind-fd', String(options.workspaceFd), SANDBOX_WORKSPACE]
+      : [workspaceMode === 'ro' ? '--ro-bind' : '--bind', workspace, SANDBOX_WORKSPACE]),
   ]
   if (node) argv.push('--ro-bind', node, SANDBOX_NODE, '--symlink', SANDBOX_NODE, '/runtime/bin/node')
+  if (dsh) argv.push(
+    '--ro-bind', dsh.runtime, '/runtime/dsh', '--bind', dsh.session, '/tmp/dsh-home/sessions',
+    '--ro-bind', dsh.policy, '/runtime/dsh-policy.yml',
+    '--setenv', 'DSH_HOME', '/tmp/dsh-home', '--setenv', 'DSH_TELEMETRY_DISABLED', '1',
+    '--setenv', 'DEEPSEEK_API_KEY', 'rcm-local-model-relay',
+    '--setenv', 'DEEPSEEK_BASE_URL', `http://127.0.0.1:${SANDBOX_BRIDGE_PORT}`,
+  )
   if (modules) argv.push('--ro-bind', modules, SANDBOX_MODULES)
   if (npm) argv.push(
     '--ro-bind', npm, '/runtime/npm',
@@ -220,7 +259,7 @@ export function buildSandboxLaunch(options: SandboxOptions): SandboxLaunch {
     : [command, ...(options.args ?? [])]
   argv.push(
     '--chdir', workingDir, '--remount-ro', '/', '--',
-    '/usr/bin/prlimit', '--core=0:0', '--nofile=256:256', '--', ...invocation,
+    '/usr/bin/prlimit', '--core=0:0', '--nofile=256:256', ...(dsh ? ['--fsize=16777216:16777216'] : []), '--', ...invocation,
   )
   return { file: BWRAP, args: argv, env: {} }
 }

@@ -1,10 +1,10 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { performance } from 'node:perf_hooks'
 import fs from 'node:fs'
-import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { ServerConfig } from '../config.js'
+import { launchIdentity, workerTempDir, type WorkerIdentity } from './worker-launch.js'
 import { encodePiFrame, PI_MAX_REQUEST_BYTES, PI_MAX_RESPONSE_BYTES, readPiFrames } from './pi-ipc.js'
 import type {
   AuthorizedWorkspaceContext,
@@ -35,7 +35,7 @@ const DEFAULT_IDLE_MS = 60_000
 const CANCEL_GRACE_MS = 1_500
 const TERM_GRACE_MS = 500
 
-type PiProviderConfig = Pick<ServerConfig, 'runtimeInstallPath' | 'execBackend' | 'deploymentProfile' | 'maxJobTimeoutMs'>
+type PiProviderConfig = Pick<ServerConfig, 'runtimeInstallPath' | 'execBackend' | 'deploymentProfile' | 'maxJobTimeoutMs' | 'workerIdentity'>
 type PiProviderOptions = { maxWorkers?: number; idleMs?: number }
 type PiWorkerReply = Record<string, unknown> & { id: number; ok: boolean }
 
@@ -135,10 +135,10 @@ class PersistentPiWorker {
   private termTimer?: NodeJS.Timeout
   private killTimer?: NodeJS.Timeout
 
-  constructor(readonly workspaceRoot: string, onExit: () => void) {
-    this.child = spawn(process.execPath, [PI_WORKER_PATH], {
-      cwd: workspaceRoot,
-      env: buildScrubbedWorkerEnv(workspaceRoot),
+  constructor(readonly workspaceRoot: string, onExit: () => void, identity?: WorkerIdentity) {
+    const launch = launchIdentity(identity, process.execPath, [PI_WORKER_PATH], { cwd: workspaceRoot, env: buildScrubbedWorkerEnv(workspaceRoot) })
+    this.child = spawn(launch.file, launch.args, {
+      cwd: launch.cwd, env: launch.env,
       stdio: ['pipe', 'pipe', 'pipe'],
     })
     const stopReading = readPiFrames(
@@ -250,9 +250,9 @@ class PersistentPiWorker {
 async function runPiWorker(
   payload: Record<string, unknown>,
   workspaceRoot: string,
-  timeoutMs: number,
+  timeoutMs: number, identity?: WorkerIdentity,
 ): Promise<PiWorkerReply> {
-  const worker = new PersistentPiWorker(workspaceRoot, () => {})
+  const worker = new PersistentPiWorker(workspaceRoot, () => {}, identity)
   try {
     return await worker.request(payload, timeoutMs)
   } finally {
@@ -318,7 +318,7 @@ export class PiRuntimeProvider implements RuntimeProvider {
       const worker = new PersistentPiWorker(workspaceRoot, () => {
         if (this.sessions.get(key) === entry) this.sessions.delete(key)
         clearTimeout(entry.idleTimer)
-      })
+      }, this.config.workerIdentity)
       const entry: PiWorkerEntry = { worker, borrowed: true, lastUsed: performance.now() }
       this.sessions.set(key, entry)
       return entry
@@ -370,12 +370,12 @@ export class PiRuntimeProvider implements RuntimeProvider {
       }
     }
 
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rcm-pi-probe-'))
+    const tmp = fs.mkdtempSync(path.join(workerTempDir(this.config.workerIdentity), 'rcm-pi-probe-'))
     try {
       const response = await runPiWorker(
         { action: 'describe', piEntry: resolved.entryPath, workspaceRoot: tmp },
         tmp,
-        15_000,
+        15_000, this.config.workerIdentity,
       )
       if (!response.ok || !Array.isArray(response.tools) || response.tools.length === 0) {
         return {
@@ -432,12 +432,12 @@ export class PiRuntimeProvider implements RuntimeProvider {
     if (!resolved) {
       throw new Error(`Pi SDK installation not found at "${this.config.runtimeInstallPath}".`)
     }
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rcm-pi-desc-'))
+    const tmp = fs.mkdtempSync(path.join(workerTempDir(this.config.workerIdentity), 'rcm-pi-desc-'))
     try {
       const response = await runPiWorker(
         { action: 'describe', piEntry: resolved.entryPath, workspaceRoot: tmp },
         tmp,
-        15_000,
+        15_000, this.config.workerIdentity,
       )
       if (!response.ok || !Array.isArray(response.tools)) {
         throw new Error(typeof response.error === 'string' ? response.error : 'Failed to describe Pi tools.')

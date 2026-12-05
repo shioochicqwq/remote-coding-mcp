@@ -24,7 +24,7 @@
 
 同时落地 v0.3.0 Pluggable Harness Runtime 的 Phase 0–2：将 `RUNTIME_PROVIDER`、`RUNTIME_TOOL_MODE` 与 `EXEC_BACKEND` 隔离维度解耦，建立显式能力矩阵（不支持的组合启动期即拒绝，不静默降级），新增 `rcm runtime detect|status|use` 与 `rcm doctor` 运行时探针，并完成基于无模型 SDK worker 的 Pi Native Adapter（经 `@earendil-works/pi-coding-agent@1.7.0` 实测）。DSH 与 Codex 适配器按“无真实验收不宣称支持”原则标记为 experimental 并拒绝启用。
 
-## D005 — 工作区模型调用是独立于 harness 的凭据代理
+## D005（已废止，见 D008）— 工作区模型调用是独立于 harness 的凭据代理
 
 模型调用默认关闭。MCP 只向拥有工作区的 OAuth 写客户端注册 `call_model`，固定模型选择，既不读取 checkout 也不透传请求头或工具定义。独立 UID 的 Unix socket broker 持有上游凭据并限制请求范围、并发、速率和大小；不开放公网代理、不跟随重定向、不静默回退其他模型。
 
@@ -37,3 +37,13 @@
 作业日志、stdin 和取消仅对发起者开放；旧作业仍仅所有者可见。`call_model` 仍只对所有者开放，共享工作区不扩大模型凭据的使用面（沿用 D005）。
 
 在线操作按共同的工作区 ID 获取租约；原生文件编辑、外部工具、后台作业与 Git 发布不能绕过独占写门禁。撤权作用于后续操作，不强制终止已开始的作业。该保证限于同一 RCM 服务进程管理的操作，不覆盖直接访问 checkout 的宿主进程，也不把全访问模式变成安全沙箱。
+
+## D007 — Agent 委派使用独立会话和 RCM 沙箱
+
+委派与工具 runtime、单次 `call_model` 分开。启用后只允许已登记的 OAuth 主体对其所有工作区发起任务，持有与普通工具同一把写租约。任务不依赖 HTTP/MCP 会话，重启不自动重放。DSH 原生会话仅通过 RCM 的任务所有权映射恢复。
+
+第一版只允许非 root Linux bubblewrap RCM；只挂载当前 checkout、可信运行时和当前会话记录。模型 relay 只允许操作员配置的固定 Messages 路由和任务选定模型，不下发真实密钥，也不提供一般网络。对现有全访问部署不降级。无实时审批的 harness 不接受提权，能力列表明确告知。
+
+## D008 — 删除裸模型工具
+
+移除独立裸模型推理 MCP 工具及 broker；完整 Agent 委派使用独立 Messages relay，原有授权与隔离不变。升级时停用旧 broker systemd socket/service，删除旧 MODEL_BROKER_SOCKET 配置；凭据文件由操作者按实际用途处理，不自动删除。

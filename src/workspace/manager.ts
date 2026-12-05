@@ -426,10 +426,11 @@ export class WorkspaceManager {
     testWorkerGit?: WorkerGit,
   ) {
     if (config.deploymentProfile === 'isolated') {
-      const sandboxed = config.execBackend === 'sandbox'
+      const sandboxed = config.execBackend === 'sandbox' || Boolean(config.workerIdentity)
       const workerGit: WorkerGit = testWorkerGit ?? (sandboxed
         ? ((checkoutDir, args, stdin, maxOutputBytes, mode = 'rw') => runSandbox({
           workspaceDir: checkoutDir, workspaceMode: mode, command: '/usr/bin/git', args, stdin, maxOutputBytes,
+          ...(config.workerIdentity ? { pinnedRoot: config.workspaceDir } : {}),
         }))
         : runHostWorkerGit)
       this.workerGit = workerGit

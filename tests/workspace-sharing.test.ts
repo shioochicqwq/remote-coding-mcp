@@ -70,7 +70,7 @@ async function fixture(t: TestContext, sharing: 'all' | 'explicit' = 'explicit')
     deploymentProfile: 'isolated', execBackend: 'local', allowUnsandboxedExec: true,
     authMode: 'oauth21', oauthClientRegistry: registry, oauthAdminPassword: '',
     allowedRepos: [repository], githubToken: 'fixture-unused', githubApiBaseUrl: 'https://api.github.com',
-    allowProtectedBranchPush: false, modelBrokerSocket: '',
+    allowProtectedBranchPush: false,
     runtimeProvider: 'native', runtimeToolMode: 'compatible', enabledRuntimeProviders: ['native'],
     maxConcurrentJobs: 2, maxJobTimeoutMs: 20_000, workspaceSharing: sharing,
   }), { testLocalRemotes: new Map([[repository, bare]]) })

@@ -24,7 +24,7 @@ test('macOS public HTTPS is an explicit opt-in; OAuth, local bind and full acces
     deploymentProfile: 'isolated', execBackend: 'local', allowUnsandboxedExec: true,
     allowPublicMacos: false, authMode: 'oauth21', oauthClientRegistry: '/tmp/rcm/clients',
     githubToken: 'fixture-only', githubApiBaseUrl: 'https://api.github.com',
-    allowedRepos: ['demo/repo'], allowProtectedBranchPush: false, modelBrokerSocket: '',
+    allowedRepos: ['demo/repo'], allowProtectedBranchPush: false,
     dataDir: '/tmp/rcm/data', workspaceDir: '/tmp/rcm/workspaces',
     runtimeProvider: 'native', runtimeToolMode: 'compatible',
   })

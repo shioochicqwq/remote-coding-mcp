@@ -90,7 +90,7 @@
 
 - 经 PR #3 审查给常驻 Pi 池加入 4 worker 上限、60 秒空闲回收、有界 IPC 帧和终止闸门；取消信号进入 Pi SDK，正常取消等待工具清理后才释放工作区锁，关闭不再接受新请求。
 - 增加可选的通用 `call_model`，对工作区所有者的 OAuth 写会话开放。只向独立 UID 的 Unix socket broker 转发显式提示词及其模型/输出上限；固定 DeepSeek Flash 和 CPA GPT 6.2 Sol 绑定、拒绝响应模型不符、限制并发和速率，密钥不进入 RCM 服务或工具执行环境。
-- 既有 full access 下同 UID shell 可直接使用同样受限的 broker socket，不能把 MCP 归属检查当作其沙箱。完整部署配置、限制与回滚入口见 `docs/MODELS.md`。
+- 既有 full access 下同 UID shell 可直接使用同样受限的 broker socket，不能把 MCP 归属检查当作其沙箱。该旧能力已废止，见 D008。
 
 ## 2026-12-01 — CLI 安装体验与离线包校验
 
@@ -179,3 +179,18 @@
 - CLI 与本地 UI 共用类型化会话控制器、profile 租约、隧道探活与清理。UI 可启动、取消、停止自己创建的会话，状态区分公网探活与实时 OAuth/MCP 握手。
 - 保留回环同源会话与 CSRF；只允许对活动会话中的客户端显式显示凭证。启动使用宿主侧凭证，full access 需要终端开关与浏览器确认；稳定凭证随原始策略绑定。修复关闭服务时可能漏掉尚未启动的作业。
 - 设备级 Tailscale Funnel 留在 CLI；外部代理由操作者管理，不改已有服务配置。不发版、不部署。
+
+## 2026-12-03 — 本地 DSH Agent 任务委派
+
+- 独立于 `call_model` 和工作区工具 runtime：OAuth 客户端可对自己的工作区提交、查询、取消完整 DSH 回合，复用原生会话追加修正。工作区保持独占写租约。
+- DSH 使用 RCM 的 Linux bubblewrap 边界；仅通过固定 Messages 请求 relay 调用模型，不挂载宿主模型密钥、GitHub 凭据或其他工作区。关闭默认开关，无全访问回退。
+- 新增持久任务状态、请求去重、分页事件与前后 Git 观察；区分 RCM 观察到的进程退出和 DSH 自述。通过本机真实 DSH + 模型网关完成两轮 MCP 回归；未部署。
+
+## 2026-12-03 — 独立普通作业身份与 Agent 委派共存
+
+- Linux 的 `local` 后端可把 Native 命令和外部工具运行时移入单独 Unix 身份，保留普通作业网络和工作区路径。启动先验证私有控制目录、身份及工作区映射；委派仍强制 bubblewrap，工作区写租约不变。
+- 在共存模式，控制侧原生文件操作和 checkout Git 通过 bubblewrap，并使用已打开的 checkout 描述符固定挂载目标。模型密钥、OAuth、任务与原生会话不进入普通作业的挂载视图。
+
+## 2026-12-05 — 移除裸模型推理
+
+移除独立模型调用与 broker、CLI、服务模板；保留完整 DSH Agent 委派及其独立 relay。

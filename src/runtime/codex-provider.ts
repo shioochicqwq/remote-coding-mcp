@@ -8,9 +8,9 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import fsPromises from 'node:fs/promises'
 import { createWriteStream, type WriteStream } from 'node:fs'
-import os from 'node:os'
 import path from 'node:path'
 import type { ServerConfig } from '../config.js'
+import { launchIdentity, workerTempDir } from './worker-launch.js'
 import type { WorkspaceManager } from '../workspace/manager.js'
 import type { JobRecord, StateStore } from '../workspace/store.js'
 import type { ExecResult } from './job-manager.js'
@@ -123,7 +123,7 @@ export class CodexAppServerProvider implements RuntimeProvider {
   constructor(
     private readonly config: Pick<
       ServerConfig,
-      'dataDir' | 'runtimeInstallPath' | 'runtimeInstallPaths' | 'execBackend' | 'deploymentProfile' | 'maxJobTimeoutMs' | 'syncWaitMs' | 'maxOutputBytes' | 'maxConcurrentJobs'
+      'dataDir' | 'runtimeInstallPath' | 'runtimeInstallPaths' | 'execBackend' | 'deploymentProfile' | 'maxJobTimeoutMs' | 'syncWaitMs' | 'maxOutputBytes' | 'maxConcurrentJobs' | 'workerIdentity'
     >,
     private readonly store?: StateStore,
     private readonly workspaces?: WorkspaceManager,
@@ -213,10 +213,10 @@ export class CodexAppServerProvider implements RuntimeProvider {
   }
 
   private async startServer(launch: { command: string; prefixArgs: string[] }): Promise<void> {
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'rcm-codex-home-'))
+    const home = fs.mkdtempSync(path.join(workerTempDir(this.config.workerIdentity), 'rcm-codex-home-'))
     this.codexHome = home
     this.lineBuffer = ''
-    const child = spawn(launch.command, [...launch.prefixArgs, 'app-server'], {
+    const invocation = launchIdentity(this.config.workerIdentity, launch.command, [...launch.prefixArgs, 'app-server'], {
       cwd: home,
       env: {
         PATH: process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin',
@@ -226,6 +226,9 @@ export class CodexAppServerProvider implements RuntimeProvider {
         TERM: 'dumb',
         NO_COLOR: '1',
       },
+    })
+    const child = spawn(invocation.file, invocation.args, {
+      cwd: invocation.cwd, env: invocation.env,
       stdio: ['pipe', 'pipe', 'pipe'],
     })
     this.child = child

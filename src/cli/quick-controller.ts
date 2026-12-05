@@ -812,7 +812,7 @@ export class QuickSessionController {
         dataDir: layout.dataDir, workspaceDir: layout.workspaceDir,
         oauthClientRegistry: layout.clientsDir, oauthAdminPassword: '', oauthRedirectUri: '', bearerToken: '',
         allowedRepos: [...validated.repos], githubToken: validated.githubToken, githubApiBaseUrl: 'https://api.github.com',
-        allowProtectedBranchPush: false, modelBrokerSocket: '',
+        allowProtectedBranchPush: false, workerIdentity: undefined, agentDsh: undefined,
         runtimeProvider: 'native', runtimeToolMode: 'compatible', runtimeInstallPath: '',
         runtimeInstallPaths: {}, enabledRuntimeProviders: ['native'], workspaceSharing: 'explicit',
       })

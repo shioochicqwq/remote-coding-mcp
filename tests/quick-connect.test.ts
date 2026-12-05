@@ -156,7 +156,7 @@ test('Quick gate end-to-end OAuth preflight, PKCE token exchange and authenticat
     dataDir: path.join(root, 'data'), workspaceDir: path.join(root, 'workspaces'),
     allowedRepos: ['demo/repo'], githubToken: 'fixture-only', githubApiBaseUrl: 'https://api.github.com',
     runtimeProvider: 'native', runtimeToolMode: 'compatible', enabledRuntimeProviders: ['native'],
-    modelBrokerSocket: '', allowProtectedBranchPush: false,
+    allowProtectedBranchPush: false,
   }))
   gate.setTarget(server.port, { discoveryOnly: true })
   const preflight = await verifyPublicEndpoint(origin, { timeoutMs: 3000 })

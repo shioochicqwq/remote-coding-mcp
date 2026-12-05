@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { closeSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
-import { BWRAP, SANDBOX_MODULES, SANDBOX_NODE, SANDBOX_WORKSPACE, buildSandboxLaunch } from '../src/runtime/sandbox.js'
+import { BWRAP, SANDBOX_MODULES, SANDBOX_NODE, SANDBOX_WORKSPACE, buildSandboxLaunch, pinWorkspaceCheckout } from '../src/runtime/sandbox.js'
 
 function fixture(t: { after: (fn: () => void) => void }) {
   const root = mkdtempSync(path.join(realpathSync(os.tmpdir()), 'rcm-sandbox-test-'))
@@ -114,4 +114,27 @@ test('live sandbox has private namespaces, supports trusted Node and enforces ch
   })
   assert.equal(run('rw').checkout, true)
   assert.equal(readFileSync(path.join(workspaceDir, 'output.txt'), 'utf8'), 'sandbox write')
+})
+
+
+test('pinned checkout uses the validated inode and closes the descriptor in the child', live, (t) => {
+  const { workspaceDir: root } = fixture(t)
+  const ws = path.join(root, 'ws_' + 'a'.repeat(24))
+  const checkout = path.join(ws, 'checkout')
+  mkdirSync(checkout, { recursive: true })
+  writeFileSync(path.join(checkout, 'marker'), 'pinned\n')
+  const fd = pinWorkspaceCheckout(root, checkout)
+  try {
+    const launch = buildSandboxLaunch({ workspaceDir: checkout, workspaceFd: 3, workspaceMode: 'ro', command: '/bin/bash',
+      args: ['--noprofile', '--norc', '-c', 'test ! -e /proc/self/fd/3 && cat marker'] })
+    renameSync(checkout, path.join(ws, 'moved'))
+    mkdirSync(checkout)
+    writeFileSync(path.join(checkout, 'marker'), 'replacement\n')
+    const out = spawnSync(launch.file, launch.args, { env: launch.env, stdio: ['ignore','pipe','pipe',fd], encoding: 'utf8', timeout: 8000 })
+    assert.equal(out.status, 0, out.stderr)
+    assert.equal(out.stdout, 'pinned\n')
+    const bad = path.join(root, 'ws_' + 'b'.repeat(24))
+    symlinkSync(ws, bad, 'dir')
+    assert.throws(() => pinWorkspaceCheckout(root, path.join(bad, 'checkout')))
+  } finally { closeSync(fd) }
 })
