@@ -6,17 +6,61 @@
 // readable only by the RCM service group.
 import { createServer } from 'node:net'
 import { existsSync, readFileSync, unlinkSync } from 'node:fs'
-import { mkdir, readFile, realpath, rename, writeFile } from 'node:fs/promises'
+import { mkdir, realpath, rename, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 
 const NAME = 'rcm-dev-agent-bridge'
 const MAX_LINE = 1024 * 1024
 const TASK_ID = /^agent_task_[a-f0-9]{24}$/
 const WORKSPACE_ID = /^ws_[a-f0-9]{24}$/
+/** Native DSH sessions use both bare UUIDs (legacy) and `session-<uuid>` identities. */
+const NATIVE_SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{7,127}$/
 const MAX_TOOL_NAME = 128
+const MAX_SESSION_PAGE = 50
+const MAX_SESSION_OFFSET = 100_000
 
 export const name = NAME
 export const inject = ['sessionController']
+
+/** Strip control/bidi characters and common credential shapes from provider text. */
+export function redactFailureText(value, max = 1000) {
+  return String(value ?? '')
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, '')
+    .replace(/\b(authorization)\s*[:=]\s*(?:Bearer\s+)?[^\s,;]+/gi, '$1=[redacted]')
+    .replace(/\b(Bearer)\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [redacted]')
+    .replace(/\bsk-[A-Za-z0-9_-]{6,}\b/g, '[redacted]')
+    .replace(/\b(api[_-]?key|access[_-]?token|refresh[_-]?token|token|password|secret)\s*[:=]\s*[^\s,;]+/gi, '$1=[redacted]')
+    .replace(/https?:\/\/[^/\s:@]+:[^/\s@]+@/g, 'https://[redacted]@')
+    .slice(0, max)
+}
+
+function cleanText(value, max = 1000) {
+  return redactFailureText(value, max)
+}
+
+/** Turn a DSH `turn/end` reason into bounded, redacted failure facts. */
+export function turnFailure(reason) {
+  const kind = typeof reason?.kind === 'string' ? reason.kind : 'unknown'
+  if (kind === 'completed') return undefined
+  if (kind === 'error') {
+    const error = reason.error && typeof reason.error === 'object' ? reason.error : {}
+    const code = typeof error.code === 'string' && /^[A-Za-z0-9_.:-]{1,80}$/.test(error.code) ? error.code : 'UNKNOWN_ERROR'
+    const status = Number.isSafeInteger(error.status) && error.status >= 100 && error.status <= 599 ? error.status : undefined
+    const message = cleanText(error.message || 'The DSH provider request failed.', 1000)
+    const retryAfter = Number.isSafeInteger(error.providerRetryAfterMs) && error.providerRetryAfterMs >= 0
+      ? ` (retry after ${error.providerRetryAfterMs} ms)` : ''
+    return {
+      code, status, message,
+      failure: `DSH turn failed: ${code}${status === undefined ? '' : ` (HTTP ${status})`}: ${message}${retryAfter}`,
+      exitCode: 1,
+    }
+  }
+  const safeKind = /^[A-Za-z0-9_.:-]{1,80}$/.test(kind) ? kind : 'unknown'
+  return {
+    code: `TURN_${safeKind.toUpperCase()}`, message: `DSH turn ended with ${safeKind}.`,
+    failure: `DSH turn ended with ${safeKind}.`, exitCode: kind === 'aborted' || kind === 'interrupted' ? null : 1,
+  }
+}
 
 function lineReader(socket, onLine) {
   let buffer = ''
@@ -43,10 +87,6 @@ function send(socket, value) {
   return socket.write(JSON.stringify(value) + '\n')
 }
 
-function cleanText(value, max = 1000) {
-  return String(value ?? '').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '').slice(0, max)
-}
-
 function messageText(message) {
   const content = message?.content
   if (!Array.isArray(content)) return ''
@@ -55,6 +95,17 @@ function messageText(message) {
 
 function modelFor(config, id) {
   return (config.models ?? []).find(model => model.id === id) ?? (config.models ?? []).find(model => model.id === config.defaultModel)
+}
+
+function temporaryCwd(cwd) {
+  if (typeof cwd !== 'string') return false
+  const normalized = cwd.replace(/\\/g, '/').replace(/\/+$/, '')
+  return normalized === '/tmp' || normalized.startsWith('/tmp/') || normalized === '/var/tmp' ||
+    normalized.startsWith('/var/tmp/') || normalized === '/dev/shm' || normalized.startsWith('/dev/shm/')
+}
+
+function boundedInteger(value, fallback, max, min = 0) {
+  return Number.isSafeInteger(value) && value >= min && value <= max ? value : fallback
 }
 
 export function apply(ctx, config = {}) {
@@ -79,13 +130,14 @@ export function apply(ctx, config = {}) {
     if (existsSync(statePath)) {
       const parsed = JSON.parse(readFileSync(statePath, 'utf8'))
       if (Array.isArray(parsed)) for (const entry of parsed) {
-        if (entry && typeof entry.sessionId === 'string' && WORKSPACE_ID.test(entry.workspaceId) && typeof entry.cwd === 'string') {
+        if (entry && typeof entry.sessionId === 'string' && NATIVE_SESSION_ID.test(entry.sessionId) &&
+            WORKSPACE_ID.test(entry.workspaceId) && typeof entry.cwd === 'string') {
           sessions.set(entry.sessionId, { sessionId: entry.sessionId, workspaceId: entry.workspaceId, cwd: entry.cwd })
         }
       }
     }
   } catch (error) {
-    ctx.logger?.warn?.(`${NAME}: ignored invalid session state: ${String(error)}`)
+    ctx.logger?.warn?.(`${NAME}: ignored invalid session state: ${cleanText(error, 500)}`)
   }
 
   const visibleWorkspace = async workspaceId => {
@@ -95,6 +147,33 @@ export function apply(ctx, config = {}) {
     if (await realpath(parent) !== parent) throw new Error('Unsafe workspace parent.')
     if (await realpath(expected) !== expected) throw new Error('Workspace checkout is not canonical.')
     return expected
+  }
+
+  const workspaceFromCwd = cwd => {
+    if (typeof cwd !== 'string') return undefined
+    const relative = path.relative(visibleRoot, cwd)
+    if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) return undefined
+    const match = /^(ws_[a-f0-9]{24})\/checkout(?:\/|$)/.exec(relative)
+    return match?.[1]
+  }
+
+  const currentDirectory = agent => {
+    const workingDirectory = ctx.get('workingDirectory')
+    try { return workingDirectory?.get?.(agent.session) ?? agent.session?.header?.cwd } catch { return agent.session?.header?.cwd }
+  }
+
+  const isSubagent = agent => agent.session?.header?.origin === 'subagent' ||
+    (typeof agent.session?.header?.delegationDepth === 'number' && agent.session.header.delegationDepth > 0)
+
+  const isBlank = agent => {
+    const query = ctx.get('sessionQuery')
+    try {
+      const metadata = query?.getListMetadata?.(agent.session)
+      if (typeof metadata?.blank === 'boolean') return metadata.blank
+    } catch {}
+    try {
+      return !(agent.session?.snapshotEvents?.() ?? []).some(event => event.type === 'turn/start')
+    } catch { return false }
   }
 
   const notify = (consumer, event) => {
@@ -110,9 +189,10 @@ export function apply(ctx, config = {}) {
     consumers.delete(consumer.sessionId)
   }
 
-  const fail = (consumer, message) => {
+  const fail = (consumer, message, code = 'BRIDGE_ERROR', status) => {
     if (consumer.finished) return
-    finish(consumer, { exitCode: null, failure: cleanText(message, 1800) })
+    finish(consumer, { exitCode: null, failure: cleanText(message, 1800), failureCode: code,
+      ...(status === undefined ? {} : { failureStatus: status }) })
   }
 
   const cancelConsumer = (consumer) => {
@@ -160,13 +240,19 @@ export function apply(ctx, config = {}) {
     }
     if (event.type === 'turn/end' && event.data?.turn === (consumer.turn ?? consumer.startedTurn)) {
       if (consumer.turn === undefined) {
-        fail(consumer, 'DSH ended the turn before the RCM prompt was claimed.')
+        fail(consumer, 'DSH ended the turn before the RCM prompt was claimed.', 'TURN_NOT_CLAIMED')
         return
       }
-      const reason = event.data?.reason?.kind
-      if (reason === 'completed') finish(consumer, { exitCode: 0, finalReport: consumer.finalReport })
-      else if (reason === 'aborted' || reason === 'interrupted') finish(consumer, { exitCode: null, failure: `DSH turn ${reason}.` })
-      else finish(consumer, { exitCode: 1, failure: `DSH turn ended with ${cleanText(reason, 80)}.` })
+      const failure = turnFailure(event.data?.reason)
+      if (failure === undefined) finish(consumer, { exitCode: 0, finalReport: consumer.finalReport })
+      else {
+        if (failure.message) {
+          notify(consumer, { type: 'failure', code: failure.code, ...(failure.status === undefined ? {} : { status: failure.status }),
+            message: failure.message })
+        }
+        finish(consumer, { exitCode: failure.exitCode, failure: failure.failure, failureCode: failure.code,
+          ...(failure.status === undefined ? {} : { failureStatus: failure.status }) })
+      }
     }
   }
 
@@ -188,6 +274,86 @@ export function apply(ctx, config = {}) {
   }, 1000)
   approvalTimer.unref?.()
 
+  const listSessions = async (request, socket) => {
+    const limit = boundedInteger(request.limit, 20, MAX_SESSION_PAGE, 1)
+    const offset = boundedInteger(request.offset, 0, MAX_SESSION_OFFSET)
+    try {
+      const listed = await ctx.sessionController.list({}, AbortSignal.timeout(15_000))
+      const mapped = (Array.isArray(listed?.items) ? listed.items : [])
+        .filter(item => item && typeof item.sessionId === 'string' && NATIVE_SESSION_ID.test(item.sessionId))
+        .map(item => {
+          const values = item.projections?.values ?? {}
+          const model = values.modelSelection?.lastUsed ?? values.modelSelection?.next
+          return {
+            session_id: item.sessionId,
+            cwd: typeof item.cwd === 'string' ? cleanText(item.cwd, 512) : undefined,
+            workspace_id: workspaceFromCwd(item.cwd),
+            updated_at: Number.isSafeInteger(item.updatedAt) ? item.updatedAt : undefined,
+            running: item.running === true,
+            agent_available: item.agentAvailable === true,
+            blank: item.blank === true,
+            origin: item.origin === 'subagent' ? 'subagent' : undefined,
+            parent_session_id: typeof item.parentSessionId === 'string' ? cleanText(item.parentSessionId, 128) : undefined,
+            format_status: item.formatStatus === 'migration-required' ? 'migration-required' : item.formatStatus === 'current' ? 'current' : undefined,
+            title: typeof values.title === 'string' ? cleanText(values.title, 240) : undefined,
+            model: model && typeof model.provider === 'string' && typeof model.model === 'string'
+              ? { provider: cleanText(model.provider, 80), model: cleanText(model.model, 120) } : undefined,
+          }
+        })
+        .filter(item => request.includeSubagent === true || item.origin !== 'subagent')
+        .filter(item => request.includeBlank === true || item.blank !== true)
+        .filter(item => request.includeTemporary === true || !temporaryCwd(item.cwd))
+        .sort((a, b) => Number(b.updated_at ?? 0) - Number(a.updated_at ?? 0))
+      const page = mapped.slice(offset, offset + limit)
+      send(socket, { type: 'sessions', paged: true, total: mapped.length, offset, limit,
+        count: page.length, next_offset: offset + page.length < mapped.length ? offset + page.length : null,
+        sessions: page })
+    } catch (error) {
+      const code = typeof error?.code === 'string' && /^[A-Za-z0-9_.:-]{1,80}$/.test(error.code) ? error.code
+        : error?.name === 'TimeoutError' ? 'LIST_TIMEOUT' : 'LIST_FAILED'
+      send(socket, { type: 'error', code,
+        error: `The dev DSH session list failed: ${cleanText(error?.message ?? error ?? 'unknown error', 700)}` })
+    }
+    socket.end()
+  }
+
+  const adoptSession = async (request, socket) => {
+    if (!request || !WORKSPACE_ID.test(request.workspaceId) || typeof request.sessionId !== 'string' ||
+        !NATIVE_SESSION_ID.test(request.sessionId)) {
+      send(socket, { type: 'error', code: 'INVALID_ADOPT_REQUEST', error: 'Invalid session binding request.' })
+      socket.end()
+      return
+    }
+    try {
+      const cwd = await visibleWorkspace(request.workspaceId)
+      const known = sessions.get(request.sessionId)
+      if (known && known.workspaceId !== request.workspaceId) {
+        throw new Error('That native DSH session is already bound to a different RCM workspace.')
+      }
+      const resolved = await ctx.sessionController.resolveAgent(request.sessionId)
+      if (resolved.error) throw new Error(resolved.error.message)
+      const agent = resolved.agent
+      if (isSubagent(agent)) throw new Error('Subagent sessions cannot be bound to an RCM workspace.')
+      if (isBlank(agent)) throw new Error('Blank DSH sessions cannot be bound; start a new Agent session instead.')
+      const state = await ctx.sessionController.state({ sessionId: request.sessionId }, AbortSignal.timeout(5000))
+      if (state?.running || (state?.queue?.length ?? 0) > 0) throw new Error('The dev DSH session is busy; choose an idle session.')
+      const sourceWorkspace = workspaceFromCwd(currentDirectory(agent)) ?? workspaceFromCwd(agent.session?.header?.cwd)
+      if (sourceWorkspace && sourceWorkspace !== request.workspaceId) {
+        throw new Error('That native DSH session already belongs to a different RCM workspace.')
+      }
+      const workingDirectory = ctx.get('workingDirectory')
+      if (!workingDirectory?.set) throw new Error('The DSH working-directory service is unavailable; native continuation cannot be bound safely.')
+      const bound = await workingDirectory.set(agent, cwd, AbortSignal.timeout(10_000))
+      if (bound !== cwd) throw new Error('DSH did not bind the session to the requested workspace.')
+      sessions.set(request.sessionId, { sessionId: request.sessionId, workspaceId: request.workspaceId, cwd })
+      await saveSessions()
+      send(socket, { type: 'session', sessionId: request.sessionId, adopted: true })
+    } catch (error) {
+      send(socket, { type: 'error', code: 'ADOPT_FAILED', error: cleanText(error?.message ?? 'Session binding failed.', 1800) })
+    }
+    socket.end()
+  }
+
   const handle = async (socket) => {
     let consumer
     let headerSeen = false
@@ -195,47 +361,17 @@ export function apply(ctx, config = {}) {
       if (!consumer) {
         if (request?.type === 'list') {
           headerSeen = true
-          try {
-            const listed = await ctx.sessionController.list({}, AbortSignal.timeout(5000))
-            const workspaceFromCwd = cwd => {
-              if (typeof cwd !== 'string') return undefined
-              const relative = path.relative(visibleRoot, cwd)
-              const match = /^(ws_[a-f0-9]{24})\/checkout(?:\/|$)/.exec(relative)
-              return match?.[1]
-            }
-            const sessions = (Array.isArray(listed?.items) ? listed.items : [])
-              .filter(item => item && typeof item.sessionId === 'string')
-              .sort((a, b) => Number(b.updatedAt ?? 0) - Number(a.updatedAt ?? 0))
-              .slice(0, 500)
-              .map(item => {
-                const values = item.projections?.values ?? {}
-                const model = values.modelSelection?.lastUsed ?? values.modelSelection?.next
-                return {
-                  session_id: item.sessionId,
-                  cwd: typeof item.cwd === 'string' ? cleanText(item.cwd, 512) : undefined,
-                  workspace_id: workspaceFromCwd(item.cwd),
-                  updated_at: Number.isSafeInteger(item.updatedAt) ? item.updatedAt : undefined,
-                  running: item.running === true,
-                  agent_available: item.agentAvailable === true,
-                  blank: item.blank === true,
-                  origin: item.origin === 'subagent' ? 'subagent' : undefined,
-                  parent_session_id: typeof item.parentSessionId === 'string' ? item.parentSessionId : undefined,
-                  format_status: item.formatStatus === 'migration-required' ? 'migration-required' : item.formatStatus === 'current' ? 'current' : undefined,
-                  title: typeof values.title === 'string' ? cleanText(values.title, 240) : undefined,
-                  model: model && typeof model.provider === 'string' && typeof model.model === 'string'
-                    ? { provider: cleanText(model.provider, 80), model: cleanText(model.model, 120) } : undefined,
-                }
-              })
-            send(socket, { type: 'sessions', sessions })
-          } catch {
-            send(socket, { type: 'error', error: 'The dev DSH session list is unavailable.' })
-          }
-          socket.end()
+          await listSessions(request, socket)
+          return
+        }
+        if (request?.type === 'adopt') {
+          headerSeen = true
+          await adoptSession(request, socket)
           return
         }
         if (!request || request.type !== 'start' || !TASK_ID.test(request.taskId) || !WORKSPACE_ID.test(request.workspaceId) ||
             typeof request.prompt !== 'string' || !request.prompt.trim() || request.prompt.length > 32768) {
-          socket.end(JSON.stringify({ type: 'error', error: 'Invalid RCM bridge request.' }) + '\n')
+          socket.end(JSON.stringify({ type: 'error', code: 'INVALID_REQUEST', error: 'Invalid RCM bridge request.' }) + '\n')
           return
         }
         headerSeen = true
@@ -243,22 +379,26 @@ export function apply(ctx, config = {}) {
           const cwd = await visibleWorkspace(request.workspaceId)
           let sessionId = typeof request.sessionId === 'string' ? request.sessionId : ''
           let resumed = false
+          let agent
           if (sessionId) {
+            if (!NATIVE_SESSION_ID.test(sessionId)) throw new Error('Invalid native DSH session ID.')
             const known = sessions.get(sessionId)
-            if (!known || known.workspaceId !== request.workspaceId) throw new Error('Unknown bridge session for this workspace.')
+            if (!known || known.workspaceId !== request.workspaceId) throw new Error('Unknown bridge session for this workspace. Bind it with agent_adopt first.')
             const resolved = await ctx.sessionController.resolveAgent(sessionId)
             if (resolved.error) throw new Error(resolved.error.message)
-            if (resolved.agent.session.header.cwd !== cwd) throw new Error('Bridge session changed working directory.')
+            agent = resolved.agent
+            if (currentDirectory(agent) !== cwd) throw new Error('Bridge session is not bound to the requested workspace.')
             resumed = true
           } else {
             const created = await ctx.sessionController.create({ cwd })
             sessionId = created.sessionId
+            if (!NATIVE_SESSION_ID.test(sessionId)) throw new Error('DSH returned an invalid native session ID.')
             sessions.set(sessionId, { sessionId, workspaceId: request.workspaceId, cwd })
             await saveSessions()
+            const resolved = await ctx.sessionController.resolveAgent(sessionId)
+            if (resolved.error) throw new Error(resolved.error.message)
+            agent = resolved.agent
           }
-          const resolved = await ctx.sessionController.resolveAgent(sessionId)
-          if (resolved.error) throw new Error(resolved.error.message)
-          const agent = resolved.agent
           const model = modelFor(config, request.model)
           if (!resumed) {
             if (model) await ctx.sessionController.selectModel({ sessionId, provider: model.provider, model: model.id })
@@ -283,7 +423,8 @@ export function apply(ctx, config = {}) {
           return
         } catch (error) {
           if (consumer) fail(consumer, error?.message ?? 'The DSH bridge could not start the turn.')
-          else socket.end(JSON.stringify({ type: 'error', error: cleanText(error?.message ?? 'The DSH bridge could not start the turn.', 1800) }) + '\n')
+          else socket.end(JSON.stringify({ type: 'error', code: 'START_FAILED',
+            error: cleanText(error?.message ?? 'The DSH bridge could not start the turn.', 1800) }) + '\n')
           return
         }
       }
@@ -307,7 +448,7 @@ export function apply(ctx, config = {}) {
     void mkdir(path.dirname(socketPath), { recursive: true, mode: 0o700 }).then(() => new Promise((resolve, reject) => {
       server.once('error', reject)
       server.listen(socketPath, () => { server.removeListener('error', reject); resolve() })
-    })).catch(error => ctx.logger?.error?.(`${NAME}: socket startup failed: ${String(error)}`))
+    })).catch(error => ctx.logger?.error?.(`${NAME}: socket startup failed: ${cleanText(error, 500)}`))
     const inserted = ctx.on('agent/inbox/inserted', onInserted)
     const claimed = ctx.on('agent/inbox/claimed', onClaimed)
     const events = ctx.on('session/event', onEvent)

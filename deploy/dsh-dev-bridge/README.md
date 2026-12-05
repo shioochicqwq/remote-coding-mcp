@@ -14,7 +14,7 @@ RCM control service (remote-coding-mcp)
                       └─ native owner approval UI
 ```
 
-The RCM service never receives the DSH Web token, a model key, or GitHub credentials. `plugin.mjs` has no model client; it uses the profile's existing model and approval configuration. The bridge only creates a Session for an RCM workspace ID, rejects a busy session, and reports bounded sanitized events. It does not call the approval service.
+The RCM service never receives the DSH Web token, a model key, or GitHub credentials. `plugin.mjs` has no model client; it uses the profile's existing model and approval configuration. The bridge creates a Session for an RCM workspace ID or explicitly binds an existing ordinary session to that workspace, rejects subagent/blank/busy sessions, and reports bounded sanitized events. Binding uses DSH's `workingDirectory.set` on the same native session, so native history and identity are preserved; no transcript is copied and no source session is deleted. It does not call the approval service.
 
 ## Workspace visibility
 
@@ -41,18 +41,18 @@ AGENT_DSH_BRIDGE_MODELS=deepseek-flash,gpt-6.2-sol
 AGENT_DSH_BRIDGE_DEFAULT_MODEL=deepseek-flash
 ```
 
-5. Restart the dev DSH Web service only after confirming no unsaved interactive work. Restart RCM. The first task creates a dedicated DSH Session; the owner must open that Session in DSH Web to answer approvals. Reusing the same native session is allowed only through the same RCM opaque session ID and only while it is idle.
+5. Restart the dev DSH Web service only after confirming no unsaved interactive work. Restart RCM. `agent_submit` without a session creates a dedicated DSH Session. To hand work back to an existing conversation, list it with `agent_dev_sessions`, then call `agent_adopt` with an explicitly owned `workspace_id` and its native session ID. The bridge binds that same session to the canonical workspace checkout and preserves its history. The owner must open the session in DSH Web to answer approvals. Reusing the same native session is allowed only through the same RCM opaque session ID and only while it is idle.
 
-Set `AGENT_DSH_SESSION_CLIENT_IDS` on RCM to a comma-separated allowlist when a specific trusted OAuth client needs the read-only `agent_dev_sessions` metadata tool. The tool returns session IDs, cwd, workspace mapping, timestamps, running/live flags, title and last model, with `limit`/`offset` paging over at most 500 recent sessions. It never returns prompts, transcripts, tool output or credentials. It is not registered for clients outside the allowlist.
+Set `AGENT_DSH_SESSION_CLIENT_IDS` on RCM to a comma-separated allowlist when a specific trusted OAuth client needs the read-only `agent_dev_sessions` metadata tool. The tool returns native session IDs, cwd, workspace mapping, timestamps, running/live flags, title and last model. It defaults to hiding subagent, blank, and temporary (`/tmp`, `/var/tmp`, `/dev/shm`) sessions; `include_subagent`, `include_blank`, and `include_temporary` opt in. `limit`/`offset` page over the complete filtered set through `total`/`next_offset`. It never returns prompts, transcripts, tool output or credentials. The cwd is informational and is not workspace authorization. It is not registered for clients outside the allowlist.
 
 The plugin's `permissionPreset` setting is intentionally omitted in `cordis.yml`; new Sessions inherit the dev profile's native preset. `approvalPolicy: ask` means the bridge does not grant escalation. The owner Web answerer remains the only approval path.
 
 ## Verification
 
-- `node deploy/dsh-dev-bridge/plugin.test.mjs` exercises the socket protocol, tool events, completion and cancellation with a mock Harness.
+- `node deploy/dsh-dev-bridge/plugin.test.mjs` exercises filtered pagination, explicit workspace binding, same-native-session continuation, turn error details/redaction, tool events, completion and cancellation with a mock Harness.
 - `node --test dist/tests/dev-bridge.test.js dist/tests/dev-bridge-plugin.test.js` checks the RCM adapter and plugin fixture.
 - The live disposable test used the real DSH Web process with a deterministic Anthropic-compatible model fixture; it verified a real DSH Session, a real Bash tool call, native approval remaining pending, cancellation, and same-native-session continuation. Do not treat that fixture as a real-provider acceptance.
 
 ## Failure and rollback
 
-If the socket is unavailable, RCM returns a task failure; it does not fall back to a dev UID exec path. If the plugin or proxy fails, stop the RCM bridge setting and remove the user drop-in, then restart the dev Web service with its backed-up unit. Do not remove the dev DSH sessions or RCM workspace data. The bridge cannot grant approvals, so a rejected approval remains a DSH result.
+If the socket is unavailable, RCM returns a task failure; it does not fall back to a dev UID exec path. If the native session list fails, the bridge returns the underlying sanitized error code/message (for example `EACCES` for an unreadable DSH session directory) instead of replacing every cause with a generic message. Repair only the operator-approved DSH storage ownership issue; do not change permissions from RCM. If the plugin or proxy fails, stop the RCM bridge setting and remove the user drop-in, then restart the dev Web service with its backed-up unit. Do not remove the dev DSH sessions or RCM workspace data. The bridge cannot grant approvals, so a rejected approval remains a DSH result.

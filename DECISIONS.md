@@ -59,3 +59,9 @@
 ## D011 — dev DSH 旧会话信息按 OAuth 客户端最小暴露
 
 新增 `agent_dev_sessions` 只读元数据接口；只有配置在 `AGENT_DSH_SESSION_CLIENT_IDS` 中的 OAuth 客户端可见。返回字段限于会话身份、cwd/映射 workspace、时间、运行状态、标题和模型，最多枚举最近 500 条并通过 `limit`/`offset` 分页；不提供 transcript、prompt、工具输出或凭据。默认不开放；当前仅 ChatGPT。完整记录导出和继续/删除操作不在本决策范围内。
+
+## D012 — dev DSH 旧会话通过原生工作目录绑定继续
+
+补充 D010/D011：已运行的 dev DSH Harness 可以按显式 `workspace_id` 把现有普通原生 Session 绑定到 RCM 工作区。绑定必须经过 RCM 现有 OAuth 主体与工作区所有权校验；桥接层只接受规范 workspace ID，并通过 DSH `workingDirectory.set` 将同一个原生 Session 移到规范 checkout，不复制 transcript、不删除源会话、不返回原生 transcript。旧 Session 的 cwd 只作为元数据展示，不能作为工作区授权依据；若 cwd 已映射到另一个 RCM 工作区则拒绝跨工作区绑定。Subagent、blank、正在运行或有队列的 Session 不可绑定。
+
+`agent_dev_sessions` 默认过滤 subagent、blank 和 `/tmp`/`/var/tmp`/`/dev/shm` 临时会话，并对完整过滤结果分页；原生 ID 同时接受旧裸 UUID 与 `session-<uuid>`。桥接返回的 turn 失败保留脱敏后的 provider `code`、HTTP `status` 和有限错误事件，不把凭据或完整上游响应写入任务状态。该能力仍以 dev 账户已拥有 DSH/Native 历史为前提，不扩大 RCM 对 `.dsh` 或其他宿主路径的访问；宿主存储不可读时返回可操作错误，由操作者单独修复。

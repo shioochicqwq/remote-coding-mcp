@@ -9,6 +9,7 @@ export const TASK_ID = /^agent_task_[a-f0-9]{24}$/
 export const SESSION_ID = /^agent_session_[a-f0-9]{24}$/
 export const NATIVE_ID = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,255}$/
 const MAX_RECORD_BYTES = 384 * 1024
+const MAX_SESSION_INDEX_BYTES = 1024 * 1024
 const digest = z.string().regex(/^[a-f0-9]{64}$/)
 const snapshot = z.object({
   branch: z.string().optional(), commit: z.string().optional(),
@@ -20,6 +21,8 @@ const event = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('approval'), cursor: z.number(), at: z.number(), text: z.string() }),
   z.object({ kind: z.literal('tool'), cursor: z.number(), at: z.number(), name: z.string(),
     command: z.string().optional(), exit_code: z.number().optional(), status: z.string().optional() }),
+  z.object({ kind: z.literal('error'), cursor: z.number(), at: z.number(), code: z.string().max(128),
+    status: z.number().int().min(100).max(599).optional(), text: z.string() }),
 ])
 const record = z.object({
   id: z.string().regex(TASK_ID), sessionId: z.string().regex(SESSION_ID), workspaceId: z.string().regex(WORKSPACE_ID),
@@ -28,6 +31,7 @@ const record = z.object({
   status: z.enum(['queued', 'running', 'completed', 'failed', 'timed_out', 'cancelled', 'interrupted']),
   createdAt: z.number(), startedAt: z.number().nullable(), endedAt: z.number().nullable(), timeoutMs: z.number().int().nonnegative(),
   exitCode: z.number().nullable(), signal: z.string().nullable(), finalReport: z.string().optional(), failure: z.string().optional(),
+  failureCode: z.string().max(128).optional(), failureStatus: z.number().int().min(100).max(599).optional(),
   nativeSessionId: z.string().regex(NATIVE_ID).optional(), requestKey: digest.optional(), fingerprint: digest,
   events: z.array(event).max(128), outputCapped: z.boolean(),
   changes: z.object({ before: snapshot.optional(), after: snapshot.optional() }).optional(),
@@ -35,6 +39,14 @@ const record = z.object({
 export type DelegationTask = z.infer<typeof record>
 export type DelegationEvent = z.infer<typeof event>
 export type SnapshotDto = z.infer<typeof snapshot>
+
+const agentSession = z.object({
+  id: z.string().regex(SESSION_ID), principal: z.string().min(1).max(256), workspaceId: z.string().regex(WORKSPACE_ID),
+  harness: z.enum(['dsh', 'codex', 'pi']), model: z.string().min(1).max(256),
+  isolation: z.enum(['rcm_linux_bubblewrap', 'rcm_full_access_worker', 'existing_dev_harness']),
+  nativeId: z.string().regex(NATIVE_ID), createdAt: z.number(), updatedAt: z.number(),
+})
+export type StoredAgentSession = z.infer<typeof agentSession>
 
 async function checkPrivateDir(dir: string): Promise<void> {
   const info = await fs.lstat(dir)
@@ -89,6 +101,52 @@ export class DelegationStore {
       } finally { await handle.close() }
     }
     return tasks
+  }
+
+  private sessionsFile(): string {
+    if (!this.root) throw new Error('Agent delegation store is not initialized.')
+    return path.join(this.root, 'sessions.json')
+  }
+
+  /** Load durable Agent session bindings, including adopted native sessions without a task yet. */
+  async loadAgentSessions(maxRecords: number): Promise<StoredAgentSession[]> {
+    const file = this.sessionsFile()
+    let info
+    try { info = await fs.lstat(file) } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return []
+      throw error
+    }
+    if (!info.isFile() || info.isSymbolicLink() || info.size > MAX_SESSION_INDEX_BYTES ||
+        (process.platform !== 'win32' && (info.uid !== process.getuid?.() || (info.mode & 0o077) !== 0))) {
+      throw new Error('Unsafe agent session index.')
+    }
+    const flags = process.platform === 'win32' ? constants.O_RDONLY : constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
+    const handle = await fs.open(file, flags)
+    try {
+      const stat = await handle.stat()
+      if (!stat.isFile() || stat.nlink !== 1 || stat.size > MAX_SESSION_INDEX_BYTES ||
+          (process.platform !== 'win32' && (stat.uid !== process.getuid?.() || (stat.mode & 0o077) !== 0))) {
+        throw new Error('Unsafe agent session index.')
+      }
+      const sessions = z.array(agentSession).max(maxRecords).parse(JSON.parse(await handle.readFile('utf8')))
+      if (new Set(sessions.map(session => session.id)).size !== sessions.length ||
+          new Set(sessions.map(session => session.nativeId)).size !== sessions.length) {
+        throw new Error('Duplicate agent session binding.')
+      }
+      return sessions
+    } finally { await handle.close() }
+  }
+
+  /** Atomically replace the bounded Agent session binding index. */
+  async saveAgentSessions(sessions: readonly StoredAgentSession[]): Promise<void> {
+    if (sessions.length > 1024) throw new Error('Agent session history exceeds the configured storage bound.')
+    const content = JSON.stringify(z.array(agentSession).max(1024).parse(sessions)) + '\n'
+    if (Buffer.byteLength(content) > MAX_SESSION_INDEX_BYTES) throw new Error('Agent session index exceeds storage limit.')
+    const file = this.sessionsFile()
+    await withFileMutationQueue(file, async () => {
+      if (await fs.realpath(path.dirname(file)) !== this.root) throw new Error('Unsafe agent session index directory.')
+      await atomicWriteText(file, content, { mode: 0o600 })
+    })
   }
 
   async sessionDirectory(sessionId: string, create: boolean): Promise<string> {
