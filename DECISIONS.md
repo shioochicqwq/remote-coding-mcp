@@ -58,4 +58,4 @@
 
 ## D011 — dev DSH 旧会话信息按 OAuth 客户端最小暴露
 
-新增 `agent_dev_sessions` 只读元数据接口；只有配置在 `AGENT_DSH_SESSION_CLIENT_IDS` 中的 OAuth 客户端可见。返回字段限于会话身份、cwd/映射 workspace、时间、运行状态、标题和模型，不提供 transcript、prompt、工具输出或凭据。默认不开放；当前仅 ChatGPT。完整记录导出和继续/删除操作不在本决策范围内。
+新增 `agent_dev_sessions` 只读元数据接口；只有配置在 `AGENT_DSH_SESSION_CLIENT_IDS` 中的 OAuth 客户端可见。返回字段限于会话身份、cwd/映射 workspace、时间、运行状态、标题和模型，最多枚举最近 500 条并通过 `limit`/`offset` 分页；不提供 transcript、prompt、工具输出或凭据。默认不开放；当前仅 ChatGPT。完整记录导出和继续/删除操作不在本决策范围内。

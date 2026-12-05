@@ -210,3 +210,5 @@
 
 - 新增 `agent_dev_sessions` 只读工具，按 `AGENT_DSH_SESSION_CLIENT_IDS` OAuth 客户端白名单注册；当前只允许 ChatGPT。
 - 工具仅返回原生 session ID、cwd、映射 workspace、更新时间、运行/在线/blank/origin/format 状态、标题和最后模型；不返回 prompt、transcript、工具输出或凭据。Gemini 不注册该工具。
+
+- 追加 `agent_dev_sessions` 的 `offset` 分页，单次上限提升到 500；当前 dev 有 112 个会话目录，旧实现只显示最近 100 条。
