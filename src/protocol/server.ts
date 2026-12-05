@@ -3,7 +3,7 @@ import { z } from 'zod'
 import type { AgentManager } from '../delegation/manager.js'
 import { AGENT_TOOL_NAMES, registerAgentTools } from '../delegation/tools.js'
 import { listDevSessions } from '../delegation/dev-bridge.js'
-import { SERVICE_VERSION, type ServerConfig } from '../config.js'
+import { isDevSessionClient, SERVICE_VERSION, type ServerConfig } from '../config.js'
 import type { McpAuthorization } from '../auth/oauth.js'
 import type { WorkspaceFileOperation } from '../runtime/file-worker.js'
 import { runWorkspaceFileOperationResult, type WorkspaceFileResult } from '../runtime/sandbox-runner.js'
@@ -194,23 +194,31 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
   const principal = access.principal
   if (deps.agents && principal && deps.config.authMode === 'oauth21' && deps.config.deploymentProfile === 'isolated') {
     registerAgentTools(server, deps.agents, principal, access.canWrite)
-    if (deps.config.agentDevBridge && deps.config.devSessionClientIds?.includes(principal)) {
+    if (isDevSessionClient(deps.config, principal)) {
       addTool(
         'agent_dev_sessions',
         {
           title: 'List Dev DSH Sessions',
-          description: 'Read-only metadata for sessions visible to the existing dev DSH harness. Never returns prompts, transcripts, tool output, or credentials.',
-          inputSchema: { limit: z.number().int().min(1).max(50).optional().describe('Maximum sessions to return (default 20).'), offset: z.number().int().min(0).max(100000).optional().describe('Zero-based session offset for pagination (default 0).') },
+          description: 'Read-only metadata for sessions visible to the existing dev DSH harness. Returns native session IDs for agent_adopt, but cwd is metadata only and never authorizes an RCM workspace. Never returns prompts, transcripts, tool output, or credentials.',
+          inputSchema: {
+            limit: z.number().int().min(1).max(50).optional().describe('Maximum sessions to return (default 20).'),
+            offset: z.number().int().min(0).max(100000).optional().describe('Zero-based session offset for pagination (default 0).'),
+            include_subagent: z.boolean().optional().describe('Include subagent sessions (default false).'),
+            include_blank: z.boolean().optional().describe('Include blank sessions with no turn (default false).'),
+            include_temporary: z.boolean().optional().describe('Include sessions whose cwd is under /tmp, /var/tmp, or /dev/shm (default false).'),
+          },
           annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
         },
         async (args) => {
           try {
-            const sessions = await listDevSessions(deps.config.agentDevBridge!.socketPath)
-            const limit = typeof args.limit === 'number' ? args.limit : 20
-            const offset = typeof args.offset === 'number' ? args.offset : 0
-            const page = sessions.slice(offset, offset + limit)
-            return textOk(JSON.stringify({ total: sessions.length, offset, count: page.length,
-              next_offset: offset + page.length < sessions.length ? offset + page.length : null, sessions: page }, null, 2))
+            const page = await listDevSessions(deps.config.agentDevBridge!.socketPath, {
+              limit: args.limit, offset: args.offset, includeSubagent: args.include_subagent === true,
+              includeBlank: args.include_blank === true, includeTemporary: args.include_temporary === true,
+            })
+            return textOk(JSON.stringify({ ...page, filters: {
+              include_subagent: args.include_subagent === true, include_blank: args.include_blank === true,
+              include_temporary: args.include_temporary === true,
+            } }, null, 2))
           } catch (err) { return textErr(err) }
         },
       )

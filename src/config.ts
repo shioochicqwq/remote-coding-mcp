@@ -7,7 +7,7 @@ import path from 'node:path'
 import { parseDependencyAllowHosts } from './net/host-policy.js'
 import { evaluateRuntimeMatrix, type RuntimeProviderId, type RuntimeToolMode } from './runtime/provider.js'
 
-export const SERVICE_VERSION = '0.5.4-agent.1'
+export const SERVICE_VERSION = '0.5.6-agent.1'
 
 export type AuthMode = 'oauth21' | 'bearer' | 'none'
 export type ExecBackend = 'local' | 'podman' | 'sandbox'
@@ -78,6 +78,11 @@ export interface ServerConfig {
 }
 
 export type WorkspaceSharingMode = 'all' | 'explicit'
+
+/** One explicit allowlist controls both dev-session listing and native-session binding. */
+export function isDevSessionClient(config: Pick<ServerConfig, 'agentDevBridge' | 'devSessionClientIds'>, principal: string): boolean {
+  return Boolean(config.agentDevBridge && config.devSessionClientIds?.includes(principal))
+}
 
 function parseIntEnv(name: string, fallback: number, min = 1): number {
   const raw = process.env[name]

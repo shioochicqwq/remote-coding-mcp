@@ -212,3 +212,18 @@
 - 工具仅返回原生 session ID、cwd、映射 workspace、更新时间、运行/在线/blank/origin/format 状态、标题和最后模型；不返回 prompt、transcript、工具输出或凭据。Gemini 不注册该工具。
 
 - 追加 `agent_dev_sessions` 的 `offset` 分页，单次上限提升到 500；当前 dev 有 112 个会话目录，旧实现只显示最近 100 条。
+
+## 2026-12-05 — dev DSH 旧会话原生绑定与可操作错误
+
+- 基于当前 `origin/main` `38efb60` 实现 `agent_adopt`：ChatGPT 等白名单 OAuth 客户端可把 `agent_dev_sessions` 列出的原生 DSH 会话显式绑定到其拥有的 RCM 工作区，并由 bridge 使用 DSH `workingDirectory.set` 继续同一个原生 Session；不复制/删除历史，不从旧 cwd 推断授权。
+- `agent_dev_sessions` 改为按完整过滤集合分页，默认过滤 subagent/blank/temp；兼容旧裸 UUID 与 `session-<uuid>`。新增 RCM-to-native 绑定持久化，重启后仍可 `agent_message` 续接。
+- bridge 的 turn 失败现在保留脱敏后的 provider `code`、HTTP `status` 与有界 `error` 事件。生产证据显示失败任务 `agent_task_95b6405af527a3c17310c6a3` 的真实 DSH reason 为 `QUOTA`、HTTP 402、`Insufficient Balance`，而非通用错误。
+- 生产 `0.5.5-agent.1` 属于未合并的 #36 managed import 路线，与当前 main 的 native bridge 不兼容；本改动仅在分支构建并测试，未部署、未修改宿主权限或 `.dsh` 存储。
+
+
+## 2026-12-05 — PR #37 授权与模型语义复查
+
+- 将 `agent_adopt` 与 `agent_dev_sessions` 统一到同一 `AGENT_DSH_SESSION_CLIENT_IDS` 白名单；绑定额外要求 `mcp:write` 和工作区所有权，`agent_capabilities.native_session_adoption` 与实际工具注册一致。
+- 绑定不再接受模型切换参数；返回 `model_label`、从 DSH 读取的 `native_model` 和 `model_changed: false`，避免把 RCM 标签误认为实际模型切换。
+- 增加 running/queue 绑定前检查，以及未授权写客户端、只读白名单客户端、白名单写客户端回归；确认 `workingDirectory.set` 只使用已校验的目标 workspace。
+- 未部署；HTTPS transaction 的 8 个既有失败在未改动的 main 基线上单独复核，不修改无关代码。
