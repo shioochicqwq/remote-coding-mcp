@@ -205,3 +205,29 @@ test('agent startup refuses ordinary full-access unless independently configured
   const invalidUid = { workspaceDir: config.workspaceDir, socketPath: '/run/test/worker.sock', scratchDir: '/var/rcm-fixture/scratch', uid: process.getuid?.() ?? 0 }
   assert.throws(() => assertSafeStartup({ ...config, workerIdentity: invalidUid }), /distinct identities/)
 })
+
+
+test('bridge-backed adoption copies through the adapter without a local import root', async t => {
+  let adopted: { nativeSessionId: string; workspaceId: string } | undefined
+  const native = 'session-77777777-7777-7777-7777-777777777777'
+  const setup = await fixture(t, {
+    id: 'dsh', models: ['fixture'], defaultModel: 'fixture',
+    async adoptSession(input) { adopted = input; return native },
+    async run({ nativeSessionId, emit }) {
+      assert.equal(nativeSessionId, native)
+      await emit({ kind: 'session', nativeSessionId: native })
+      return { exitCode: 0, finalReport: 'adopted turn complete' }
+    },
+  })
+  const ws = await setup.setupWorkspace('c')
+  const manager = await setup.start()
+  t.after(() => manager.close())
+  const result = await manager.adopt(owner, { workspaceId: ws, nativeSessionId: 'session-77777777-7777-7777-7777-777777777777', prompt: 'continue' })
+  assert.equal(adopted?.workspaceId, ws)
+  assert.equal(adopted?.nativeSessionId, 'session-77777777-7777-7777-7777-777777777777')
+  const settled = await eventually(() => manager.status(owner, result.task.task_id), value => value.status === 'completed').catch(async error => {
+    const status = await manager.status(owner, result.task.task_id)
+    throw new Error('adopt task state: ' + JSON.stringify({ status: status.status, failure: status.failure, events: status.events }).slice(0, 600))
+  })
+  assert.ok(!JSON.stringify(await manager.status(owner, result.task.task_id)).includes(native))
+})

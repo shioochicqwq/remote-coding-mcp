@@ -6,7 +6,10 @@
 // readable only by the RCM service group.
 import { createServer } from 'node:net'
 import { existsSync, readFileSync, unlinkSync } from 'node:fs'
-import { mkdir, readFile, realpath, rename, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
+import { homedir } from 'node:os'
+import zlib from 'node:zlib'
 import path from 'node:path'
 
 const NAME = 'rcm-dev-agent-bridge'
@@ -51,6 +54,56 @@ function messageText(message) {
   const content = message?.content
   if (!Array.isArray(content)) return ''
   return content.filter(part => part?.type === 'text' && typeof part.text === 'string').map(part => part.text).join('\n').slice(0, 16000)
+}
+
+const SESSION_ID_RE = /^session-[A-Za-z0-9-]{8,}$/
+
+/** Same escaping as @deepseek-ai/dsh-session-persistence-jsonl. */
+function sessionDirName(cwd) {
+  let readable = ''
+  let separatorRun = false
+  for (let i = 0; i < cwd.length; i++) {
+    const code = cwd.charCodeAt(i)
+    const ch = String.fromCharCode(code)
+    if (ch === '/' || ch === '\\' || ch === ':') {
+      if (!separatorRun) readable += '-'
+      separatorRun = true
+    } else if (ch !== '~' && /^[A-Za-z0-9._-]$/.test(ch)) {
+      readable += ch
+      separatorRun = false
+    } else {
+      readable += '~' + code.toString(16).toUpperCase().padStart(4, '0')
+      separatorRun = false
+    }
+  }
+  return `--${(readable.replace(/^-+/, '') || 'root').slice(0, 251)}--`
+}
+
+function sessionsRoot() {
+  return path.join(process.env.DSH_HOME || path.join(homedir(), '.dsh'), 'sessions')
+}
+
+async function findSessionLog(sessionId) {
+  const root = sessionsRoot()
+  let projects = []
+  try { projects = await readdirSafe(root) } catch { return undefined }
+  for (const project of projects) {
+    const file = path.join(root, project, sessionId, 'session.v4.jsonl.zstd')
+    try {
+      const stat = await statSafe(file)
+      if (stat?.isFile()) return { file, dir: path.join(root, project, sessionId) }
+    } catch { /* keep looking */ }
+  }
+  return undefined
+}
+
+async function readdirSafe(dir) {
+  const { readdir } = await import('node:fs/promises')
+  return readdir(dir)
+}
+async function statSafe(file) {
+  const { lstat } = await import('node:fs/promises')
+  try { return await lstat(file) } catch { return undefined }
 }
 
 function modelFor(config, id) {
@@ -188,6 +241,72 @@ export function apply(ctx, config = {}) {
   }, 1000)
   approvalTimer.unref?.()
 
+  const adoptSession = async (sourceSessionId, cwd, workspaceId) => {
+    if (!SESSION_ID_RE.test(sourceSessionId)) throw new Error('Invalid session id.')
+    const found = await findSessionLog(sourceSessionId)
+    if (!found) throw new Error('Source session was not found in this harness home.')
+    const compressed = await readFile(found.file)
+    if (compressed.length > 64 * 1024 * 1024) throw new Error('Source session is too large to import.')
+    const text = zlib.zstdDecompressSync(compressed).toString('utf8')
+    const lines = []
+    for (const line of text.split('\n')) {
+      if (!line) continue
+      try { const parsed = JSON.parse(line); if (parsed && typeof parsed === 'object') lines.push(parsed) } catch { /* skip damaged record */ }
+    }
+    const header = lines.find(line => line.type === 'session')
+    if (!header || header.id !== sourceSessionId) throw new Error('Source session is malformed.')
+    if (header.origin === 'subagent' || (typeof header.delegationDepth === 'number' && header.delegationDepth > 0)) {
+      throw new Error('Sub-sessions cannot be adopted.')
+    }
+    const sourceCwd = typeof header.cwd === 'string' ? header.cwd : ''
+    if (!sourceCwd) throw new Error('Source session recorded no working directory.')
+    if (sourceCwd === '/tmp' || sourceCwd.startsWith('/tmp/') || sourceCwd === '/var/tmp' || sourceCwd.startsWith('/var/tmp/')) {
+      throw new Error('Temporary test sessions cannot be adopted.')
+    }
+    const userText = lines.some(line => line.type === 'user/message' && Array.isArray(line.data?.content) &&
+      line.data.content.some(part => part?.type === 'text' && typeof part.text === 'string' && part.text.trim()))
+    if (!userText) throw new Error('Blank sessions cannot be adopted.')
+    const childId = `session-${randomUUID()}`
+    const rewritten = []
+    for (const line of lines) {
+      if (line.type === 'session') {
+        line.cwd = cwd
+        rewritten.push(JSON.stringify(line))
+        continue
+      }
+      if (line.type === 'user/message' && Array.isArray(line.data?.content)) {
+        for (const part of line.data.content) {
+          if (part?.type === 'text' && typeof part.text === 'string' && part.text.includes(sourceCwd)) {
+            part.text = part.text.split(sourceCwd).join(cwd)
+          }
+        }
+      }
+      rewritten.push(JSON.stringify(line))
+    }
+    // DSH expects the header in its own leading zstd frame.
+    const headerLine = rewritten.shift()
+    const payload = Buffer.concat([
+      zlib.zstdCompressSync(Buffer.from(headerLine + '\n')),
+      ...(rewritten.length ? [zlib.zstdCompressSync(Buffer.from(rewritten.join('\n') + '\n'))] : []),
+    ])
+    const directory = path.join(sessionsRoot(), sessionDirName(cwd), childId)
+    await mkdir(path.dirname(directory), { recursive: true, mode: 0o700 })
+    await mkdir(directory, { mode: 0o700 })
+    const target = path.join(directory, 'session.v4.jsonl.zstd')
+    await writeFile(target, payload, { mode: 0o600, flag: 'wx' })
+    const resolved = await ctx.sessionController.resolveAgent(childId)
+    if (resolved?.error) {
+      await rm(directory, { recursive: true, force: true }).catch(() => {})
+      throw new Error('The imported session could not be loaded by this harness.')
+    }
+    // The old session is discarded only after the copy is durable and loadable.
+    await rm(found.dir, { recursive: true, force: true })
+    sessions.set(childId, { sessionId: childId, workspaceId, cwd })
+    await saveSessions()
+    try { await ctx.sessionController.rename({ sessionId: childId, title: `RCM imported ${workspaceId}` }) } catch {}
+    return childId
+  }
+
   const handle = async (socket) => {
     let consumer
     let headerSeen = false
@@ -229,6 +348,19 @@ export function apply(ctx, config = {}) {
             send(socket, { type: 'sessions', sessions })
           } catch {
             send(socket, { type: 'error', error: 'The dev DSH session list is unavailable.' })
+          }
+          socket.end()
+          return
+        }
+        if (request?.type === 'adopt') {
+          headerSeen = true
+          try {
+            if (!WORKSPACE_ID.test(request.workspaceId) || typeof request.sessionId !== 'string') throw new Error('Invalid adopt request.')
+            const cwd = await visibleWorkspace(request.workspaceId)
+            const childId = await adoptSession(request.sessionId, cwd, request.workspaceId)
+            send(socket, { type: 'session', sessionId: childId })
+          } catch (error) {
+            send(socket, { type: 'error', error: cleanText(error?.message ?? 'Adoption failed.', 1800) })
           }
           socket.end()
           return

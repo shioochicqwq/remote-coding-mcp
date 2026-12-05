@@ -125,6 +125,44 @@ export async function listDevSessions(socketPath: string, timeoutMs = 8000): Pro
   })
 }
 
+/** Copy an existing dev DSH session into a new one rooted at the workspace, then discard the source. */
+export async function adoptDevSession(socketPath: string, workspaceId: string, sessionId: string, timeoutMs = 60_000): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const socket = createConnection(socketPath)
+    let pending = Buffer.alloc(0)
+    let settled = false
+    const finish = (error?: Error, id?: string) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      socket.destroy()
+      if (error) reject(error); else resolve(id!)
+    }
+    const timer = setTimeout(() => finish(new Error('The dev DSH bridge adoption timed out.')), timeoutMs)
+    socket.on('error', () => finish(new Error('The dev DSH bridge is unavailable.')))
+    socket.on('close', () => { if (!settled) finish(new Error('The dev DSH bridge closed before adopting the session.')) })
+    socket.on('connect', () => { send(socket, { type: 'adopt', workspaceId, sessionId }) })
+    socket.on('data', chunk => {
+      if (settled) return
+      pending = Buffer.concat([pending, chunk as Buffer])
+      if (pending.length > MAX_LINE) return finish(new Error('The dev DSH bridge response exceeded its limit.'))
+      for (;;) {
+        const newline = pending.indexOf(10)
+        if (newline < 0) break
+        const line = pending.subarray(0, newline).toString('utf8')
+        pending = pending.subarray(newline + 1)
+        let message: Record<string, unknown>
+        try { message = JSON.parse(line) } catch { return finish(new Error('The dev DSH bridge returned an invalid response.')) }
+        if (message.type === 'session' && typeof message.sessionId === 'string' && /^session-[a-zA-Z0-9-]{8,}$/.test(message.sessionId)) {
+          finish(undefined, message.sessionId)
+        } else if (message.type === 'error') {
+          finish(new Error(typeof message.error === 'string' ? clean(message.error, 1800) : 'The dev DSH bridge rejected the adoption.'))
+        }
+      }
+    })
+  })
+}
+
 export function createDevBridgeAgentAdapter(config: ServerConfig, workspaces: WorkspaceManager): AgentAdapter | undefined {
   const bridge = config.agentDevBridge
   if (!bridge) return undefined
@@ -144,6 +182,8 @@ export function createDevBridgeAgentAdapter(config: ServerConfig, workspaces: Wo
   return {
     id: 'dsh', isolation: 'existing_dev_harness', models, defaultModel: bridge.defaultModel,
     snapshot: workspace => snapshot(workspaces, workspace),
+    adoptSession: (input: { nativeSessionId: string; workspaceId: string }) =>
+      adoptDevSession(bridge.socketPath, input.workspaceId, input.nativeSessionId),
     run(input) {
       if (!models.includes(input.model)) return Promise.reject(new Error('Invalid dev DSH model.'))
       return new Promise(resolve => {

@@ -42,6 +42,8 @@ export interface AgentAdapter {
   }): Promise<{ exitCode: number | null; signal?: string | null; finalReport?: string; failure?: string }>
   /** Optional offline read-only observation, called while the manager holds the write lease. */
   snapshot?(workspace: WorkspaceRecord): Promise<AgentWorkspaceSnapshot>
+  /** Bridge-backed harnesses copy/discard the source session themselves. */
+  adoptSession?(input: { nativeSessionId: string; workspaceId: string }): Promise<string>
 }
 
 type SubmitInput = {
@@ -531,34 +533,43 @@ export class AgentManager {
     timeoutMs?: number; requestId?: string
   }) {
     this.assertAccepting()
+    const bridge = Boolean(this.adapter.adoptSession)
     const root = this.config.agentDsh?.importRoot
-    if (!root || !zstdSessionSupport()) throw new Error('Session import is not configured on this host.')
+    if (!bridge && (!root || !zstdSessionSupport())) throw new Error('Session import is not configured on this host.')
     if (typeof input.prompt !== 'string' || !input.prompt.trim() || input.prompt.includes('\0') ||
         Buffer.byteLength(input.prompt) > MAX_PROMPT_BYTES) throw new Error(`Provide a non-empty prompt up to ${MAX_PROMPT_BYTES} bytes.`)
     const model = input.model ?? this.adapter.defaultModel
     if (!this.adapter.models.includes(model)) throw new Error('Agent model is unavailable.')
     const isolation = this.adapter.isolation ?? SANDBOX
     const ws = await this.ownerWorkspace(principal, input.workspaceId)
-    const listed = await listImportableSessions(root, MAX_LIST)
-    const source = listed.find(item => item.native_session_id === input.nativeSessionId)
-    if (!source) throw new Error('Session not found or not importable (sub-session, blank, or temporary test session).')
+    const listed = bridge ? [] : await listImportableSessions(root!, MAX_LIST)
+    const source = bridge ? undefined : listed.find(item => item.native_session_id === input.nativeSessionId)
+    if (!bridge && !source) throw new Error('Session not found or not importable (sub-session, blank, or temporary test session).')
     const sessionId = await this.serialize(async () => {
       this.assertAccepting()
       const id = `agent_session_${crypto.randomBytes(12).toString('hex')}`
-      const directory = await this.store.sessionDirectory(id, true)
-      try {
-        await importSessionInto(directory, source.file, source.native_session_id)
-      } catch (error) {
-        await fs.rm(directory, { recursive: true, force: true }).catch(() => {})
-        throw error instanceof Error ? error : new Error('Session import failed.')
+      let nativeId: string
+      if (this.adapter.adoptSession) {
+        // The bridge owns the real session log; this directory only satisfies the
+        // manager's per-session bookkeeping path.
+        await this.store.sessionDirectory(id, true)
+        nativeId = await this.adapter.adoptSession({ nativeSessionId: input.nativeSessionId, workspaceId: ws.id })
+      } else {
+        const directory = await this.store.sessionDirectory(id, true)
+        try {
+          nativeId = (await importSessionInto(directory, source!.file, source!.native_session_id)).native_session_id
+        } catch (error) {
+          await fs.rm(directory, { recursive: true, force: true }).catch(() => {})
+          throw error instanceof Error ? error : new Error('Session import failed.')
+        }
       }
-      this.sessions.set(id, { id, principal, workspaceId: ws.id, harness: this.adapter.id, model, isolation, nativeId: source.native_session_id })
+      this.sessions.set(id, { id, principal, workspaceId: ws.id, harness: this.adapter.id, model, isolation, nativeId })
       return id
     })
     try {
       const task = await this.submit(principal, { workspaceId: ws.id, sessionId, prompt: input.prompt,
         model, timeoutMs: input.timeoutMs, requestId: input.requestId })
-      return { session_id: sessionId, source: { title: source.title, messages: source.messages, source_cwd: source.cwd }, task }
+      return { session_id: sessionId, source: source ? { title: source.title, messages: source.messages, source_cwd: source.cwd } : { bridged: true }, task }
     } catch (error) {
       this.sessions.delete(sessionId)
       throw error
