@@ -6,8 +6,10 @@ import { listManualClients } from '../auth/client-registry.js'
 import { WORKSPACE_ID } from '../workspace/grants.js'
 import type { WorkspaceManager, WorkspaceLease } from '../workspace/manager.js'
 import type { WorkspaceRecord } from '../workspace/store.js'
+import { startExecutionTimeout } from './execution-timeout.js'
 import { DelegationStore, NATIVE_ID, SESSION_ID, TASK_ID, type DelegationTask, type DelegationEvent, type SnapshotDto } from './store.js'
 
+export type AgentIsolation = NonNullable<DelegationTask['isolation']>
 export type AgentHarnessId = 'dsh' | 'codex' | 'pi'
 export type AgentEvent =
   | { kind: 'session'; nativeSessionId: string }
@@ -25,6 +27,7 @@ export interface AgentAdapter {
   id: AgentHarnessId
   models: readonly string[]
   defaultModel: string
+  isolation?: AgentIsolation
   run(input: {
     workspace: WorkspaceRecord
     sessionDirectory: string
@@ -43,7 +46,7 @@ type SubmitInput = {
   timeoutMs?: number; requestId?: string;
 }
 type Stop = 'cancelled' | 'timed_out' | 'interrupted'
-type Session = { id: string; principal: string; workspaceId: string; harness: AgentHarnessId; model: string; nativeId?: string }
+type Session = { id: string; principal: string; workspaceId: string; harness: AgentHarnessId; model: string; isolation: AgentIsolation; nativeId?: string }
 interface Pending {
   id: string
   workspaceId: string
@@ -51,7 +54,7 @@ interface Pending {
   principal: string
   prompt: string
   controller: AbortController
-  timer: NodeJS.Timeout
+  clearExecutionTimeout?: () => void
   launched: boolean
   finalizing: boolean
   stop?: Stop
@@ -71,8 +74,7 @@ const MAX_WAITERS = 128
 const MAX_WAIT_MS = 10_000
 const MAX_LIST = 50
 const MAX_SNAPSHOT_CHANGES = 64
-const DEFAULT_TIMEOUT_MS = 15 * 60_000
-const MAX_TIMEOUT_MS = 60 * 60_000
+const SANDBOX: AgentIsolation = 'rcm_linux_bubblewrap'
 const TERMINAL = (task: DelegationTask): boolean => task.status !== 'queued' && task.status !== 'running'
 
 function id(prefix: string): string {
@@ -113,8 +115,6 @@ export class AgentManager {
   private initialized = false
   private closing = false
   private storageFailed = false
-  private readonly maxTimeoutMs: number
-  private readonly defaultTimeoutMs: number
   private readonly maxRunning: number
 
   constructor(
@@ -124,8 +124,6 @@ export class AgentManager {
   ) {
     this.store = new DelegationStore(config.dataDir)
     this.maxRunning = Math.min(MAX_PENDING, config.maxConcurrentJobs)
-    this.maxTimeoutMs = Math.min(MAX_TIMEOUT_MS, config.maxJobTimeoutMs)
-    this.defaultTimeoutMs = Math.min(DEFAULT_TIMEOUT_MS, this.maxTimeoutMs)
   }
 
   async init(): Promise<number> {
@@ -134,13 +132,14 @@ export class AgentManager {
     const saved = await this.store.init(MAX_TASK_RECORDS)
     for (const task of saved.sort((a, b) => a.createdAt - b.createdAt)) {
       const previous = this.sessions.get(task.sessionId)
+      const isolation = task.isolation ?? SANDBOX
       if (previous && (previous.principal !== task.principal || previous.workspaceId !== task.workspaceId ||
-          previous.harness !== task.harness || previous.model !== task.model ||
+          previous.harness !== task.harness || previous.model !== task.model || previous.isolation !== isolation ||
           (previous.nativeId && task.nativeSessionId && previous.nativeId !== task.nativeSessionId))) {
         throw new Error('Inconsistent saved agent session.')
       }
       this.sessions.set(task.sessionId, { id: task.sessionId, principal: task.principal, workspaceId: task.workspaceId,
-        harness: task.harness, model: task.model, nativeId: previous?.nativeId ?? task.nativeSessionId })
+        harness: task.harness, model: task.model, isolation, nativeId: previous?.nativeId ?? task.nativeSessionId })
       if (task.requestKey) {
         if (this.requests.has(task.requestKey)) throw new Error('Duplicate saved agent request.')
         this.requests.set(task.requestKey, task.id)
@@ -159,11 +158,12 @@ export class AgentManager {
 
   capabilities() {
     return {
+      isolation: this.adapter.isolation ?? SANDBOX,
       harnesses: [{ id: this.adapter.id, models: [...this.adapter.models], default_model: this.adapter.defaultModel, interactive_approval: false }],
       limits: {
         max_saved_tasks: MAX_TASK_RECORDS, max_pending: MAX_PENDING, max_pending_per_principal: MAX_PENDING_PER_PRINCIPAL,
-        max_running: this.maxRunning, max_prompt_bytes: MAX_PROMPT_BYTES, max_timeout_ms: this.maxTimeoutMs,
-        default_timeout_ms: this.defaultTimeoutMs, max_event_count: MAX_EVENT_COUNT, max_event_bytes: MAX_EVENT_BYTES,
+        max_running: this.maxRunning, max_prompt_bytes: MAX_PROMPT_BYTES, max_timeout_ms: null,
+        default_timeout_ms: null, max_event_count: MAX_EVENT_COUNT, max_event_bytes: MAX_EVENT_BYTES,
         max_status_events: MAX_PAGE, max_status_wait_ms: MAX_WAIT_MS, max_list: MAX_LIST,
       },
     }
@@ -218,7 +218,9 @@ export class AgentManager {
     if (input.requestId !== undefined && (typeof input.requestId !== 'string' || !/^[\x21-\x7e]{1,128}$/.test(input.requestId))) {
       throw new Error('request_id must contain 1–128 visible ASCII characters without spaces.')
     }
-    const timeoutMs = boundedInteger(input.timeoutMs, this.defaultTimeoutMs, this.maxTimeoutMs, 1000)
+    // Keep persisted records numeric for rollback to older RCM. Only omitted
+    // input uses the internal zero sentinel; summaries expose null instead.
+    const timeoutMs = boundedInteger(input.timeoutMs, 0, Number.MAX_SAFE_INTEGER, 1)
     const ws = await this.ownerWorkspace(principal, input.workspaceId)
     return this.serialize(async () => {
       this.assertAccepting()
@@ -235,9 +237,14 @@ export class AgentManager {
       const previousId = requestKey ? this.requests.get(requestKey) : undefined
       if (previousId) {
         const previous = this.tasks.get(previousId)!
-        if (previous.fingerprint !== fingerprint) throw new Error('request_id already refers to a different agent request.')
+        const legacyReplay = previous.isolation === undefined && input.timeoutMs === undefined &&
+          previous.timeoutMs === Math.min(15 * 60_000, this.config.maxJobTimeoutMs) &&
+          previous.fingerprint === hash([ws.id, input.sessionId, harness, model, previous.timeoutMs, input.prompt])
+        if (previous.fingerprint !== fingerprint && !legacyReplay) throw new Error('request_id already refers to a different agent request.')
         return this.summary(previous)
       }
+      const isolation = this.adapter.isolation ?? SANDBOX
+      if (session && session.isolation !== isolation) throw new Error('This session belongs to a different execution mode. Start a new Agent session or restore the original mode.')
       if (session && [...this.pending.values()].some(task => task.sessionId === session.id)) {
         throw new Error('An agent turn is already active for this session.')
       }
@@ -248,18 +255,17 @@ export class AgentManager {
       if (this.tasks.size >= MAX_TASK_RECORDS) throw new Error('Agent history is full; ask the operator to archive completed task records offline.')
       const task: DelegationTask = {
         id: id('agent_task'), sessionId: session?.id ?? id('agent_session'), workspaceId: ws.id, principal,
-        harness, model, status: 'queued', createdAt: Date.now(), startedAt: null, endedAt: null,
+        harness, model, isolation, status: 'queued', createdAt: Date.now(), startedAt: null, endedAt: null,
         timeoutMs, exitCode: null, signal: null, requestKey, fingerprint, events: [], outputCapped: false,
       }
       await this.save(task, true)
       if (requestKey) this.requests.set(requestKey, task.id)
-      if (!session) this.sessions.set(task.sessionId, { id: task.sessionId, principal, workspaceId: ws.id, harness, model })
+      if (!session) this.sessions.set(task.sessionId, { id: task.sessionId, principal, workspaceId: ws.id, harness, model, isolation })
       const controller = new AbortController()
       let resolve!: () => void
       const done = new Promise<void>(finish => { resolve = finish })
-      const timer = setTimeout(() => this.stop(pending, 'timed_out'), Math.max(0, task.createdAt + timeoutMs - Date.now()))
       const pending: Pending = { id: task.id, workspaceId: ws.id, sessionId: task.sessionId, principal,
-        prompt: input.prompt, controller, timer, launched: false, finalizing: false, done, resolve }
+        prompt: input.prompt, controller, launched: false, finalizing: false, done, resolve }
       this.pending.set(task.id, pending)
       if (this.closing) this.stop(pending, 'interrupted')
       else this.dispatch(ws.id)
@@ -343,6 +349,8 @@ export class AgentManager {
       ws = await this.ownerWorkspace(pending.principal, pending.workspaceId)
       await this.checkCheckout(ws)
       if (signal.aborted) return
+      const timeoutMs = this.tasks.get(pending.id)!.timeoutMs
+      if (timeoutMs > 0) pending.clearExecutionTimeout = startExecutionTimeout(timeoutMs, () => this.stop(pending, 'timed_out'))
       let acceptingEvents = true
       try {
         result = await this.adapter.run({ workspace: ws, sessionDirectory: directory, nativeSessionId: session.nativeId,
@@ -351,14 +359,14 @@ export class AgentManager {
       } finally {
         acceptingEvents = false
         // This timer bounds the turn, not the best-effort observation after the child exits.
-        clearTimeout(pending.timer)
+        pending.clearExecutionTimeout?.()
         pending.finalizing = true
         after = await this.snapshot(ws, session)
       }
     } catch {
       if (!signal.aborted) failure = 'The agent turn could not be completed.'
     } finally {
-      clearTimeout(pending.timer)
+      pending.clearExecutionTimeout?.()
       pending.finalizing = true
       try { await this.finish(pending, result, failure, before, after) }
       finally {
@@ -444,7 +452,7 @@ export class AgentManager {
   }
 
   private complete(pending: Pending): void {
-    clearTimeout(pending.timer)
+    pending.clearExecutionTimeout?.()
     this.pending.delete(pending.id)
     pending.prompt = ''
     pending.resolve()
@@ -454,6 +462,7 @@ export class AgentManager {
   private stop(pending: Pending, reason: Stop): void {
     if (pending.stop || pending.finalizing) return
     pending.stop = reason
+    pending.clearExecutionTimeout?.()
     pending.controller.abort()
     this.notify(pending.id)
     if (!pending.launched) {
@@ -482,8 +491,8 @@ export class AgentManager {
     })
     return {
       task_id: task.id, session_id: task.sessionId, workspace_id: task.workspaceId,
-      harness: task.harness, model: task.model, status: task.status,
-      created_at: task.createdAt, started_at: task.startedAt, ended_at: task.endedAt, timeout_ms: task.timeoutMs,
+      harness: task.harness, model: task.model, isolation: task.isolation ?? SANDBOX, status: task.status,
+      created_at: task.createdAt, started_at: task.startedAt, ended_at: task.endedAt, timeout_ms: task.timeoutMs || null,
       exit_code: task.exitCode, signal: task.signal,
       stop_requested: !TERMINAL(task) ? this.pending.get(task.id)?.stop : undefined,
       final_report: task.finalReport === undefined ? undefined : this.clean(task.finalReport, MAX_REPORT_BYTES, nativeId),
@@ -559,7 +568,8 @@ export class AgentManager {
     const sessions = [...uniqueSessions.values()].map(task => ({
       session_id: task.session_id, workspace_id: task.workspace_id, harness: task.harness, model: task.model,
       latest_task_id: task.task_id, status: task.status, updated_at: task.ended_at ?? task.started_at ?? task.created_at,
-      resumable: Boolean(this.sessions.get(task.session_id)?.nativeId) && ![...this.pending.values()].some(item => item.sessionId === task.session_id),
+      resumable: Boolean(this.sessions.get(task.session_id)?.nativeId) && task.isolation === (this.adapter.isolation ?? SANDBOX) &&
+        ![...this.pending.values()].some(item => item.sessionId === task.session_id),
     }))
     return { tasks: compact, sessions }
 

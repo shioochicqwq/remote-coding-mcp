@@ -16,6 +16,7 @@ interface WorkerRequest {
   file: string
   args: string[]
   cwd: string
+  lifetime?: 'managed'
   env: Record<string, string>
 }
 
@@ -86,15 +87,15 @@ function workerEnv(value: unknown): Record<string, string> {
 
 function workerRequest(value: unknown): WorkerRequest {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid worker launch.')
-  const { file, args, cwd, env, ...extra } = value as Record<string, unknown>
-  if (Object.keys(extra).length !== 0 || !Array.isArray(args) || args.length > 256) throw new Error('Invalid worker launch.')
+  const { file, args, cwd, env, lifetime, ...extra } = value as Record<string, unknown>
+  if (Object.keys(extra).length !== 0 || (lifetime !== undefined && lifetime !== 'managed') || !Array.isArray(args) || args.length > 256) throw new Error('Invalid worker launch.')
   let bytes = 0
   for (const arg of args) {
     if (!validString(arg)) throw new Error('Invalid worker argument.')
     bytes += Buffer.byteLength(arg) + 1
     if (bytes > MAX_HEADER) throw new Error('Worker arguments exceed their limit.')
   }
-  return { file: workerAbsolutePath(file), args: [...args], cwd: workerAbsolutePath(cwd), env: workerEnv(env) }
+  return { file: workerAbsolutePath(file), args: [...args], cwd: workerAbsolutePath(cwd), env: workerEnv(env), lifetime }
 }
 
 export function decodeWorkerLaunch(value: string | Buffer): WorkerRequest {
@@ -138,7 +139,7 @@ export function wrapWorkerLaunch(
   config: WorkerLaunchConfig,
   command: string,
   args: readonly string[],
-  opts: { cwd: string; env: NodeJS.ProcessEnv },
+  opts: { cwd: string; env: NodeJS.ProcessEnv; lifetime?: 'managed' },
 ): { file: string; args: string[]; cwd: string; env: NodeJS.ProcessEnv } {
   if (process.platform !== 'linux') throw new Error('Worker RPC requires Linux.')
   const workspace = workerAbsolutePath(config.workspaceDir)
@@ -152,7 +153,7 @@ export function wrapWorkerLaunch(
   if (workerWithin(workspace, cwd)) destination = workerWorkspace + cwd.slice(workspace.length)
   else if (scratch !== undefined && workerWithin(scratch, cwd)) destination = cwd
   else throw new Error('Worker cwd is outside the configured workspace and scratch roots.')
-  const launch = JSON.stringify(workerRequest({ file: command, args, cwd: destination, env: opts.env }))
+  const launch = JSON.stringify(workerRequest({ file: command, args, cwd: destination, env: opts.env, lifetime: opts.lifetime }))
   if (Buffer.byteLength(launch) > MAX_HEADER) throw new Error('Worker launch exceeds its limit.')
   return {
     file: process.execPath, args: [fileURLToPath(new URL('./worker-entry.js', import.meta.url)), 'shim'], cwd: '/',

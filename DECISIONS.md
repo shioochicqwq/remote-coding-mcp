@@ -47,3 +47,7 @@
 ## D008 — 删除裸模型工具
 
 移除独立裸模型推理 MCP 工具及 broker；完整 Agent 委派使用独立 Messages relay，原有授权与隔离不变。升级时停用旧 broker systemd socket/service，删除旧 MODEL_BROKER_SOCKET 配置；凭据文件由操作者按实际用途处理，不自动删除。
+
+## D009 — 委派执行沿用 MCP 权限模式，时限按执行计
+
+更新 D007 的执行模式：Sandbox 继续用原有 bubblewrap；显式 Full Access 的委派与普通命令一样在独立 worker UID 下运行，不经过 bubblewrap，也不降级到同一控制 UID。真实模型密钥仍留控制面，Full Access 只得到当轮固定模型 relay 的短期令牌。保留 owner 授权、租约、并发和取消；切换模式不自动迁移 cwd 绑定的 DSH 会话。任务只在指定 `timeout_ms` 时启用执行计时，不计排队和等锁时间；普通执行与模型单次请求的资源限制独立。

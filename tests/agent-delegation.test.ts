@@ -32,8 +32,8 @@ async function fixture(t: TestContext, adapter: AgentAdapter) {
       checkoutDir, createdAt: Date.now(), updatedAt: Date.now(), principal: owner })
     return id
   }
-  const start = async () => {
-    const manager = new AgentManager(config, workspaces, adapter)
+  const start = async (activeAdapter = adapter) => {
+    const manager = new AgentManager(config, workspaces, activeAdapter)
     await manager.init()
     return manager
   }
@@ -110,6 +110,71 @@ test('agent queue, permissions, run ownership, pagination and persisted native c
   assert.equal(next.session_id, submitted.session_id)
   await eventually(() => manager.status(owner, next.task_id), v => v.status === 'completed')
   assert.ok((await manager.list(owner, a)).sessions.some(item => item.session_id === next.session_id && item.resumable))
+  await manager.close()
+  manager = await setup.start({ id: 'dsh', isolation: 'rcm_full_access_worker', models: ['fixture'], defaultModel: 'fixture',
+    async run() { throw new Error('Session cannot be launched in a different execution mode') } })
+  assert.equal((await manager.status(owner, next.task_id)).isolation, 'rcm_linux_bubblewrap')
+  assert.ok((await manager.list(owner, a)).sessions.some(item => item.session_id === next.session_id && !item.resumable))
+  await assert.rejects(manager.message(owner, next.session_id, 'resume'), /different execution mode/)
+})
+
+test('only execution consumes optional deadlines; queueing, concurrency and cancellation are unchanged', async t => {
+  const active = new Set<string>()
+  const releases = new Map<string, () => void>()
+  const setup = await fixture(t, {
+    id: 'dsh', models: ['fixture'], defaultModel: 'fixture',
+    async run({ prompt, emit, signal }) {
+      if (prompt === 'continuation') await emit({ kind: 'session', nativeSessionId: nativeId })
+      active.add(prompt)
+      await new Promise<void>(resolve => {
+        releases.set(prompt, resolve)
+        signal.addEventListener('abort', () => resolve(), { once: true })
+      })
+      active.delete(prompt)
+      return { exitCode: 0 }
+    },
+  })
+  const [a, b, c, d] = await Promise.all(['a', 'b', 'c', 'd'].map(setup.setupWorkspace))
+  const mgr = await setup.start()
+  const lease = await setup.workspaces.acquireWorkspaceLease(d, 'write')
+  t.after(async () => { lease.release(); for (const release of releases.values()) release(); await mgr.close() })
+  const status = (task: { task_id: string }) => mgr.status(owner, task.task_id)
+  const unbounded = await mgr.submit(owner, { workspaceId: a, prompt: 'continuation' })
+  const long = await mgr.submit(owner, { workspaceId: b, prompt: 'over-node-timer-limit', timeoutMs: Number.MAX_SAFE_INTEGER })
+  await eventually(async () => active.size, n => n === 2)
+  const queued = await mgr.submit(owner, { workspaceId: c, prompt: 'timed-run', timeoutMs: 200 })
+  const lockWait = await mgr.submit(owner, { workspaceId: d, prompt: 'waiting-for-lock', timeoutMs: 200 })
+  const same = await mgr.submit(owner, { workspaceId: a, prompt: 'same-workspace', timeoutMs: 200 })
+  await delay(350)
+  assert.equal(mgr.capabilities().limits.max_timeout_ms, null)
+  assert.equal(mgr.capabilities().limits.default_timeout_ms, null)
+  assert.equal(mgr.capabilities().limits.max_running, 2)
+  for (const task of [queued, lockWait, same]) {
+    assert.equal((await status(task)).status, 'queued')
+    assert.equal((await status(task)).started_at, null)
+  }
+  assert.equal((await status(unbounded)).timeout_ms, null)
+  assert.equal((await status(long)).timeout_ms, Number.MAX_SAFE_INTEGER)
+  assert.equal(active.size, 2)
+  await mgr.cancel(owner, unbounded.task_id)
+  await mgr.cancel(owner, same.task_id)
+  const ran = await eventually(() => status(queued), s => s.status === 'timed_out')
+  assert.ok(ran.started_at !== null && ran.started_at - ran.created_at > 200)
+  assert.equal((await status(unbounded)).status, 'cancelled')
+  assert.equal((await status(same)).status, 'cancelled')
+  assert.equal((await status(lockWait)).status, 'queued')
+  lease.release()
+  await eventually(async () => active.has('waiting-for-lock'), Boolean)
+  releases.get('waiting-for-lock')!()
+  await eventually(() => status(lockWait), s => s.status === 'completed')
+  const follow = await mgr.message(owner, unbounded.session_id, 'resume without timeout')
+  await eventually(async () => active.has('resume without timeout'), Boolean)
+  assert.equal((await status(follow)).timeout_ms, null)
+  await mgr.cancel(owner, follow.task_id)
+  await mgr.cancel(owner, long.task_id)
+  await eventually(() => status(long), s => s.status === 'cancelled')
+  await assert.rejects(mgr.submit(owner, { workspaceId: a, prompt: 'x', timeoutMs: 0 }), /integer/)
+  await assert.rejects(mgr.submit(owner, { workspaceId: a, prompt: 'x', timeoutMs: Number.MAX_SAFE_INTEGER + 1 }), /integer/)
 })
 
 test('headless completion requires both matching final event and a zero process exit', () => {

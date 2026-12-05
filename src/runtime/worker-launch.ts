@@ -16,7 +16,7 @@ export function workerTempDir(identity?: WorkerIdentity): string {
   return identity?.scratchDir ?? os.tmpdir()
 }
 
-export function launchIdentity(identity: WorkerIdentity | undefined, file: string, args: readonly string[], opts: { cwd: string; env: NodeJS.ProcessEnv }) {
+export function launchIdentity(identity: WorkerIdentity | undefined, file: string, args: readonly string[], opts: { cwd: string; env: NodeJS.ProcessEnv; lifetime?: 'managed' }) {
   if (!identity) return { file, args: [...args], ...opts }
   if (!path.isAbsolute(file)) throw new Error('Independent workers require absolute executable paths.')
   return wrapWorkerLaunch(identity, file, args, {

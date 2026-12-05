@@ -1,3 +1,4 @@
+import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { constants } from 'node:fs'
 import fs from 'node:fs/promises'
 import http from 'node:http'
@@ -58,9 +59,10 @@ function isTextResult(value: unknown): boolean {
 }
 
 /** Model-only capability; no CONNECT, arbitrary URL, forwarded headers, or credentials in the worker. */
-export async function startAgentModelRelay(options: { url: URL; key: string; model: string; signal: AbortSignal }) {
-  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'rcm-agent-relay-'))
-  const socketPath = path.join(directory, 'model.sock')
+export async function startAgentModelRelay(options: { url: URL; key: string; model: string; signal: AbortSignal; transport?: 'loopback' }) {
+  const directory = options.transport === 'loopback' ? undefined : await fs.mkdtemp(path.join(os.tmpdir(), 'rcm-agent-relay-'))
+  const socketPath = directory && path.join(directory, 'model.sock')
+  const token = socketPath ? undefined : randomBytes(32).toString('hex')
   let requests = 0, busy = false
   let lastFailure: string | undefined
   const fail = (res: http.ServerResponse, status: number, message: string) => {
@@ -68,6 +70,11 @@ export async function startAgentModelRelay(options: { url: URL; key: string; mod
     else res.destroy()
   }
   const handle = async (req: http.IncomingMessage, res: http.ServerResponse) => {
+    if (token) {
+      const supplied = req.headers['x-api-key']
+      if (typeof supplied !== 'string' || Buffer.byteLength(supplied) !== token.length ||
+          !timingSafeEqual(Buffer.from(supplied), Buffer.from(token))) return fail(res, 401, 'Invalid local relay credential.')
+    }
     if (req.url !== '/v1/messages' || req.method !== 'POST') return fail(res, 404, 'Only the configured model route is available.')
     if (busy || options.signal.aborted || requests >= TURN_REQUEST_LIMIT) return fail(res, 429, 'The model relay request limit was reached.')
     busy = true
@@ -146,16 +153,19 @@ export async function startAgentModelRelay(options: { url: URL; key: string; mod
   try {
     await new Promise<void>((resolve, reject) => {
       server.once('error', reject)
-      server.listen(socketPath, resolve)
+      if (socketPath) server.listen(socketPath, resolve)
+      else server.listen(0, '127.0.0.1', resolve)
     })
-    await fs.chmod(socketPath, 0o600)
+    if (socketPath) await fs.chmod(socketPath, 0o600)
   } catch (error) {
     server.close()
-    await fs.rm(directory, { recursive: true, force: true })
+    if (directory) await fs.rm(directory, { recursive: true, force: true })
     throw error
   }
-  return { socketPath, failure: () => lastFailure, async close() {
+  const address = server.address()
+  const loopback = token && address && typeof address !== 'string' ? { baseUrl: `http://127.0.0.1:${address.port}`, token } : undefined
+  return { socketPath, loopback, failure: () => lastFailure, async close() {
     await new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections() })
-    await fs.rm(directory, { recursive: true, force: true })
+    if (directory) await fs.rm(directory, { recursive: true, force: true })
   } }
 }

@@ -37,7 +37,7 @@ assert.equal(health.version, expectedVersion, 'version')
 if (expectedCommit) assert.equal(health.source_commit, expectedCommit, 'source commit')
 assert.equal(health.exec_backend, 'local')
 assert.equal(health.full_access_worker_identity, 'separate')
-assert.equal(health.agent_delegation?.isolation, 'sandbox')
+assert.equal(health.agent_delegation?.isolation, 'full-access')
 assert.deepEqual([...health.enabled_runtime_providers].sort(), ['codex', 'dsh', 'native', 'pi'])
 for (const route of ['/mcp', '/mcp/pi', '/mcp/codex', '/mcp/dsh']) {
   const result = await rpc('tools/list', {}, route)
@@ -48,7 +48,7 @@ for (const route of ['/mcp', '/mcp/pi', '/mcp/codex', '/mcp/dsh']) {
   assert.ok(!names.includes('call_model'), `${route} must not expose the retired inference tool`)
 }
 const caps = JSON.parse((await rpc('tools/call', { name: 'agent_capabilities', arguments: {} })).content[0].text)
-assert.equal(caps.isolation, 'rcm_linux_bubblewrap')
+assert.equal(caps.isolation, 'rcm_full_access_worker')
 assert.equal(caps.harnesses[0]?.id, 'dsh')
 assert.equal(caps.interactive_approval, false)
 console.log('Production verification passed:', JSON.stringify({ version: health.version, providers: health.enabled_runtime_providers, models: caps.harnesses[0].models }))
