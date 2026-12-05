@@ -3,7 +3,7 @@ import { z } from 'zod'
 import type { AgentManager } from '../delegation/manager.js'
 import { AGENT_TOOL_NAMES, registerAgentTools } from '../delegation/tools.js'
 import { listDevSessions } from '../delegation/dev-bridge.js'
-import { SERVICE_VERSION, type ServerConfig } from '../config.js'
+import { isDevSessionClient, SERVICE_VERSION, type ServerConfig } from '../config.js'
 import type { McpAuthorization } from '../auth/oauth.js'
 import type { WorkspaceFileOperation } from '../runtime/file-worker.js'
 import { runWorkspaceFileOperationResult, type WorkspaceFileResult } from '../runtime/sandbox-runner.js'
@@ -194,7 +194,7 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
   const principal = access.principal
   if (deps.agents && principal && deps.config.authMode === 'oauth21' && deps.config.deploymentProfile === 'isolated') {
     registerAgentTools(server, deps.agents, principal, access.canWrite)
-    if (deps.config.agentDevBridge && deps.config.devSessionClientIds?.includes(principal)) {
+    if (isDevSessionClient(deps.config, principal)) {
       addTool(
         'agent_dev_sessions',
         {

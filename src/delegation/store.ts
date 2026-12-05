@@ -44,7 +44,9 @@ const agentSession = z.object({
   id: z.string().regex(SESSION_ID), principal: z.string().min(1).max(256), workspaceId: z.string().regex(WORKSPACE_ID),
   harness: z.enum(['dsh', 'codex', 'pi']), model: z.string().min(1).max(256),
   isolation: z.enum(['rcm_linux_bubblewrap', 'rcm_full_access_worker', 'existing_dev_harness']),
-  nativeId: z.string().regex(NATIVE_ID), createdAt: z.number(), updatedAt: z.number(),
+  nativeId: z.string().regex(NATIVE_ID),
+  nativeModel: z.object({ provider: z.string().max(80), model: z.string().max(120) }).optional(),
+  createdAt: z.number(), updatedAt: z.number(),
 })
 export type StoredAgentSession = z.infer<typeof agentSession>
 

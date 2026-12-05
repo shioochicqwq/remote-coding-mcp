@@ -198,22 +198,27 @@ export async function listDevSessions(socketPath: string, options: DevSessionLis
   })
 }
 
+export interface DevAdoptedSession {
+  nativeSessionId: string
+  model?: { provider: string; model: string }
+}
+
 /** Bind an existing native DSH session to an explicitly selected RCM workspace, preserving that native session. */
 export async function adoptDevSession(socketPath: string, workspaceId: string, nativeSessionId: string,
-  timeoutMs = 15_000): Promise<string> {
+  timeoutMs = 15_000): Promise<DevAdoptedSession> {
   if (!WORKSPACE_ID.test(workspaceId)) return Promise.reject(new Error('Invalid workspace ID.'))
   if (!NATIVE_DSH_SESSION_ID.test(nativeSessionId)) return Promise.reject(new Error('Invalid native DSH session ID.'))
   return new Promise((resolve, reject) => {
     const socket = createConnection(socketPath)
     let pending = Buffer.alloc(0)
     let settled = false
-    const finish = (error?: Error, sessionId?: string) => {
+    const finish = (error?: Error, adopted?: DevAdoptedSession) => {
       if (settled) return
       settled = true
       clearTimeout(timer)
       socket.destroy()
       if (error) reject(error)
-      else resolve(sessionId!)
+      else resolve(adopted!)
     }
     const timer = setTimeout(() => finish(new Error('The dev DSH session binding timed out.')), timeoutMs)
     socket.on('error', () => finish(new Error('The dev DSH bridge is unavailable.')))
@@ -233,7 +238,10 @@ export async function adoptDevSession(socketPath: string, workspaceId: string, n
         if (message.type === 'session' && typeof message.sessionId === 'string') {
           if (!NATIVE_DSH_SESSION_ID.test(message.sessionId)) return finish(new Error('The dev DSH bridge returned an invalid native session ID.'))
           if (message.sessionId !== nativeSessionId) return finish(new Error('The dev DSH bridge did not preserve the native session identity.'))
-          return finish(undefined, message.sessionId)
+          const rawModel = message.model && typeof message.model === 'object' ? message.model as Record<string, unknown> : undefined
+          const model = rawModel && typeof rawModel.provider === 'string' && typeof rawModel.model === 'string'
+            ? { provider: clean(rawModel.provider, 80), model: clean(rawModel.model, 120) } : undefined
+          return finish(undefined, { nativeSessionId: message.sessionId, model })
         }
         if (message.type === 'error') return finish(bridgeError(message, 'The dev DSH bridge rejected the session binding.'))
       }

@@ -219,3 +219,11 @@
 - `agent_dev_sessions` 改为按完整过滤集合分页，默认过滤 subagent/blank/temp；兼容旧裸 UUID 与 `session-<uuid>`。新增 RCM-to-native 绑定持久化，重启后仍可 `agent_message` 续接。
 - bridge 的 turn 失败现在保留脱敏后的 provider `code`、HTTP `status` 与有界 `error` 事件。生产证据显示失败任务 `agent_task_95b6405af527a3c17310c6a3` 的真实 DSH reason 为 `QUOTA`、HTTP 402、`Insufficient Balance`，而非通用错误。
 - 生产 `0.5.5-agent.1` 属于未合并的 #36 managed import 路线，与当前 main 的 native bridge 不兼容；本改动仅在分支构建并测试，未部署、未修改宿主权限或 `.dsh` 存储。
+
+
+## 2026-12-05 — PR #37 授权与模型语义复查
+
+- 将 `agent_adopt` 与 `agent_dev_sessions` 统一到同一 `AGENT_DSH_SESSION_CLIENT_IDS` 白名单；绑定额外要求 `mcp:write` 和工作区所有权，`agent_capabilities.native_session_adoption` 与实际工具注册一致。
+- 绑定不再接受模型切换参数；返回 `model_label`、从 DSH 读取的 `native_model` 和 `model_changed: false`，避免把 RCM 标签误认为实际模型切换。
+- 增加 running/queue 绑定前检查，以及未授权写客户端、只读白名单客户端、白名单写客户端回归；确认 `workingDirectory.set` 只使用已校验的目标 workspace。
+- 未部署；HTTPS transaction 的 8 个既有失败在未改动的 main 基线上单独复核，不修改无关代码。

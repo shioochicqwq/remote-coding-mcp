@@ -21,7 +21,8 @@ export function registerAgentTools(server: McpServer, manager: AgentManager, pri
       catch (error) { return { isError: true, content: [{ type: 'text', text: error instanceof Error ? error.message : 'Agent request failed.' }] } }
     })
   }
-  const capabilities = manager.capabilities()
+  const managerCapabilities = manager.capabilities(principal)
+  const capabilities = { ...managerCapabilities, native_session_adoption: canWrite && managerCapabilities.native_session_adoption }
   register('agent_capabilities', 'Agent Capabilities', 'List the configured coding Agent harness, allowed models, session support and limits. Not a model health probe.', z.strictObject({}), true,
     () => ({ ...capabilities, resume_after_turn: true, live_message_injection: false, cancel: true, interactive_approval: false,
       approval_policy: 'escalation_denied', unavailable_harnesses: ['codex', 'pi', 'antigravity'] }))
@@ -34,10 +35,9 @@ export function registerAgentTools(server: McpServer, manager: AgentManager, pri
     task_id: taskId, cursor: z.number().int().min(0).optional(), limit: z.number().int().min(1).max(32).optional(), wait_ms: z.number().int().min(0).max(10000).optional(),
   }), true, (args, signal) => manager.status(principal, args.task_id, { cursor: args.cursor, limit: args.limit, waitMs: args.wait_ms, signal }))
   if (capabilities.native_session_adoption) register('agent_adopt', 'Bind Existing Agent Session',
-    'Bind an existing native DSH conversation to an explicitly owned workspace, preserving its native history and identity. The bridge moves the conversation working directory to that workspace; cwd shown by agent_dev_sessions is metadata and never authorization. Then use agent_message to submit the next turn.', z.strictObject({
-      workspace_id: workspaceId, native_session_id: nativeSessionId, model: z.string().min(1).max(96).optional()
-        .describe('Optional RCM model label recorded for this binding; does not change the existing DSH session model.'),
-    }), false, args => manager.adopt(principal, { workspaceId: args.workspace_id, nativeSessionId: args.native_session_id, model: args.model }))
+    'Bind an existing native DSH conversation to an explicitly owned workspace, preserving its native history and identity. Available only to the configured dev-session OAuth allowlist with mcp:write. The bridge moves the conversation working directory to that workspace; cwd shown by agent_dev_sessions is metadata and never authorization. The native DSH model is reported but not changed. Then use agent_message to submit the next turn.', z.strictObject({
+      workspace_id: workspaceId, native_session_id: nativeSessionId,
+    }), false, args => manager.adopt(principal, { workspaceId: args.workspace_id, nativeSessionId: args.native_session_id }))
   register('agent_message', 'Continue Agent Session', 'Submit a new turn in the same Agent conversation after the previous turn ends. This harness cannot inject a message into a running turn.', z.strictObject({
     session_id: sessionId, prompt, timeout_ms: timeout, client_request_id: requestId,
   }), false, args => manager.message(principal, args.session_id, args.prompt, { timeoutMs: args.timeout_ms, requestId: args.client_request_id }))

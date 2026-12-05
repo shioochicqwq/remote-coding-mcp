@@ -20,7 +20,9 @@ async function fixture(t: TestContext, adapter: AgentAdapter) {
   t.after(() => fs.rm(root, { recursive: true, force: true }))
   const config = loadConfig({ dataDir: path.join(root, 'control'), workspaceDir: path.join(root, 'workspaces'),
     oauthClientRegistry: '', githubToken: 'fixture-private-github-key', authMode: 'oauth21', deploymentProfile: 'development',
-    allowedRepos: ['demo/repo'], maxConcurrentJobs: 2, maxJobTimeoutMs: 12000, workspaceSharing: 'explicit' })
+    allowedRepos: ['demo/repo'], maxConcurrentJobs: 2, maxJobTimeoutMs: 12000, workspaceSharing: 'explicit',
+    agentDevBridge: { socketPath: '/run/rcm-fixture/dev-bridge.sock', models: ['fixture'], defaultModel: 'fixture' },
+    devSessionClientIds: [owner] })
   const store = new StateStore(config.dataDir)
   await store.init()
   const workspaces = new WorkspaceManager(config, store)
@@ -129,7 +131,7 @@ test('existing native sessions are explicitly bound, persisted and resumed witho
       assert.equal(nativeSessionId, bareNativeId)
       assert.ok(workspaceId.startsWith('ws_'))
       adopted.push(nativeSessionId)
-      return nativeSessionId
+      return { nativeSessionId, model: { provider: 'deepseek-official', model: 'deepseek-chat' } }
     },
     async run({ prompt, nativeSessionId, emit }) {
       assert.equal(nativeSessionId, bareNativeId)
@@ -141,16 +143,22 @@ test('existing native sessions are explicitly bound, persisted and resumed witho
   const workspace = await setup.setupWorkspace('a')
   let manager = await setup.start()
   t.after(async () => { await manager.close() })
-  const first = await manager.adopt(owner, { workspaceId: workspace, nativeSessionId: bareNativeId, model: 'fixture' })
+  assert.equal(manager.capabilities(owner).native_session_adoption, true)
+  assert.equal(manager.capabilities('other').native_session_adoption, false)
+  const first = await manager.adopt(owner, { workspaceId: workspace, nativeSessionId: bareNativeId })
   assert.match(first.session_id, /^agent_session_[a-f0-9]{24}$/)
   assert.equal(first.workspace_id, workspace)
   assert.equal(first.adopted_existing_session, true)
+  assert.equal(first.model_label, 'fixture')
+  assert.deepEqual(first.native_model, { provider: 'deepseek-official', model: 'deepseek-chat' })
+  assert.equal(first.model_changed, false)
   const repeat = await manager.adopt(owner, { workspaceId: workspace, nativeSessionId: bareNativeId })
   assert.equal(repeat.session_id, first.session_id)
   assert.equal(adopted.length, 1)
-  await assert.rejects(manager.adopt('other', { workspaceId: workspace, nativeSessionId: bareNativeId }), /Owned workspace not found/)
+  await assert.rejects(manager.adopt('other', { workspaceId: workspace, nativeSessionId: bareNativeId }), /not authorized/)
   const turn = await manager.message(owner, first.session_id, 'after restart survives')
-  await eventually(() => manager.status(owner, turn.task_id), item => item.status === 'completed')
+  const firstStatus = await eventually(() => manager.status(owner, turn.task_id), item => item.status === 'completed')
+  assert.deepEqual(firstStatus.native_model, { provider: 'deepseek-official', model: 'deepseek-chat' })
   assert.deepEqual(resumed, ['after restart survives'])
   await manager.close()
   manager = await setup.start()

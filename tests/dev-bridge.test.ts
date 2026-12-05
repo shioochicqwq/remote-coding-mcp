@@ -138,10 +138,11 @@ test('dev DSH bridge binds an existing native session to the selected workspace 
     assert.equal(line.type, 'adopt')
     assert.equal(line.workspaceId, workspaceId)
     assert.equal(line.sessionId, bareSessionId)
-    socket.end(JSON.stringify({ type: 'session', sessionId: bareSessionId, adopted: true }) + '\n')
+    socket.end(JSON.stringify({ type: 'session', sessionId: bareSessionId, adopted: true,
+      model: { provider: 'deepseek-official', model: 'deepseek-chat' } }) + '\n')
   }, async socketPath => {
-    const id = await adoptDevSession(socketPath, workspaceId, bareSessionId)
-    assert.equal(id, bareSessionId)
+    const adopted = await adoptDevSession(socketPath, workspaceId, bareSessionId)
+    assert.deepEqual(adopted, { nativeSessionId: bareSessionId, model: { provider: 'deepseek-official', model: 'deepseek-chat' } })
     await assert.rejects(adoptDevSession(socketPath, workspaceId, 'not a session id'), /Invalid native DSH session ID/)
   })
 })

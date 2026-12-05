@@ -79,6 +79,11 @@ export interface ServerConfig {
 
 export type WorkspaceSharingMode = 'all' | 'explicit'
 
+/** One explicit allowlist controls both dev-session listing and native-session binding. */
+export function isDevSessionClient(config: Pick<ServerConfig, 'agentDevBridge' | 'devSessionClientIds'>, principal: string): boolean {
+  return Boolean(config.agentDevBridge && config.devSessionClientIds?.includes(principal))
+}
+
 function parseIntEnv(name: string, fallback: number, min = 1): number {
   const raw = process.env[name]
   if (!raw) return fallback

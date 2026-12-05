@@ -65,3 +65,8 @@
 补充 D010/D011：已运行的 dev DSH Harness 可以按显式 `workspace_id` 把现有普通原生 Session 绑定到 RCM 工作区。绑定必须经过 RCM 现有 OAuth 主体与工作区所有权校验；桥接层只接受规范 workspace ID，并通过 DSH `workingDirectory.set` 将同一个原生 Session 移到规范 checkout，不复制 transcript、不删除源会话、不返回原生 transcript。旧 Session 的 cwd 只作为元数据展示，不能作为工作区授权依据；若 cwd 已映射到另一个 RCM 工作区则拒绝跨工作区绑定。Subagent、blank、正在运行或有队列的 Session 不可绑定。
 
 `agent_dev_sessions` 默认过滤 subagent、blank 和 `/tmp`/`/var/tmp`/`/dev/shm` 临时会话，并对完整过滤结果分页；原生 ID 同时接受旧裸 UUID 与 `session-<uuid>`。桥接返回的 turn 失败保留脱敏后的 provider `code`、HTTP `status` 和有限错误事件，不把凭据或完整上游响应写入任务状态。该能力仍以 dev 账户已拥有 DSH/Native 历史为前提，不扩大 RCM 对 `.dsh` 或其他宿主路径的访问；宿主存储不可读时返回可操作错误，由操作者单独修复。
+
+
+## D013 — 旧会话绑定与列表共用同一显式客户端白名单
+
+补充 D012：`agent_adopt` 与 `agent_dev_sessions` 使用同一个 `AGENT_DSH_SESSION_CLIENT_IDS` 显式 OAuth 客户端白名单。`agent_adopt` 额外要求 `mcp:write` 和工作区所有权；`agent_capabilities.native_session_adoption` 必须与当前调用者是否真正获得该工具一致。绑定不接收模型切换参数：`model_label` 只是 RCM 记账标签，`native_model` 才表示 DSH 实际 provider/model，响应明确 `model_changed: false`。绑定前必须检查原生 Session 的 running/queue 状态；`workingDirectory.set` 只指向 RCM 已校验的规范 workspace checkout，不把旧 cwd 或 `.dsh` 变成授权范围。

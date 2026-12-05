@@ -345,9 +345,19 @@ export function apply(ctx, config = {}) {
       if (!workingDirectory?.set) throw new Error('The DSH working-directory service is unavailable; native continuation cannot be bound safely.')
       const bound = await workingDirectory.set(agent, cwd, AbortSignal.timeout(10_000))
       if (bound !== cwd) throw new Error('DSH did not bind the session to the requested workspace.')
+      let nativeModel
+      try {
+        const projections = await ctx.sessionController.projections({ sessionId: request.sessionId }, AbortSignal.timeout(5000))
+        const values = projections?.values ?? {}
+        const selection = values.modelSelection?.lastUsed ?? values.modelSelection?.next
+        if (selection && typeof selection.provider === 'string' && typeof selection.model === 'string') {
+          nativeModel = { provider: cleanText(selection.provider, 80), model: cleanText(selection.model, 120) }
+        }
+      } catch {}
       sessions.set(request.sessionId, { sessionId: request.sessionId, workspaceId: request.workspaceId, cwd })
       await saveSessions()
-      send(socket, { type: 'session', sessionId: request.sessionId, adopted: true })
+      send(socket, { type: 'session', sessionId: request.sessionId, adopted: true,
+        ...(nativeModel === undefined ? {} : { model: nativeModel }) })
     } catch (error) {
       send(socket, { type: 'error', code: 'ADOPT_FAILED', error: cleanText(error?.message ?? 'Session binding failed.', 1800) })
     }

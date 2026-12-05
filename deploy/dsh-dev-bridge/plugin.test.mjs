@@ -28,7 +28,9 @@ const prompts = []
 const selectedModels = []
 let currentCwd = '/home/dev/dsh'
 let listFails = false
-let agents = new Map()
+let bindCalls = 0
+const runState = new Map()
+const agents = new Map()
 const agent = {
   id: nativeBare,
   session: {
@@ -50,7 +52,15 @@ const subagentAgent = {
     snapshotEvents: () => [{ type: 'turn/start', data: { turn: 1 } }],
   },
 }
+const prefixedAgent = {
+  id: nativePrefixed,
+  session: {
+    header: { cwd: targetA },
+    snapshotEvents: () => [{ type: 'turn/start', data: { turn: 1 } }],
+  },
+}
 agents.set(nativeBare, agent)
+agents.set(nativePrefixed, prefixedAgent)
 agents.set(foreignId, foreignAgent)
 agents.set(subagentId, subagentAgent)
 
@@ -80,7 +90,7 @@ const ctx = {
     if (name === 'workingDirectory') {
       return {
         get(session) { return session?.header?.cwd === targetB ? targetB : currentCwd },
-        async set(_agent, next) { currentCwd = next; return next },
+        async set(_agent, next) { bindCalls++; currentCwd = next; return next },
       }
     }
     return undefined
@@ -101,7 +111,13 @@ const ctx = {
     },
     async selectModel(request) { selectedModels.push(request) },
     async rename() {},
-    async state() { return { active: false, queue: [] } },
+    async state({ sessionId }) {
+      const state = runState.get(sessionId) ?? { running: false, queue: [] }
+      return { active: false, running: state.running, queue: state.queue }
+    },
+    async projections() {
+      return { kind: 'sequenced', values: { modelSelection: { lastUsed: { provider: 'deepseek-official', model: 'deepseek-chat' } } } }
+    },
     async list() {
       if (listFails) throw Object.assign(new Error("EACCES: permission denied, scandir '/home/dev/.dsh/sessions/--home-dev-dsh--/private'"), { code: 'EACCES' })
       return listed()
@@ -160,10 +176,32 @@ assert.equal(listError[0].code, 'EACCES')
 assert.match(listError[0].error, /EACCES: permission denied/)
 listFails = false
 
+runState.set(nativePrefixed, { running: true, queue: [] })
+const running = await request({ type: 'adopt', workspaceId: workspaceA, sessionId: nativePrefixed },
+  lines => lines.some(line => line.includes('"type":"error"')))
+assert.equal(running[0].code, 'ADOPT_FAILED')
+assert.match(running[0].error, /busy/)
+assert.equal(bindCalls, 0)
+runState.set(nativePrefixed, { running: false, queue: [{ id: 'queued' }] })
+const queued = await request({ type: 'adopt', workspaceId: workspaceA, sessionId: nativePrefixed },
+  lines => lines.some(line => line.includes('"type":"error"')))
+assert.equal(queued[0].code, 'ADOPT_FAILED')
+assert.match(queued[0].error, /busy/)
+assert.equal(bindCalls, 0)
+runState.delete(nativePrefixed)
+
+const invalidWorkspace = await request({ type: 'adopt', workspaceId: 'ws_invalid', sessionId: nativeBare },
+  lines => lines.some(line => line.includes('"type":"error"')))
+assert.equal(invalidWorkspace[0].code, 'INVALID_ADOPT_REQUEST')
+assert.match(invalidWorkspace[0].error, /Invalid session binding request/)
+assert.equal(bindCalls, 0)
+
 const adopted = await request({ type: 'adopt', workspaceId: workspaceA, sessionId: nativeBare },
   lines => lines.some(line => line.includes('"type":"session"')))
 assert.equal(adopted[0].sessionId, nativeBare)
 assert.equal(adopted[0].adopted, true)
+assert.deepEqual(adopted[0].model, { provider: 'deepseek-official', model: 'deepseek-chat' })
+assert.equal(bindCalls, 1)
 assert.equal(currentCwd, targetA)
 assert.match(await readFile(path.join(socketRoot, 'sessions.json'), 'utf8'), new RegExp(nativeBare))
 
@@ -171,11 +209,13 @@ const crossWorkspace = await request({ type: 'adopt', workspaceId: workspaceA, s
   lines => lines.some(line => line.includes('"type":"error"')))
 assert.equal(crossWorkspace[0].code, 'ADOPT_FAILED')
 assert.match(crossWorkspace[0].error, /different RCM workspace/)
+assert.equal(bindCalls, 1)
 
 const subagent = await request({ type: 'adopt', workspaceId: workspaceA, sessionId: subagentId },
   lines => lines.some(line => line.includes('"type":"error"')))
 assert.equal(subagent[0].code, 'ADOPT_FAILED')
 assert.match(subagent[0].error, /Subagent/)
+assert.equal(bindCalls, 1)
 
 const startLines = []
 const startSocket = connect(socketPath)
