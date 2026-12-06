@@ -70,3 +70,9 @@
 ## D013 — 旧会话绑定与列表共用同一显式客户端白名单
 
 补充 D012：`agent_adopt` 与 `agent_dev_sessions` 使用同一个 `AGENT_DSH_SESSION_CLIENT_IDS` 显式 OAuth 客户端白名单。`agent_adopt` 额外要求 `mcp:write` 和工作区所有权；`agent_capabilities.native_session_adoption` 必须与当前调用者是否真正获得该工具一致。绑定不接收模型切换参数：`model_label` 只是 RCM 记账标签，`native_model` 才表示 DSH 实际 provider/model，响应明确 `model_changed: false`。绑定前必须检查原生 Session 的 running/queue 状态；`workingDirectory.set` 只指向 RCM 已校验的规范 workspace checkout，不把旧 cwd 或 `.dsh` 变成授权范围。
+
+## D014 — 原生会话绑定与 RCM checkout 迁移解耦
+
+修正 D012/D013 的绑定语义：已有原生 DSH Session 默认以原生 cwd 继续，保留其 `AGENTS.md`、权限、模型和历史，不要求创建或克隆 Git 工作区，也不产生 Git 快照。`agent_adopt` 的 `workspace_id` 只做可选关联；只有显式 `migrate_cwd=true` 才调用 DSH `workingDirectory.set` 进入 RCM checkout。原生绑定任务不获取 RCM workspace lease、不执行 Git snapshot，仍受同一 OAuth 客户端白名单、`mcp:write`、会话所有权和任务级并发控制约束；路径字符串不构成授权，也不扩大 RCM 文件工具权限。
+
+`agent_unbind` 仅删除 RCM-to-native 映射，不删除原生会话、运维文件或 RCM 任务记录。`restore_cwd=true` 只在当前 cwd 仍等于绑定时记录的 RCM checkout 时才恢复到 Session header 中的原始 cwd；owner 已恢复或已移动到其他路径时不覆盖。`agent_dev_sessions` 同时返回 effective `cwd` 和 immutable `original_cwd`，并区分 DSH state 中 running、queued user prompt、pending input 与 context-only next-step queue，避免把上下文队列误报为 busy，也不忽略真实 busy。

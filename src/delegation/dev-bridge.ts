@@ -76,15 +76,23 @@ export async function probeDevBridge(socketPath: string, timeoutMs = 3000): Prom
 
 export interface DevHarnessSessionInfo {
   session_id: string
+  /** Effective DSH working directory, not the immutable Session header cwd. */
   cwd?: string
+  /** Immutable original project directory recorded in the DSH Session header. */
+  original_cwd?: string
   workspace_id?: string
+  cwd_changed?: boolean
   updated_at?: number
   running: boolean
   agent_available: boolean
+  busy?: boolean
+  queued_user_messages?: number
+  pending_input?: string[]
   blank: boolean
   origin?: 'subagent'
   parent_session_id?: string
   format_status?: 'current' | 'migration-required'
+  permission_preset?: string
   title?: string
   model?: { provider: string; model: string }
 }
@@ -130,17 +138,26 @@ function parseDevSession(raw: unknown): DevHarnessSessionInfo | undefined {
   const item = raw as Record<string, unknown>
   if (typeof item.session_id !== 'string' || !NATIVE_DSH_SESSION_ID.test(item.session_id)) return undefined
   const model = item.model && typeof item.model === 'object' ? item.model as Record<string, unknown> : undefined
+  const pendingInput = Array.isArray(item.pending_input)
+    ? item.pending_input.filter((value): value is string => typeof value === 'string').slice(0, 8).map(value => clean(value, 32))
+    : undefined
   return {
     session_id: item.session_id,
     cwd: typeof item.cwd === 'string' ? clean(item.cwd, 512) : undefined,
+    original_cwd: typeof item.original_cwd === 'string' ? clean(item.original_cwd, 512) : undefined,
     workspace_id: typeof item.workspace_id === 'string' && WORKSPACE_ID.test(item.workspace_id) ? item.workspace_id : undefined,
+    cwd_changed: item.cwd_changed === true,
     updated_at: Number.isSafeInteger(item.updated_at) ? Number(item.updated_at) : undefined,
     running: item.running === true,
     agent_available: item.agent_available === true,
+    busy: typeof item.busy === 'boolean' ? item.busy : undefined,
+    queued_user_messages: Number.isSafeInteger(item.queued_user_messages) ? Number(item.queued_user_messages) : undefined,
+    pending_input: pendingInput,
     blank: item.blank === true,
     origin: item.origin === 'subagent' ? 'subagent' : undefined,
     parent_session_id: typeof item.parent_session_id === 'string' ? clean(item.parent_session_id, 128) : undefined,
     format_status: item.format_status === 'migration-required' ? 'migration-required' : item.format_status === 'current' ? 'current' : undefined,
+    permission_preset: typeof item.permission_preset === 'string' ? clean(item.permission_preset, 80) : undefined,
     title: typeof item.title === 'string' ? clean(item.title, 240) : undefined,
     model: model && typeof model.provider === 'string' && typeof model.model === 'string'
       ? { provider: clean(model.provider, 80), model: clean(model.model, 120) } : undefined,
@@ -200,13 +217,18 @@ export async function listDevSessions(socketPath: string, options: DevSessionLis
 
 export interface DevAdoptedSession {
   nativeSessionId: string
+  binding: 'workspace' | 'native'
+  cwd: string
+  originalCwd: string
   model?: { provider: string; model: string }
+  permissions?: { preset?: string; sandbox?: string; approval?: string }
 }
 
-/** Bind an existing native DSH session to an explicitly selected RCM workspace, preserving that native session. */
-export async function adoptDevSession(socketPath: string, workspaceId: string, nativeSessionId: string,
-  timeoutMs = 15_000): Promise<DevAdoptedSession> {
-  if (!WORKSPACE_ID.test(workspaceId)) return Promise.reject(new Error('Invalid workspace ID.'))
+/** Bind an existing native DSH session; workspace migration is opt-in. */
+export async function adoptDevSession(socketPath: string, workspaceId: string | undefined, nativeSessionId: string,
+  migrateCwd = false, timeoutMs = 15_000): Promise<DevAdoptedSession> {
+  if (workspaceId !== undefined && !WORKSPACE_ID.test(workspaceId)) return Promise.reject(new Error('Invalid workspace ID.'))
+  if (migrateCwd && workspaceId === undefined) return Promise.reject(new Error('migrate_cwd requires a workspace ID.'))
   if (!NATIVE_DSH_SESSION_ID.test(nativeSessionId)) return Promise.reject(new Error('Invalid native DSH session ID.'))
   return new Promise((resolve, reject) => {
     const socket = createConnection(socketPath)
@@ -223,7 +245,10 @@ export async function adoptDevSession(socketPath: string, workspaceId: string, n
     const timer = setTimeout(() => finish(new Error('The dev DSH session binding timed out.')), timeoutMs)
     socket.on('error', () => finish(new Error('The dev DSH bridge is unavailable.')))
     socket.on('close', () => { if (!settled) finish(new Error('The dev DSH bridge closed before binding the session.')) })
-    socket.on('connect', () => { send(socket, { type: 'adopt', workspaceId, sessionId: nativeSessionId }) })
+    socket.on('connect', () => {
+      send(socket, { type: 'adopt', sessionId: nativeSessionId, migrateCwd,
+        ...(workspaceId === undefined ? {} : { workspaceId }) })
+    })
     socket.on('data', chunk => {
       if (settled) return
       pending = Buffer.concat([pending, chunk as Buffer])
@@ -238,12 +263,77 @@ export async function adoptDevSession(socketPath: string, workspaceId: string, n
         if (message.type === 'session' && typeof message.sessionId === 'string') {
           if (!NATIVE_DSH_SESSION_ID.test(message.sessionId)) return finish(new Error('The dev DSH bridge returned an invalid native session ID.'))
           if (message.sessionId !== nativeSessionId) return finish(new Error('The dev DSH bridge did not preserve the native session identity.'))
+          const binding = message.binding === 'workspace' || message.binding === 'native'
+            ? message.binding : (migrateCwd ? 'workspace' : 'native')
+          const cwd = typeof message.cwd === 'string' ? clean(message.cwd, 1024) : ''
+          const originalCwd = typeof message.originalCwd === 'string' ? clean(message.originalCwd, 1024) : cwd
+          if (!cwd) return finish(new Error('The dev DSH bridge did not report the native working directory.'))
           const rawModel = message.model && typeof message.model === 'object' ? message.model as Record<string, unknown> : undefined
           const model = rawModel && typeof rawModel.provider === 'string' && typeof rawModel.model === 'string'
             ? { provider: clean(rawModel.provider, 80), model: clean(rawModel.model, 120) } : undefined
-          return finish(undefined, { nativeSessionId: message.sessionId, model })
+          const rawPermissions = message.permissions && typeof message.permissions === 'object'
+            ? message.permissions as Record<string, unknown> : undefined
+          const permissions = rawPermissions ? {
+            ...(typeof rawPermissions.preset === 'string' ? { preset: clean(rawPermissions.preset, 80) } : {}),
+            ...(typeof rawPermissions.sandbox === 'string' ? { sandbox: clean(rawPermissions.sandbox, 80) } : {}),
+            ...(typeof rawPermissions.approval === 'string' ? { approval: clean(rawPermissions.approval, 80) } : {}),
+          } : undefined
+          return finish(undefined, { nativeSessionId: message.sessionId, binding, cwd, originalCwd, model,
+            ...(permissions === undefined ? {} : { permissions }) })
         }
         if (message.type === 'error') return finish(bridgeError(message, 'The dev DSH bridge rejected the session binding.'))
+      }
+    })
+  })
+}
+
+export interface DevReleasedSession {
+  nativeSessionId: string
+  restored: boolean
+  cwd: string
+  originalCwd: string
+  externalChange: boolean
+}
+
+/** Remove only the RCM bridge mapping and optionally restore the original native cwd. */
+export async function releaseDevSession(socketPath: string, nativeSessionId: string, restoreCwd: boolean,
+  timeoutMs = 15_000): Promise<DevReleasedSession> {
+  if (!NATIVE_DSH_SESSION_ID.test(nativeSessionId)) return Promise.reject(new Error('Invalid native DSH session ID.'))
+  return new Promise((resolve, reject) => {
+    const socket = createConnection(socketPath)
+    let pending = Buffer.alloc(0)
+    let settled = false
+    const finish = (error?: Error, released?: DevReleasedSession) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      socket.destroy()
+      if (error) reject(error)
+      else resolve(released!)
+    }
+    const timer = setTimeout(() => finish(new Error('The dev DSH session unbind timed out.')), timeoutMs)
+    socket.on('error', () => finish(new Error('The dev DSH bridge is unavailable.')))
+    socket.on('close', () => { if (!settled) finish(new Error('The dev DSH bridge closed before unbinding the session.')) })
+    socket.on('connect', () => { send(socket, { type: 'release', sessionId: nativeSessionId, restoreCwd }) })
+    socket.on('data', chunk => {
+      if (settled) return
+      pending = Buffer.concat([pending, chunk as Buffer])
+      if (pending.length > MAX_LINE) return finish(new Error('The dev DSH bridge response exceeded its limit.'))
+      for (;;) {
+        const newline = pending.indexOf(10)
+        if (newline < 0) break
+        const line = pending.subarray(0, newline).toString('utf8')
+        pending = pending.subarray(newline + 1)
+        let message: Record<string, unknown>
+        try { message = JSON.parse(line) } catch { return finish(new Error('The dev DSH bridge returned an invalid response.')) }
+        if (message.type === 'released' && typeof message.sessionId === 'string') {
+          if (message.sessionId !== nativeSessionId) return finish(new Error('The dev DSH bridge changed the native session identity.'))
+          if (typeof message.cwd !== 'string' || typeof message.originalCwd !== 'string') return finish(new Error('The dev DSH bridge returned invalid cwd metadata.'))
+          return finish(undefined, { nativeSessionId, restored: message.restored === true,
+            cwd: clean(message.cwd, 1024), originalCwd: clean(message.originalCwd, 1024),
+            externalChange: message.externalChange === true })
+        }
+        if (message.type === 'error') return finish(bridgeError(message, 'The dev DSH bridge rejected the session unbind.'))
       }
     })
   })
@@ -268,7 +358,8 @@ export function createDevBridgeAgentAdapter(config: ServerConfig, workspaces: Wo
   return {
     id: 'dsh', isolation: 'existing_dev_harness', models, defaultModel: bridge.defaultModel,
     snapshot: workspace => snapshot(workspaces, workspace),
-    adoptSession: input => adoptDevSession(bridge.socketPath, input.workspaceId, input.nativeSessionId),
+    adoptSession: input => adoptDevSession(bridge.socketPath, input.workspaceId, input.nativeSessionId, input.migrateCwd),
+    releaseSession: input => releaseDevSession(bridge.socketPath, input.nativeSessionId, input.restoreCwd),
     run(input) {
       if (!models.includes(input.model)) return Promise.reject(new Error('Invalid dev DSH model.'))
       return new Promise(resolve => {
@@ -295,8 +386,8 @@ export function createDevBridgeAgentAdapter(config: ServerConfig, workspaces: Wo
           if (!settled) finish({ exitCode: null, failure: 'The dev DSH bridge closed before the turn completed.' })
         })
         socket.on('connect', () => {
-          if (!send(socket, { type: 'start', taskId: input.taskId, workspaceId: input.workspace.id,
-            prompt: input.prompt, sessionId: input.nativeSessionId, model: input.model, principal: input.principal })) {
+          if (!send(socket, { type: 'start', taskId: input.taskId, workspaceId: input.workspace?.id,
+            cwd: input.nativeCwd, prompt: input.prompt, sessionId: input.nativeSessionId, model: input.model, principal: input.principal })) {
             finish({ exitCode: null, failure: 'The dev DSH bridge request could not be sent.' })
           }
         })

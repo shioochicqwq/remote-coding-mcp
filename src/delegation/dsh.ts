@@ -266,6 +266,8 @@ export async function createDshAgentAdapter(config: ServerConfig, workspaces: Wo
     id: 'dsh', models, defaultModel: models[0]!, isolation: sandbox ? 'rcm_linux_bubblewrap' : 'rcm_full_access_worker',
     snapshot: workspace => snapshot(workspaces, workspace),
     async run(input) {
+      if (!input.workspace) throw new Error('Managed DSH sessions require an RCM workspace; use the dev DSH bridge for native cwd sessions.')
+      const workspace = input.workspace
       if (!models.includes(input.model) || (input.nativeSessionId && !NATIVE_SESSION.test(input.nativeSessionId))) throw new Error('Invalid DSH turn configuration.')
       const runPolicy = policy(input.model, mode)
       const key = await readModelKey(keyPath)
@@ -296,8 +298,8 @@ export async function createDshAgentAdapter(config: ServerConfig, workspaces: Wo
             node=$1 entry=$2; shift 2
             "$node" "$entry" --profile headless --patch "$overlay" "$@"
           `, 'rcm-dsh-worker', node, path.join(runtime, DSH_ENTRY), ...args], {
-            cwd: input.workspace.checkoutDir, lifetime: 'managed', env: {
-              PATH: `${path.dirname(node)}:/usr/local/bin:/usr/bin:/bin`, LANG: 'C.UTF-8', HOME: input.workspace.checkoutDir,
+            cwd: workspace.checkoutDir, lifetime: 'managed', env: {
+              PATH: `${path.dirname(node)}:/usr/local/bin:/usr/bin:/bin`, LANG: 'C.UTF-8', HOME: workspace.checkoutDir,
               DSH_HOME: home, DSH_TELEMETRY_DISABLED: '1', GIT_TERMINAL_PROMPT: '0',
               RCM_DSH_OVERLAY: runPolicy, DEEPSEEK_API_KEY: relay.loopback.token, DEEPSEEK_BASE_URL: relay.loopback.baseUrl,
             },
@@ -309,9 +311,9 @@ export async function createDshAgentAdapter(config: ServerConfig, workspaces: Wo
           try {
             const policyFile = path.join(policyDir, 'dsh.json')
             await fs.writeFile(policyFile, runPolicy, { flag: 'wx', mode: 0o600 })
-            const pinned = pinWorkspaceCheckout(config.workspaceDir, input.workspace.checkoutDir)
+            const pinned = pinWorkspaceCheckout(config.workspaceDir, workspace.checkoutDir)
             try {
-              const launch = buildSandboxLaunch({ workspaceDir: input.workspace.checkoutDir, workspaceFd: 3, command: SANDBOX_NODE,
+              const launch = buildSandboxLaunch({ workspaceDir: workspace.checkoutDir, workspaceFd: 3, command: SANDBOX_NODE,
                 args: [`/runtime/dsh/${DSH_ENTRY}`, '--profile', 'headless', '--patch', '/runtime/dsh-policy.yml', ...args],
                 nodeExecutable: node, egressSocket: relay.socketPath,
                 dsh: { runtimeDir: runtime, sessionDir: input.sessionDirectory, policyFile } })
