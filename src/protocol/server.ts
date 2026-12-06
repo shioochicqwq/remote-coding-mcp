@@ -199,7 +199,7 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
         'agent_dev_sessions',
         {
           title: 'List Dev DSH Sessions',
-          description: 'Read-only metadata for sessions visible to the existing dev DSH harness. Returns native session IDs for agent_adopt, but cwd is metadata only and never authorizes an RCM workspace. Never returns prompts, transcripts, tool output, or credentials.',
+          description: 'Read-only metadata for sessions visible to the existing dev DSH harness. Returns native session IDs for agent_adopt. `cwd` is the effective DSH working directory and `original_cwd` is the immutable Session header path; neither authorizes an RCM workspace. Live sessions include real busy/queue/pending-input state from DSH. Never returns prompts, transcripts, tool output, or credentials.',
           inputSchema: {
             limit: z.number().int().min(1).max(50).optional().describe('Maximum sessions to return (default 20).'),
             offset: z.number().int().min(0).max(100000).optional().describe('Zero-based session offset for pagination (default 0).'),

@@ -8,6 +8,7 @@ import { assertSafeStartup, loadConfig } from '../src/config.js'
 import { createDshAgentAdapter } from '../src/delegation/dsh.js'
 import { DshEvents } from '../src/delegation/dsh.js'
 import { AgentManager, type AgentAdapter } from '../src/delegation/manager.js'
+import { DelegationStore } from '../src/delegation/store.js'
 import { WorkspaceManager } from '../src/workspace/manager.js'
 import { StateStore } from '../src/workspace/store.js'
 
@@ -127,11 +128,14 @@ test('existing native sessions are explicitly bound, persisted and resumed witho
   const resumed: string[] = []
   const setup = await fixture(t, {
     id: 'dsh', isolation: 'existing_dev_harness', models: ['fixture'], defaultModel: 'fixture',
-    async adoptSession({ nativeSessionId, workspaceId }) {
+    async adoptSession({ nativeSessionId, workspaceId, migrateCwd }) {
       assert.equal(nativeSessionId, bareNativeId)
-      assert.ok(workspaceId.startsWith('ws_'))
+      assert.equal(migrateCwd, true)
+      assert.ok(workspaceId?.startsWith('ws_'))
       adopted.push(nativeSessionId)
-      return { nativeSessionId, model: { provider: 'deepseek-official', model: 'deepseek-chat' } }
+      return { nativeSessionId, binding: 'workspace' as const, cwd: '/fixture/checkout',
+        originalCwd: '/home/dev/ops/schoolfree-migration',
+        model: { provider: 'deepseek-official', model: 'deepseek-chat' } }
     },
     async run({ prompt, nativeSessionId, emit }) {
       assert.equal(nativeSessionId, bareNativeId)
@@ -145,14 +149,17 @@ test('existing native sessions are explicitly bound, persisted and resumed witho
   t.after(async () => { await manager.close() })
   assert.equal(manager.capabilities(owner).native_session_adoption, true)
   assert.equal(manager.capabilities('other').native_session_adoption, false)
-  const first = await manager.adopt(owner, { workspaceId: workspace, nativeSessionId: bareNativeId })
+  const first = await manager.adopt(owner, { workspaceId: workspace, nativeSessionId: bareNativeId, migrateCwd: true })
   assert.match(first.session_id, /^agent_session_[a-f0-9]{24}$/)
   assert.equal(first.workspace_id, workspace)
   assert.equal(first.adopted_existing_session, true)
+  assert.equal(first.binding, 'workspace')
+  assert.equal(first.migrated, true)
+  assert.equal(first.original_cwd, '/home/dev/ops/schoolfree-migration')
   assert.equal(first.model_label, 'fixture')
   assert.deepEqual(first.native_model, { provider: 'deepseek-official', model: 'deepseek-chat' })
   assert.equal(first.model_changed, false)
-  const repeat = await manager.adopt(owner, { workspaceId: workspace, nativeSessionId: bareNativeId })
+  const repeat = await manager.adopt(owner, { workspaceId: workspace, nativeSessionId: bareNativeId, migrateCwd: true })
   assert.equal(repeat.session_id, first.session_id)
   assert.equal(adopted.length, 1)
   await assert.rejects(manager.adopt('other', { workspaceId: workspace, nativeSessionId: bareNativeId }), /not authorized/)
@@ -166,6 +173,93 @@ test('existing native sessions are explicitly bound, persisted and resumed witho
   await eventually(() => manager.status(owner, resumedTurn.task_id), item => item.status === 'completed')
   assert.deepEqual(resumed, ['after restart survives', 'resumed from durable binding'])
   assert.ok(!JSON.stringify(await manager.list(owner, workspace)).includes(bareNativeId))
+})
+
+test('native sessions bind without a Git workspace, preserve cwd, and can be unbound without deleting history or tasks', async t => {
+  const bareNativeId = 'f3ef4b7e-862b-4b39-a35f-af348578209f'
+  const originalCwd = '/home/dev/ops/schoolfree-migration'
+  let released = 0
+  const setup = await fixture(t, {
+    id: 'dsh', isolation: 'existing_dev_harness', models: ['fixture'], defaultModel: 'fixture',
+    async adoptSession({ nativeSessionId, workspaceId, migrateCwd }) {
+      assert.equal(nativeSessionId, bareNativeId)
+      assert.equal(workspaceId, undefined)
+      assert.equal(migrateCwd, false)
+      return { nativeSessionId, binding: 'native' as const, cwd: originalCwd, originalCwd,
+        model: { provider: 'deepseek-official', model: 'deepseek-chat' },
+        permissions: { preset: 'danger-full-access', sandbox: 'danger-full-access', approval: 'never' } }
+    },
+    async releaseSession({ nativeSessionId, restoreCwd }) {
+      assert.equal(nativeSessionId, bareNativeId)
+      assert.equal(restoreCwd, true)
+      released++
+      return { nativeSessionId, restored: true, cwd: originalCwd, originalCwd, externalChange: false }
+    },
+    async run({ prompt, nativeSessionId, workspace, nativeCwd, emit }) {
+      assert.equal(nativeSessionId, bareNativeId)
+      assert.equal(workspace, undefined)
+      assert.equal(nativeCwd, originalCwd)
+      await emit({ kind: 'session', nativeSessionId: bareNativeId })
+      return { exitCode: 0, finalReport: `native continued ${prompt}` }
+    },
+  })
+  let manager = await setup.start()
+  t.after(async () => { await manager.close() })
+  assert.equal(manager.capabilities(owner).native_session_unbind, true)
+  await assert.rejects(manager.adopt('other', { nativeSessionId: bareNativeId }), /not authorized/)
+  const adopted = await manager.adopt(owner, { nativeSessionId: bareNativeId })
+  assert.equal(adopted.binding, 'native')
+  assert.equal(adopted.migrated, false)
+  assert.equal(adopted.workspace_id, null)
+  assert.equal(adopted.cwd, originalCwd)
+  assert.deepEqual(adopted.native_permissions, { preset: 'danger-full-access', sandbox: 'danger-full-access', approval: 'never' })
+  const turn = await manager.message(owner, adopted.session_id, 'non-git cwd')
+  const status = await eventually(() => manager.status(owner, turn.task_id), item => item.status === 'completed')
+  assert.equal(status.binding, 'native')
+  assert.equal(status.workspace_id, undefined)
+  assert.equal(status.cwd, originalCwd)
+  assert.equal(status.original_cwd, originalCwd)
+  assert.ok((await manager.list(owner)).sessions.some(item => item.session_id === adopted.session_id && item.binding === 'native'))
+  await manager.close()
+  manager = await setup.start()
+  const resumed = await manager.message(owner, adopted.session_id, 'after restart')
+  await eventually(() => manager.status(owner, resumed.task_id), item => item.status === 'completed')
+  const unbound = await manager.unbind(owner, adopted.session_id, { restoreCwd: true })
+  assert.equal(unbound.cwd_restored, true)
+  assert.equal(unbound.native_history_preserved, true)
+  assert.equal(unbound.tasks_preserved, true)
+  assert.equal(released, 1)
+  assert.equal((await manager.status(owner, turn.task_id)).status, 'completed')
+  await assert.rejects(manager.message(owner, adopted.session_id, 'must fail'), /session not found/i)
+})
+
+test('legacy workspace-bound session records can be unbound and safely restored', async t => {
+  const legacySessionId = `agent_session_${'d'.repeat(24)}`
+  const legacyNativeId = 'session-32697791-58ea-468a-b039-f15c337013c8'
+  let released = 0
+  const setup = await fixture(t, {
+    id: 'dsh', isolation: 'existing_dev_harness', models: ['fixture'], defaultModel: 'fixture',
+    async releaseSession({ nativeSessionId, restoreCwd }) {
+      assert.equal(nativeSessionId, legacyNativeId)
+      assert.equal(restoreCwd, true)
+      released++
+      return { nativeSessionId, restored: true, cwd: '/home/dev/ops/schoolfree-migration',
+        originalCwd: '/home/dev/ops/schoolfree-migration', externalChange: false }
+    },
+    async run() { throw new Error('not used') },
+  })
+  const store = new DelegationStore(setup.config.dataDir)
+  await store.init(1024)
+  await store.saveAgentSessions([{ id: legacySessionId, principal: owner,
+    workspaceId: `ws_${'e'.repeat(24)}`, cwd: '/fixture/checkout', harness: 'dsh', model: 'fixture',
+    isolation: 'existing_dev_harness', nativeId: legacyNativeId, createdAt: Date.now(), updatedAt: Date.now() }])
+  const manager = await setup.start()
+  t.after(async () => { await manager.close() })
+  const result = await manager.unbind(owner, legacySessionId, { restoreCwd: true })
+  assert.equal(result.binding, 'workspace')
+  assert.equal(result.cwd_restored, true)
+  assert.equal(result.native_history_preserved, true)
+  assert.equal(released, 1)
 })
 
 test('provider failure code, HTTP status and bounded error event remain durable', async t => {

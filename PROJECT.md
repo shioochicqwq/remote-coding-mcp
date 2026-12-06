@@ -227,3 +227,11 @@
 - 绑定不再接受模型切换参数；返回 `model_label`、从 DSH 读取的 `native_model` 和 `model_changed: false`，避免把 RCM 标签误认为实际模型切换。
 - 增加 running/queue 绑定前检查，以及未授权写客户端、只读白名单客户端、白名单写客户端回归；确认 `workingDirectory.set` 只使用已校验的目标 workspace。
 - 未部署；HTTPS transaction 的 8 个既有失败在未改动的 main 基线上单独复核，不修改无关代码。
+
+## 2026-12-06 — 原生 DSH 会话 cwd 保留与 busy 判定修复
+
+- 事故证据：`session-32697791-58ea-468a-b039-f15c337013c8` 的 Session header 原 cwd 为 `/home/dev/ops/schoolfree-migration`，但 `workspace-root/change` 已将其 effective cwd 改为 `/home/dev/rcm-workspaces/ws_58c9edb0ca2c1ebac7bc95a9/checkout`；旧 `agent_dev_sessions` 返回的是 header cwd，掩盖了错误迁移。bridge state 也仍记录该错误 workspace 绑定。
+- `agent_adopt` 改为默认原生 cwd 绑定，不要求 Git workspace；`workspace_id + migrate_cwd=true` 才显式迁移。原生绑定任务不持有 workspace lease、不生成 Git snapshot，但继续受 allowlist、`mcp:write`、会话所有权和并发限制。
+- 新增 `agent_unbind`：只解除 RCM 映射，可选安全恢复 header cwd；若用户已恢复或移动到其他路径则不覆盖，不删除原生历史、运维文件或任务记录。
+- `agent_dev_sessions` 返回 effective cwd / original cwd / mode，并对 live Session 读取 DSH state；`busy` 只由 running、`placement='queued'` 用户消息或 pending approval/question 触发，context-only next-step 队列不再误判。
+- 未修改事故原生会话、生产 release、服务、权限或工作区；未部署、未重启。

@@ -24,8 +24,13 @@ const event = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('error'), cursor: z.number(), at: z.number(), code: z.string().max(128),
     status: z.number().int().min(100).max(599).optional(), text: z.string() }),
 ])
+const binding = z.enum(['workspace', 'native'])
+const nativePermissions = z.object({
+  preset: z.string().max(80).optional(), sandbox: z.string().max(80).optional(), approval: z.string().max(80).optional(),
+})
 const record = z.object({
-  id: z.string().regex(TASK_ID), sessionId: z.string().regex(SESSION_ID), workspaceId: z.string().regex(WORKSPACE_ID),
+  id: z.string().regex(TASK_ID), sessionId: z.string().regex(SESSION_ID),
+  binding: binding.optional(), workspaceId: z.string().regex(WORKSPACE_ID).optional(), cwd: z.string().max(4096).optional(),
   principal: z.string().min(1).max(256), harness: z.enum(['dsh', 'codex', 'pi']), model: z.string().min(1).max(256),
   isolation: z.enum(['rcm_linux_bubblewrap', 'rcm_full_access_worker', 'existing_dev_harness']).optional(),
   status: z.enum(['queued', 'running', 'completed', 'failed', 'timed_out', 'cancelled', 'interrupted']),
@@ -41,11 +46,14 @@ export type DelegationEvent = z.infer<typeof event>
 export type SnapshotDto = z.infer<typeof snapshot>
 
 const agentSession = z.object({
-  id: z.string().regex(SESSION_ID), principal: z.string().min(1).max(256), workspaceId: z.string().regex(WORKSPACE_ID),
+  id: z.string().regex(SESSION_ID), principal: z.string().min(1).max(256),
+  binding: binding.optional(), workspaceId: z.string().regex(WORKSPACE_ID).optional(), cwd: z.string().max(4096).optional(),
+  originalCwd: z.string().max(4096).optional(),
   harness: z.enum(['dsh', 'codex', 'pi']), model: z.string().min(1).max(256),
   isolation: z.enum(['rcm_linux_bubblewrap', 'rcm_full_access_worker', 'existing_dev_harness']),
   nativeId: z.string().regex(NATIVE_ID),
   nativeModel: z.object({ provider: z.string().max(80), model: z.string().max(120) }).optional(),
+  nativePermissions: nativePermissions.optional(),
   createdAt: z.number(), updatedAt: z.number(),
 })
 export type StoredAgentSession = z.infer<typeof agentSession>

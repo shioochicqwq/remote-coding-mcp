@@ -4,7 +4,7 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
-import { adoptDevSession, createDevBridgeAgentAdapter, listDevSessions } from '../src/delegation/dev-bridge.js'
+import { adoptDevSession, createDevBridgeAgentAdapter, listDevSessions, releaseDevSession } from '../src/delegation/dev-bridge.js'
 import type { ServerConfig } from '../src/config.js'
 import type { WorkspaceManager } from '../src/workspace/manager.js'
 
@@ -104,17 +104,22 @@ test('dev DSH session listing is paginated and client filters legacy flat respon
     assert.equal(line.offset, 1)
     assert.equal(line.includeSubagent, false)
     socket.end(JSON.stringify({ type: 'sessions', paged: true, total: 2, offset: 1, count: 1, next_offset: null,
-      sessions: [{ session_id: bareSessionId, cwd: '/home/dev/project', updated_at: 123, running: false,
-        agent_available: true, blank: false, title: 'Fixture title', model: { provider: 'fixture', model: 'fixture' },
+      sessions: [{ session_id: bareSessionId, cwd: '/home/dev/project', original_cwd: '/home/dev/project',
+        updated_at: 123, running: false, agent_available: true, busy: false, queued_user_messages: 0,
+        pending_input: [], blank: false, permission_preset: 'danger-full-access', title: 'Fixture title',
+        model: { provider: 'fixture', model: 'fixture' },
         prompt: 'must not be returned', transcript: 'must not be returned' }] }) + '\n')
   }, async socketPath => {
     const page = await listDevSessions(socketPath, { limit: 1, offset: 1 })
     assert.equal(page.total, 2)
     assert.equal(page.next_offset, null)
     assert.deepEqual(page.sessions[0], {
-      session_id: bareSessionId, cwd: '/home/dev/project', workspace_id: undefined, updated_at: 123,
-      running: false, agent_available: true, blank: false, origin: undefined, parent_session_id: undefined,
-      format_status: undefined, title: 'Fixture title', model: { provider: 'fixture', model: 'fixture' },
+      session_id: bareSessionId, cwd: '/home/dev/project', original_cwd: '/home/dev/project',
+      workspace_id: undefined, cwd_changed: false, updated_at: 123, running: false, agent_available: true,
+      busy: false, queued_user_messages: 0, pending_input: [], blank: false, origin: undefined,
+      parent_session_id: undefined, format_status: undefined, permission_preset: 'danger-full-access',
+      title: 'Fixture title',
+      model: { provider: 'fixture', model: 'fixture' },
     })
     assert.ok(!JSON.stringify(page).includes('must not be returned'))
   })
@@ -133,17 +138,70 @@ test('dev DSH session listing is paginated and client filters legacy flat respon
   })
 })
 
-test('dev DSH bridge binds an existing native session to the selected workspace without copying it', async () => {
+test('dev DSH bridge binds a native session without changing cwd and supports explicit migration', async () => {
+  await withServer((line, socket) => {
+    assert.equal(line.type, 'adopt')
+    assert.equal(line.sessionId, bareSessionId)
+    assert.equal(line.workspaceId, undefined)
+    assert.equal(line.migrateCwd, false)
+    socket.end(JSON.stringify({ type: 'session', sessionId: bareSessionId, adopted: true, binding: 'native',
+      cwd: '/home/dev/ops/schoolfree-migration', originalCwd: '/home/dev/ops/schoolfree-migration',
+      model: { provider: 'deepseek-official', model: 'deepseek-chat' },
+      permissions: { preset: 'danger-full-access', sandbox: 'danger-full-access', approval: 'never' } }) + '\n')
+  }, async socketPath => {
+    const adopted = await adoptDevSession(socketPath, undefined, bareSessionId)
+    assert.deepEqual(adopted, { nativeSessionId: bareSessionId, binding: 'native',
+      cwd: '/home/dev/ops/schoolfree-migration', originalCwd: '/home/dev/ops/schoolfree-migration',
+      model: { provider: 'deepseek-official', model: 'deepseek-chat' },
+      permissions: { preset: 'danger-full-access', sandbox: 'danger-full-access', approval: 'never' } })
+    await assert.rejects(adoptDevSession(socketPath, undefined, 'not a session id'), /Invalid native DSH session ID/)
+  })
+
   await withServer((line, socket) => {
     assert.equal(line.type, 'adopt')
     assert.equal(line.workspaceId, workspaceId)
-    assert.equal(line.sessionId, bareSessionId)
-    socket.end(JSON.stringify({ type: 'session', sessionId: bareSessionId, adopted: true,
-      model: { provider: 'deepseek-official', model: 'deepseek-chat' } }) + '\n')
+    assert.equal(line.migrateCwd, true)
+    socket.end(JSON.stringify({ type: 'session', sessionId: bareSessionId, adopted: true, binding: 'workspace',
+      cwd: '/fixture/checkout', originalCwd: '/home/dev/ops/schoolfree-migration' }) + '\n')
   }, async socketPath => {
-    const adopted = await adoptDevSession(socketPath, workspaceId, bareSessionId)
-    assert.deepEqual(adopted, { nativeSessionId: bareSessionId, model: { provider: 'deepseek-official', model: 'deepseek-chat' } })
-    await assert.rejects(adoptDevSession(socketPath, workspaceId, 'not a session id'), /Invalid native DSH session ID/)
+    const adopted = await adoptDevSession(socketPath, workspaceId, bareSessionId, true)
+    assert.equal(adopted.binding, 'workspace')
+    assert.equal(adopted.cwd, '/fixture/checkout')
+    assert.equal(adopted.originalCwd, '/home/dev/ops/schoolfree-migration')
+  })
+})
+
+test('dev DSH bridge unbinds a native session and optionally restores cwd', async () => {
+  await withServer((line, socket) => {
+    assert.equal(line.type, 'release')
+    assert.equal(line.sessionId, bareSessionId)
+    assert.equal(line.restoreCwd, true)
+    socket.end(JSON.stringify({ type: 'released', sessionId: bareSessionId, restored: true,
+      cwd: '/home/dev/ops/schoolfree-migration', originalCwd: '/home/dev/ops/schoolfree-migration',
+      externalChange: false }) + '\n')
+  }, async socketPath => {
+    assert.deepEqual(await releaseDevSession(socketPath, bareSessionId, true), {
+      nativeSessionId: bareSessionId, restored: true, cwd: '/home/dev/ops/schoolfree-migration',
+      originalCwd: '/home/dev/ops/schoolfree-migration', externalChange: false,
+    })
+  })
+})
+
+test('dev DSH bridge starts a native-bound session without a workspace value', async () => {
+  await withServer((line, socket) => {
+    assert.equal(line.type, 'start')
+    assert.equal(line.workspaceId, undefined)
+    assert.equal(line.cwd, '/home/dev/ops/schoolfree-migration')
+    socket.write(JSON.stringify({ type: 'session', sessionId: bareSessionId, binding: 'native',
+      cwd: '/home/dev/ops/schoolfree-migration' }) + '\n')
+    socket.end(JSON.stringify({ type: 'result', exitCode: 0, finalReport: 'native cwd ok' }) + '\n')
+  }, async socketPath => {
+    const adapter = createDevBridgeAgentAdapter(await config(socketPath), {} as WorkspaceManager)!
+    const outcome = await adapter.run({ taskId, principal: 'fixture-client', nativeCwd: '/home/dev/ops/schoolfree-migration',
+      sessionDirectory: '/fixture/session', nativeSessionId: bareSessionId, model: 'gpt-6.2-sol', prompt: 'native cwd',
+      signal: new AbortController().signal, emit: () => Promise.resolve() })
+    assert.equal(outcome.exitCode, 0)
+    assert.equal(outcome.finalReport, 'native cwd ok')
   })
 })
 
