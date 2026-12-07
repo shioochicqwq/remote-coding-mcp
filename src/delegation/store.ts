@@ -31,7 +31,7 @@ const nativePermissions = z.object({
 const record = z.object({
   id: z.string().regex(TASK_ID), sessionId: z.string().regex(SESSION_ID),
   binding: binding.optional(), workspaceId: z.string().regex(WORKSPACE_ID).optional(), cwd: z.string().max(4096).optional(),
-  principal: z.string().min(1).max(256), harness: z.enum(['dsh', 'codex', 'pi']), model: z.string().min(1).max(256),
+  principal: z.string().min(1).max(256), harness: z.enum(['dsh', 'codex', 'pi', 'antigravity']), model: z.string().min(1).max(256),
   isolation: z.enum(['rcm_linux_bubblewrap', 'rcm_full_access_worker', 'existing_dev_harness']).optional(),
   status: z.enum(['queued', 'running', 'completed', 'failed', 'timed_out', 'cancelled', 'interrupted']),
   createdAt: z.number(), startedAt: z.number().nullable(), endedAt: z.number().nullable(), timeoutMs: z.number().int().nonnegative(),
@@ -49,7 +49,7 @@ const agentSession = z.object({
   id: z.string().regex(SESSION_ID), principal: z.string().min(1).max(256),
   binding: binding.optional(), workspaceId: z.string().regex(WORKSPACE_ID).optional(), cwd: z.string().max(4096).optional(),
   originalCwd: z.string().max(4096).optional(),
-  harness: z.enum(['dsh', 'codex', 'pi']), model: z.string().min(1).max(256),
+  harness: z.enum(['dsh', 'codex', 'pi', 'antigravity']), model: z.string().min(1).max(256),
   isolation: z.enum(['rcm_linux_bubblewrap', 'rcm_full_access_worker', 'existing_dev_harness']),
   nativeId: z.string().regex(NATIVE_ID),
   nativeModel: z.object({ provider: z.string().max(80), model: z.string().max(120) }).optional(),

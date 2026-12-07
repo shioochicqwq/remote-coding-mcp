@@ -3,7 +3,8 @@ import { z } from 'zod'
 import type { AgentManager } from '../delegation/manager.js'
 import { AGENT_TOOL_NAMES, registerAgentTools } from '../delegation/tools.js'
 import { listDevSessions } from '../delegation/dev-bridge.js'
-import { isDevSessionClient, SERVICE_VERSION, type ServerConfig } from '../config.js'
+import { listAgySessions } from '../delegation/agy-remote.js'
+import { isDevSessionClient, isAgySessionClient, SERVICE_VERSION, type ServerConfig } from '../config.js'
 import type { McpAuthorization } from '../auth/oauth.js'
 import type { WorkspaceFileOperation } from '../runtime/file-worker.js'
 import { runWorkspaceFileOperationResult, type WorkspaceFileResult } from '../runtime/sandbox-runner.js'
@@ -194,13 +195,14 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
   const principal = access.principal
   if (deps.agents && principal && deps.config.authMode === 'oauth21' && deps.config.deploymentProfile === 'isolated') {
     registerAgentTools(server, deps.agents, principal, access.canWrite)
-    if (isDevSessionClient(deps.config, principal)) {
+    if (isDevSessionClient(deps.config, principal) || isAgySessionClient(deps.config, principal)) {
       addTool(
         'agent_dev_sessions',
         {
-          title: 'List Dev DSH Sessions',
-          description: 'Read-only metadata for sessions visible to the existing dev DSH harness. Returns native session IDs for agent_adopt. `cwd` is the effective DSH working directory and `original_cwd` is the immutable Session header path; neither authorizes an RCM workspace. Live sessions include real busy/queue/pending-input state from DSH. Never returns prompts, transcripts, tool output, or credentials.',
+          title: 'List Dev Agent Sessions',
+          description: 'Read-only metadata for sessions visible to the owner-authorized DSH or Antigravity Remote harness. Returns native session IDs for agent_adopt. `cwd` is the effective DSH working directory and `original_cwd` is the immutable Session header path; neither authorizes an RCM workspace. Live sessions include real busy/queue/pending-input state from DSH. Never returns prompts, transcripts, tool output, or credentials.',
           inputSchema: {
+            harness: z.enum(['dsh', 'antigravity']).optional().describe('Defaults to dsh when available; antigravity lists existing AGY Remote sessions.'),
             limit: z.number().int().min(1).max(50).optional().describe('Maximum sessions to return (default 20).'),
             offset: z.number().int().min(0).max(100000).optional().describe('Zero-based session offset for pagination (default 0).'),
             include_subagent: z.boolean().optional().describe('Include subagent sessions (default false).'),
@@ -211,10 +213,13 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
         },
         async (args) => {
           try {
-            const page = await listDevSessions(deps.config.agentDevBridge!.socketPath, {
-              limit: args.limit, offset: args.offset, includeSubagent: args.include_subagent === true,
-              includeBlank: args.include_blank === true, includeTemporary: args.include_temporary === true,
-            })
+            const harness = args.harness ?? (isDevSessionClient(deps.config, principal) ? 'dsh' : 'antigravity')
+            const options = { limit: args.limit, offset: args.offset, includeSubagent: args.include_subagent === true,
+              includeBlank: args.include_blank === true, includeTemporary: args.include_temporary === true }
+            if (harness === 'antigravity' ? !isAgySessionClient(deps.config, principal) : !isDevSessionClient(deps.config, principal)) throw new Error('Agent session listing is not authorized.')
+            const page = harness === 'antigravity'
+              ? await listAgySessions(deps.config.agentAgyRemote!, options)
+              : await listDevSessions(deps.config.agentDevBridge!.socketPath, options)
             return textOk(JSON.stringify({ ...page, filters: {
               include_subagent: args.include_subagent === true, include_blank: args.include_blank === true,
               include_temporary: args.include_temporary === true,

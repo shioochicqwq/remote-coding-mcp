@@ -2,6 +2,7 @@ import os from 'node:os'
 import type { WorkerIdentity } from './runtime/worker-launch.js'
 import type { AgentDshConfig } from './delegation/dsh.js'
 import type { AgentDevBridgeConfig } from './delegation/dev-bridge.js'
+import type { AgentAgyRemoteConfig } from './delegation/agy-remote.js'
 import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import { parseDependencyAllowHosts } from './net/host-policy.js'
@@ -66,6 +67,8 @@ export interface ServerConfig {
   agentDsh?: AgentDshConfig
   /** Full Access handoff to the already-running dev DSH Web harness. */
   agentDevBridge?: AgentDevBridgeConfig
+  /** Optional owner-authorized Antigravity Remote origin. */
+  agentAgyRemote?: AgentAgyRemoteConfig
   /** OAuth client IDs allowed the read-only dev DSH session listing. */
   devSessionClientIds?: string[]
   /** Administrator-provisioned Linux subprocess service for ordinary full-access runtimes. */
@@ -82,6 +85,10 @@ export type WorkspaceSharingMode = 'all' | 'explicit'
 /** One explicit allowlist controls both dev-session listing and native-session binding. */
 export function isDevSessionClient(config: Pick<ServerConfig, 'agentDevBridge' | 'devSessionClientIds'>, principal: string): boolean {
   return Boolean(config.agentDevBridge && config.devSessionClientIds?.includes(principal))
+}
+
+export function isAgySessionClient(config: Pick<ServerConfig, 'agentAgyRemote'>, principal: string): boolean {
+  return Boolean(config.agentAgyRemote?.clientIds.includes(principal))
 }
 
 function parseIntEnv(name: string, fallback: number, min = 1): number {
@@ -133,6 +140,17 @@ export function assertSafeStartup(config: ServerConfig, platform: NodeJS.Platfor
       !config.agentDevBridge.models.every(model => /^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,95}$/.test(model)) ||
       !config.agentDevBridge.models.includes(config.agentDevBridge.defaultModel))) {
     throw new Error('The dev DSH bridge requires non-root isolated Linux Full Access, manual OAuth, a separate ordinary worker, and a canonical socket path.')
+  }
+  if (config.agentAgyRemote) {
+    const a = config.agentAgyRemote
+    const url = new URL(a.url)
+    if (config.deploymentProfile !== 'isolated' || config.authMode !== 'oauth21' || !config.oauthClientRegistry ||
+        url.protocol !== 'https:' || url.username || url.password || url.search || url.hash ||
+        !path.isAbsolute(a.tokenFile) || (a.caFile && !path.isAbsolute(a.caFile)) ||
+        !path.isAbsolute(a.workspaceRoot) || path.normalize(a.workspaceRoot) !== a.workspaceRoot ||
+        !a.clientIds.length || !a.models.length || !a.models.includes(a.defaultModel)) {
+      throw new Error('AGY Remote requires isolated manual OAuth, an explicit client allowlist, HTTPS, credential files and a canonical owner-visible workspace root.')
+    }
   }
   if (config.workerIdentity && (platform !== 'linux' || config.deploymentProfile !== 'isolated' ||
       !process.getuid?.() || config.execBackend !== 'local' || config.allowUnsandboxedExec !== true || config.authMode !== 'oauth21' ||
@@ -311,6 +329,15 @@ export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig 
       workspaceDir: overrides.workspaceDir ?? workspaceDir,
     } : undefined,
     devSessionClientIds: (process.env.AGENT_DSH_SESSION_CLIENT_IDS ?? '').split(',').map(value => value.trim()).filter(Boolean),
+    agentAgyRemote: process.env.AGENT_AGY_REMOTE_URL ? {
+      url: process.env.AGENT_AGY_REMOTE_URL,
+      tokenFile: process.env.AGENT_AGY_REMOTE_TOKEN_FILE ?? (credentials ? path.join(credentials, 'agy-remote-token') : ''),
+      caFile: process.env.AGENT_AGY_REMOTE_CA_FILE,
+      workspaceRoot: process.env.AGENT_AGY_REMOTE_WORKSPACE_ROOT ?? workspaceDir,
+      models: (process.env.AGENT_AGY_REMOTE_MODELS ?? 'native-default').split(',').map(x => x.trim()).filter(Boolean),
+      defaultModel: (process.env.AGENT_AGY_REMOTE_DEFAULT_MODEL ?? 'native-default').trim(),
+      clientIds: (process.env.AGENT_AGY_REMOTE_CLIENT_IDS ?? '').split(',').map(x => x.trim()).filter(Boolean),
+    } : undefined,
     agentDevBridge: process.env.AGENT_DSH_BRIDGE_SOCKET ? {
       socketPath: path.resolve(process.env.AGENT_DSH_BRIDGE_SOCKET),
       models: (process.env.AGENT_DSH_BRIDGE_MODELS ?? 'gpt-6.2-sol').split(',').map(model => model.trim()).filter(Boolean),
