@@ -16,6 +16,7 @@ import { assertSafeStartup, SERVICE_VERSION, type ServerConfig } from './config.
 import { GitHubClient } from './github/client.js'
 import { AgentManager } from './delegation/manager.js'
 import { createDshAgentAdapter } from './delegation/dsh.js'
+import { createAgyRemoteAgentAdapter } from './delegation/agy-remote.js'
 import { createDevBridgeAgentAdapter, probeDevBridge } from './delegation/dev-bridge.js'
 import { createMcpServer } from './protocol/server.js'
 import { verifyWorkerIdentity } from './runtime/worker-launch.js'
@@ -88,7 +89,9 @@ export async function startRemoteCodingServer(config: ServerConfig, options: {
   const agentAdapter = config.agentDevBridge
     ? createDevBridgeAgentAdapter(config, workspaces)
     : await createDshAgentAdapter(config, workspaces)
-  const agents = agentAdapter ? new AgentManager(config, workspaces, agentAdapter) : undefined
+  const agyAdapter = createAgyRemoteAgentAdapter(config)
+  const adapters = [agentAdapter, agyAdapter].filter(a => a !== undefined)
+  const agents = adapters.length ? new AgentManager(config, workspaces, adapters) : undefined
   await agents?.init()
 
   const jobs = new JobManager(config, store, workspaces)
@@ -202,7 +205,7 @@ export async function startRemoteCodingServer(config: ServerConfig, options: {
             runtime_provider: config.runtimeProvider,
             runtime_tool_mode: config.runtimeToolMode,
             enabled_runtime_providers: runtimes.enabledProviderIds(),
-            ...(agents ? { agent_delegation: { harness: 'dsh', isolation: config.agentDevBridge ? 'dev-harness' : config.execBackend === 'sandbox' ? 'sandbox' : 'full-access' } } : {}),
+            ...(agents ? { agent_delegation: { harness: adapters[0].id, harnesses: adapters.map(a => a.id), isolation: config.agentDevBridge ? 'dev-harness' : config.execBackend === 'sandbox' ? 'sandbox' : 'full-access' } } : {}),
             ...(config.workerIdentity ? { full_access_worker_identity: 'separate' } : {}),
             allow_image_content: config.allowImageContent,
             interrupted_recovered_on_boot: interruptedCount,
