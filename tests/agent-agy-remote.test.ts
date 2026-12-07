@@ -14,7 +14,7 @@ import { StateStore } from '../src/workspace/store.js'
 
 test('AGY Remote HTTPS adapter: existing and new sessions, model, cwd, authorization, receipts, cancel and restart', async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'rcm-agy-'))
-  const workspaceRoot = path.join(root, 'remote-visible')
+  const workspaceRoot = '/fixture/remote-visible'
   const token = 'fixture-AGY-token-do-not-disclose'
   const tokenFile = path.join(root, 'token')
   const keyFile = path.join(root, 'key.pem')
@@ -31,8 +31,10 @@ test('AGY Remote HTTPS adapter: existing and new sessions, model, cwd, authoriza
   const rows = new Map<string, Row>()
   const receipts = new Map<string, Record<string, unknown>>()
   const existing = 'agy_00000000-0000-4000-8000-000000000001'
-  const nativeCwd = path.join(root, 'existing')
+  const tempSession = 'agy_00000000-0000-4000-8000-000000000099'
+  const nativeCwd = '/fixture/existing'
   rows.set(existing, { id: existing, cwd: nativeCwd, title: 'Existing', model: 'native-model', events: [], turn: 0, live: true, lastActivity: Date.now() })
+  rows.set(tempSession, { id: tempSession, cwd: '/tmp/rcm-agy-temp-fixture', title: 'Temp', model: 'native-model', events: [], turn: 0, live: false, lastActivity: Date.now() - 1000 })
   let creates = 0, sends = 0, stops = 0, configReads = 0
   const add = (row: Row, type: string, data: Record<string, unknown>) =>
     row.events.push({ seq: row.events.length + 1, type, data })
@@ -109,8 +111,11 @@ test('AGY Remote HTTPS adapter: existing and new sessions, model, cwd, authoriza
   const dsh: AgentAdapter = { id: 'dsh', models: ['fixture'], defaultModel: 'fixture',
     async run(input) { await input.emit({ kind: 'session', nativeSessionId: 'session-dsh-fixture' }); return { exitCode: 0, finalReport: 'DSH' } } }
   const list = await listAgySessions(config.agentAgyRemote!)
+  assert.equal(list.sessions.length, 1)
   assert.equal(list.sessions[0].session_id, existing)
   assert.equal('running' in list.sessions[0], false)
+  const listWithTemp = await listAgySessions(config.agentAgyRemote!, { includeTemporary: true })
+  assert.equal(listWithTemp.sessions.length, 2)
   let manager = new AgentManager(config, workspaces, [dsh, agy]); await manager.init()
   t.after(async () => { await manager.close() })
   assert.deepEqual(manager.capabilities(owner).harnesses.map(a => a.id), ['dsh', 'antigravity'])

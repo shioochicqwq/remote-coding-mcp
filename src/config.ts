@@ -8,7 +8,7 @@ import path from 'node:path'
 import { parseDependencyAllowHosts } from './net/host-policy.js'
 import { evaluateRuntimeMatrix, type RuntimeProviderId, type RuntimeToolMode } from './runtime/provider.js'
 
-export const SERVICE_VERSION = '0.5.7-agent.1'
+export const SERVICE_VERSION = '0.5.8-agent.1'
 
 export type AuthMode = 'oauth21' | 'bearer' | 'none'
 export type ExecBackend = 'local' | 'podman' | 'sandbox'
