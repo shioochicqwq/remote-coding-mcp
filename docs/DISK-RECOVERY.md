@@ -75,3 +75,27 @@ or writable opens are needed for status and release, and that provisioning
 failure does not leak the partial reserve. They reject a symlink, hardlink,
 unknown file, unconfirmed release, and unsafe directory. The injected test
 does not fill a host or production workspace volume.
+
+A live low-space probe was also run in an 8 MiB tmpfs created in a private
+user/mount namespace (not the host /tmp). A 1 MiB marked partial reserve
+was used to fit the tiny test volume; a filler write received ENOSPC.
+The command reported zero available bytes, then released 1,052,672 allocated
+bytes and reported that much available. A new write succeeded and the
+existing evidence file was intact. Reproduce only in a private namespace
+with a size-checked tmpfs (never fill a shared volume):
+
+    export NODE="$(command -v node)"
+    unshare --user --map-root-user --mount sh -ec '
+      mount -t tmpfs -o size=8388608,nr_inodes=32,mode=0700 tmpfs /tmp
+      [ "$(stat -f -c "%T:%b" /tmp)" = "tmpfs:2048" ]
+      export WORKSPACE_DIR=/tmp
+      printf "RCM emergency disk reserve v1\n" > /tmp/.rcm-emergency-reserve-v1
+      chmod 600 /tmp/.rcm-emergency-reserve-v1
+      dd if=/dev/zero bs=1M count=1 >> /tmp/.rcm-emergency-reserve-v1
+      printf evidence > /tmp/sentinel
+      if dd if=/dev/zero of=/tmp/filler bs=256K count=64; then exit 2; fi
+      "$NODE" bin/rcm-disk-recovery.mjs status --volume workspaces
+      "$NODE" bin/rcm-disk-recovery.mjs release --volume workspaces --yes
+      test "$(cat /tmp/sentinel)" = evidence
+      printf recovered > /tmp/new-write
+    '

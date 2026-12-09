@@ -66,6 +66,7 @@ export function runDiskRecovery(args, env = process.env, io = fs) {
         fs.constants.O_EXCL | fs.constants.O_NOFOLLOW, 0o600)
       const initial = io.fstatSync(fd, { bigint: true })
       try {
+        io.fchmodSync(fd, 0o600)
         let position = 0
         const write = (bytes) => {
           for (let length = 0; length < bytes.length;) {
@@ -122,7 +123,7 @@ export function runDiskRecovery(args, env = process.env, io = fs) {
   }
 }
 
-if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
+if (process.argv[1] && pathToFileURL(fs.realpathSync(resolve(process.argv[1]))).href === import.meta.url) {
   try {
     console.log(JSON.stringify(runDiskRecovery(process.argv.slice(2))))
   } catch (error) {
