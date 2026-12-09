@@ -86,6 +86,10 @@ test('isolated MCP keeps all 18 tools and confines a coding workflow to its auth
     const { workspace_id, branch } = JSON.parse(created.content[0].text)
     assert.equal((await call('read', { workspace_id, file_path: 'sample.txt' }, second)).isError, true)
     assert.deepEqual(JSON.parse((await call('list_workspaces', {}, second)).content[0].text).workspaces, [])
+    assert.equal((await call('workspace_status',{workspace_id,storage:'capacity'},second)).isError,true)
+    const disk = await call('workspace_status',{workspace_id,storage:'breakdown'})
+    assert.equal(disk.isError,undefined,disk.content[0].text)
+    assert.ok(JSON.parse(disk.content[0].text).usage.top.some((e: {name:string}) => e.name === 'sample.txt'))
     const args = { workspace_id, file_path: 'sample.txt' }
     assert.match((await call('read', { ...args, limit_lines: 1 })).content[0].text, /1\|start\nnext_offset_line: 2/)
     const conflict = await call('batch_edit', { ...args, edits: [{ old_string: 'absent context', new_string: 'changed' }] })

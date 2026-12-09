@@ -1,4 +1,5 @@
 import os from 'node:os'
+import { sharedArtifactsFromEnv, type SharedRuntimeArtifacts } from './runtime/runtime-artifacts.js'
 import type { WorkerIdentity } from './runtime/worker-launch.js'
 import type { AgentDshConfig } from './delegation/dsh.js'
 import type { AgentDevBridgeConfig } from './delegation/dev-bridge.js'
@@ -43,6 +44,10 @@ export interface ServerConfig {
   allowWindowsOAuth?: boolean
   deploymentProfile: 'development' | 'preview' | 'isolated'
   workspaceDir: string
+  diskFloorBytes?: number
+  installEstimateBytes?: number
+  /** Operator-provisioned runtime artifacts only; never SDK homes or credential stores. */
+  sharedRuntimeArtifacts?: SharedRuntimeArtifacts
   podmanImage: string
   podmanNetwork: string
   /** Package registry hosts reachable through `exec` with network: 'dependencies'. Empty disables it. */
@@ -309,6 +314,9 @@ export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig 
     allowWindowsOAuth: parseBoolEnv('ALLOW_WINDOWS_OAUTH', false),
     deploymentProfile: profile,
     workspaceDir,
+    diskFloorBytes: parseIntEnv('RCM_DISK_FLOOR_BYTES', 64 * 1024 * 1024, 0),
+    installEstimateBytes: parseIntEnv('RCM_INSTALL_ESTIMATE_BYTES', 128 * 1024 * 1024, 0),
+    sharedRuntimeArtifacts: sharedArtifactsFromEnv(),
     podmanImage: process.env.PODMAN_IMAGE ?? 'docker.io/library/node:22-bookworm',
     podmanNetwork: process.env.PODMAN_NETWORK ?? 'slirp4netns',
     dependencyAllowHosts: parseDependencyAllowHosts(process.env.DEPENDENCY_ALLOW_HOSTS),

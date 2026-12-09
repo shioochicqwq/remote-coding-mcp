@@ -48,6 +48,7 @@ export function resolveSharedArtifacts(
       }
       if (roots.some(root => below(root, target) || below(target, root))) throw new Error('overlaps protected RCM storage')
       const stat = statSync(target)
+      if (process.platform !== 'win32' && (stat.mode & 0o022)) throw new Error('artifact root must not be group/world-writable')
       if (type === 'node' ? !stat.isFile() || !(stat.mode & 0o111) : !stat.isDirectory()) {
         throw new Error(type === 'node' ? 'not an executable regular file' : 'not a directory')
       }

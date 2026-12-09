@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
@@ -31,6 +31,8 @@ test('artifact configuration stays opt-in, rejects mutable aliases and protected
   assert.throws(() => resolveSharedArtifacts({ dsh: base }, [state]), /protected/)
   assert.throws(() => resolveSharedArtifacts({ packages: dir('state/private') }, [state]), /protected/)
   assert.throws(() => resolveSharedArtifacts({ node: shared }, [state]), /executable regular file/)
+  chmodSync(shared, 0o777)
+  assert.throws(() => resolveSharedArtifacts({dsh:shared},[state]),/world-writable/)
 })
 
 test('ordinary sandbox launches share identical read-only artifacts without a shared writable cache', { skip: process.platform !== 'linux' }, (t) => {

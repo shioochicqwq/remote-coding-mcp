@@ -1,5 +1,6 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { z } from 'zod'
+import { diskVolumes, topWorkspaceUsage } from '../runtime/disk.js'
 import type { AgentManager } from '../delegation/manager.js'
 import { AGENT_TOOL_NAMES, registerAgentTools } from '../delegation/tools.js'
 import { listDevSessions } from '../delegation/dev-bridge.js'
@@ -181,6 +182,7 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
       }
       const operation = { ...input, workspaceRoot: ws.checkoutDir }
       switch (operation.kind) {
+        case 'usage': return { text: JSON.stringify(await topWorkspaceUsage(ws.checkoutDir)) }
         case 'read': return readWorkspaceFileContent(operation)
         case 'grep': return { text: await grepWorkspace(operation) }
         case 'edit': return { text: await batchEditWorkspaceFile(operation) }
@@ -343,9 +345,10 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
     {
       title: 'Workspace Status',
       description:
-        'Return the current Git branch, HEAD commit, ahead/behind count, dirty status, and recent commits for a persistent workspace.',
+        'Return Git status or, with storage set, a no-write disk capacity/breakdown report (no Git or job required).',
       inputSchema: {
         workspace_id: z.string().min(1).describe('Workspace ID from open_workspace or list_workspaces.'),
+        storage: z.enum(['capacity','breakdown']).optional().describe('Skip Git; inspect volume capacity or add a bounded allocated-byte inventory (not a deletion list).'),
       },
       annotations: {
         readOnlyHint: true,
@@ -356,6 +359,18 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
     },
     async (args) => {
       try {
+        if (args.storage) {
+          await deps.workspaces.requireWorkspace(args.workspace_id, access.principal)
+          const volumes = await diskVolumes(deps.config.workspaceDir, deps.config.dataDir)
+          if (args.storage === 'capacity') return textOk(JSON.stringify({ volumes }))
+          // Inventory can be busy or unavailable when under pressure. Capacity never needs a job.
+          try {
+            const usage = JSON.parse(await fileOperation(args.workspace_id, { kind: 'usage' }))
+            return textOk(JSON.stringify({ volumes, usage }))
+          } catch {
+            return textOk(JSON.stringify({ volumes, usage:null, breakdownUnavailable:true }))
+          }
+        }
         const st = await deps.workspaces.getWorkspaceStatus(args.workspace_id, access.principal)
         return textOk(
           [
@@ -690,6 +705,7 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
         timeout_ms: z.number().int().min(1000).max(1800000).optional().describe('Optional execution timeout in milliseconds.'),
         sync_wait_ms: z.number().int().min(50).max(30000).optional().describe('Initial wait in ms (default 3000). Does not stop the job.'),
         max_output_bytes: z.number().int().min(512).max(262144).optional().describe('Limit this output page in bytes, up to the server cap.'),
+        expected_disk_bytes: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional().describe('Estimated additional workspace allocation for heavyweight builds; registry jobs automatically apply the install estimate.'),
         stdin_open: z.boolean().optional().describe('Keep stdin pipe open so subsequent job_status calls can write stdin or send EOF (default false).'),
       },
       annotations: {
@@ -711,6 +727,7 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
           command: args.command,
           cwd: args.cwd,
           network: args.network,
+          expectedDiskBytes: args.expected_disk_bytes,
           timeoutMs: args.timeout_ms,
           syncWaitMs: args.sync_wait_ms,
           maxBytes: args.max_output_bytes,

@@ -892,9 +892,7 @@ export async function purgeWorkspace(id: string, opts: PurgeOptions): Promise<Pu
     const blockers: string[] = []
 
     if (runningJobs.length > 0) {
-      const reason = `${runningJobs.length} job(s) are still running`
-      if (force) warnings.push(`${reason}; the workspace was removed while the job process still writes to its log`)
-      else blockers.push(reason)
+      throw new LifecycleRefusal(`Workspace "${id}" has ${runningJobs.length} running job(s); wait or cancel before removing it.`, 'busy')
     }
 
     let dirty: boolean | null = null

@@ -1,5 +1,6 @@
 import { type ChildProcess, spawn } from 'node:child_process'
 import crypto from 'node:crypto'
+import { diskVolumes, DiskAdmission, DEFAULT_INSTALL_ESTIMATE } from './disk.js'
 import fs from 'node:fs/promises'
 import { createWriteStream } from 'node:fs'
 import path from 'node:path'
@@ -13,6 +14,7 @@ import {
 } from '../net/dependency-proxy.js'
 import { SANDBOX_WORKSPACE, buildSandboxLaunch, dependencyProxyEnv } from './sandbox.js'
 import { startEgressBridge, type EgressBridgeHandle } from '../net/net-bridge.js'
+import { resolveSharedArtifacts, type SharedRuntimeArtifacts } from './runtime-artifacts.js'
 import { sandboxRuntime } from './sandbox-runner.js'
 import { killProcessTree, resolveShell } from './shell.js'
 import { launchIdentity } from './worker-launch.js'
@@ -106,6 +108,8 @@ export function withinRoot(root: string, target: string, platform: NodeJS.Platfo
 
 export class JobManager {
   private readonly logsDir: string
+  private readonly runtimeArtifacts?: SharedRuntimeArtifacts
+  private readonly disk = new DiskAdmission()
   private readonly active = new Map<string, ActiveProcess>()
   private pendingJobs = 0
   private shuttingDown = false
@@ -117,6 +121,13 @@ export class JobManager {
     private readonly workspaces: WorkspaceManager,
   ) {
     this.logsDir = path.join(config.dataDir, 'logs', 'jobs')
+    if (config.sharedRuntimeArtifacts && config.execBackend !== 'podman') {
+      this.runtimeArtifacts = resolveSharedArtifacts(config.sharedRuntimeArtifacts, [
+        config.dataDir, config.workspaceDir, config.oauthClientRegistry,
+        config.agentDsh?.modelKeyFile ?? '', config.agentAgyRemote?.tokenFile ?? '',
+        process.env.CREDENTIALS_DIRECTORY ?? '',
+      ])
+    }
   }
 
   async init(): Promise<number> {
@@ -137,6 +148,12 @@ export class JobManager {
       HOME: checkoutDir,
       GIT_TERMINAL_PROMPT: '0',
     }
+    // Reuse the service's release Node even when the public worker PATH lacks node.
+    // An operator override is effective only for command jobs, not for broker internals.
+    clean.PATH = [path.dirname(this.runtimeArtifacts?.node ?? process.execPath), clean.PATH].join(path.delimiter)
+    if (this.runtimeArtifacts?.npm) clean.RCM_NPM_CLI = path.join(this.runtimeArtifacts.npm, 'bin', 'npm-cli.js')
+    if (this.runtimeArtifacts?.dsh) clean.RCM_DSH_ARTIFACTS = this.runtimeArtifacts.dsh
+    if (this.runtimeArtifacts?.packages) clean.RCM_PACKAGE_ARCHIVES = this.runtimeArtifacts.packages
     if (process.platform === 'android') {
       const prefix = path.dirname(path.dirname(process.execPath))
       clean.PREFIX = prefix
@@ -176,6 +193,7 @@ export class JobManager {
      * discourages but cannot prevent other host-network traffic.
      */
     network?: ExecNetworkMode
+    expectedDiskBytes?: number
     /** Keep stdin pipe open so subsequent job_status calls can write stdin or close EOF. */
     stdinOpen?: boolean
   }): Promise<ExecResult> {
@@ -214,11 +232,17 @@ export class JobManager {
     this.pendingLaunches.add(launch)
     const releaseLaunch = () => { this.pendingLaunches.delete(launch); finishLaunch() }
     let pending = true
+    let releaseDisk: (() => void) | undefined
     let egress: DependencyProxyHandle | null = null
     let bridge: EgressBridgeHandle | null = null
     try {
       const ws = await this.workspaces.requireWorkspace(input.workspaceId, input.principal)
       const workingDir = await this.resolveWorkingDir(ws.checkoutDir, input.cwd)
+      const estimate = input.expectedDiskBytes ?? 0
+      if (!Number.isSafeInteger(estimate) || estimate < 0) throw new Error('Invalid expectedDiskBytes.')
+      const volumes = await diskVolumes(this.config.workspaceDir, this.config.dataDir)
+      releaseDisk = this.disk.acquire(volumes, Math.max(estimate, network === 'dependencies'
+        ? this.config.installEstimateBytes ?? DEFAULT_INSTALL_ESTIMATE : 0), this.config.diskFloorBytes)
       await fs.writeFile(logPath, '', { mode: 0o600, flag: 'wx' })
 
       const timeoutMs = Math.min(
@@ -317,6 +341,7 @@ export class JobManager {
         proc.once('error', () => { /* close also fires when spawning fails */ })
         proc.once('close', (code, sig) => {
           void finalize(code, sig).finally(() => {
+            releaseDisk?.()
             this.active.delete(jobId)
             releaseWorkspace()
           }).then(resolve, reject)
@@ -361,6 +386,7 @@ export class JobManager {
       return await this.readJobWindow(jobId, 0, input.maxBytes, input.principal)
     } finally {
       if (pending) {
+        releaseDisk?.()
         this.pendingJobs--
         releaseWorkspace()
         const bridgeHandle = bridge
@@ -429,7 +455,7 @@ export class JobManager {
         workingDir: workingDir.sandboxPath,
         command: '/bin/bash',
         args: ['--noprofile', '--norc', '-c', command],
-        ...sandboxRuntime(),
+        ...sandboxRuntime(this.runtimeArtifacts),
         ...(egressSocket ? { egressSocket } : {}),
       })
       return spawn(launch.file, launch.args, { env: launch.env, detached: true, stdio: [stdinMode, 'pipe', 'pipe'] })
