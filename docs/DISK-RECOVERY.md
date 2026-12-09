@@ -1,0 +1,77 @@
+# Recovering an RCM volume that is full
+
+RCM checkouts, control-plane data, and the filesystem backing a checkout loop
+image may have independent capacity limits. Check bytes **and** inodes before
+an install/build. On Linux use:
+
+    findmnt -T "$WORKSPACE_DIR"
+    findmnt -T "$DATA_DIR"
+    df -h "$WORKSPACE_DIR" "$DATA_DIR" /
+    df -i "$WORKSPACE_DIR" "$DATA_DIR" /
+
+If checkouts live on a loop device, the host administrator can identify its
+backing file with losetup. Deleting guest files typically frees space inside
+the guest filesystem, **not** on the host filesystem holding the backing image.
+Do not shrink, discard, or remove the live image from disk. Recover the host
+volume separately if it is also full.
+
+## Prepare while there is room
+
+The Linux-only recovery script is shipped under bin/ in the release. Run it
+from the installed release with its installed Node binary; neither the script
+nor Node should depend on the checkout partition being writable. Pass the
+effective, canonical directory explicitly in WORKSPACE_DIR or DATA_DIR.
+Do not source deployment secrets just to run disk recovery.
+
+    WORKSPACE_DIR=/canonical/workspaces node bin/rcm-disk-recovery.mjs status --volume workspaces
+    WORKSPACE_DIR=/canonical/workspaces node bin/rcm-disk-recovery.mjs provision --volume workspaces
+
+Run this as the same local operator account for provisioning, status, and
+release. The mount directory must be owned by root or the operator, not
+group/world-writable, and under trusted ancestors. Do not point the command
+at an untrusted checkout. Run one recovery operation per volume at a time.
+The command will allocate 32 MiB under a fixed, private name only when at
+least 128 MiB and a free inode are available. Do not provision twice on the
+same filesystem: if DATA_DIR and WORKSPACE_DIR are different mounts, check
+and provision separately using --volume data and DATA_DIR where needed.
+
+## Recovery without workspace/control-plane writes
+
+    WORKSPACE_DIR=/canonical/workspaces node bin/rcm-disk-recovery.mjs release --volume workspaces --yes
+
+This does not start the service, launch a job, write a log, edit a checkout,
+or rewrite state. It verifies the one named reserve and unlinks it. If no
+reserve was previously provisioned, there is nothing to release. The result
+reports allocation size rather than promising that exact gain in logical
+capacity (snapshots, quotas and backing files may change actual reclamation).
+Status works with neither free blocks nor free inodes, provided the existing
+mount and command remain readable; no reserve does not affect status.
+
+Use the headroom to stop the writes that exhausted capacity and recover
+more space. Inspect candidate usage with workspace list, and preview
+workspace clean or workspace purge without --yes first. Use the
+existing operator confirmation flow for stale workspaces and offline
+maintenance when you cannot guarantee there is no active job or delegated
+session. Never interpret directory names (especially under .git) as proof
+they are disposable. Preserve source, dirty files, evidence, job logs and
+session data unless individually reviewed. Do not use --force as a default
+recovery response. Once stable, prepare a new reserve and document what was
+reclaimed. An interrupted provision may leave a partial recognizable
+reserve; status reports its actual allocation and confirmed release can
+remove it.
+
+The reserve is intentionally small and one-shot. It is not a quota, generic
+recursive deletion tool, cache classifier, or substitute for monitoring the
+workspace and backing filesystem separately.
+
+## Test evidence
+
+    node --test tests/disk-recovery.mjs
+
+Linux tests allocate a real nonsparse reserve in a temporary directory,
+verify the exact released allocation and preserve unrelated evidence.
+They inject ENOSPC / zero available blocks and inodes to verify no writes
+or writable opens are needed for status and release, and that provisioning
+failure does not leak the partial reserve. They reject a symlink, hardlink,
+unknown file, unconfirmed release, and unsafe directory. The injected test
+does not fill a host or production workspace volume.
