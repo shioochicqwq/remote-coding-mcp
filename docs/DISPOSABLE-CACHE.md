@@ -52,3 +52,10 @@ two concurrent foreground jobs, actual held kernel locks during sweep, SIGKILL
 residue, an inherited lock that keeps a surviving job safe, explicit preview
 then reclaim, cleanup after normal/failing commands, and protection of an
 unknown directory and symlink.
+
+Cleanup also refuses any mountpoint at or below a candidate path, including
+a bind mount of the same device. Mount checks use the current Linux mount
+namespace and fail safe if its mount table cannot be read or parsed. Do not
+change mounts concurrently with the cache tool. The mount parser was tested
+against a real same-device nested bind mount under an 1 MiB private tmpfs,
+with the mounted sentinel preserved.

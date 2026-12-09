@@ -85,3 +85,25 @@ test('concurrent private caches; killed lease, active sweep protection, confirme
   assert.equal(failed.status, 23, failed.stderr)
   assert.deepEqual((await fs.readdir(root)).sort(), ['.rcm-cache-root', 'run.000000000000', 'run.zzzzzzzzzzzz'])
 })
+
+test('mount table parser rejects same-device nested mounts and malformed input', {
+  skip: process.platform !== 'linux',
+}, async (t) => {
+  const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'rcm-mount-table-'))
+  t.after(() => fs.rm(temp, { recursive: true, force: true }))
+  const table = path.join(temp, 'mountinfo')
+  const host = '20 10 7:0 / / rw - ext4 /dev/loop0 rw\n'
+  const binding = (target) => '21 20 7:0 /source ' + target + ' rw - ext4 /dev/loop0 rw\n'
+  async function allowed(contents, target) {
+    await fs.writeFile(table, contents)
+    const res = spawnSync('bash', ['-c', 'source "$1"; mount_free "$2" "$3"', 'bash', helper, target, table])
+    return res.status === 0
+  }
+  assert.equal(await allowed(host + binding('/cache/run.other'), '/cache/run'), true)
+  assert.equal(await allowed(host + binding('/cache/run'), '/cache/run'), false)
+  assert.equal(await allowed(host + binding('/cache/run/npm/hidden'), '/cache/run'), false)
+  assert.equal(await allowed(host + binding(String.raw`/cache\040dir/back\134040slash/nested\011mount\012path`), '/cache dir/back\\040slash'), false)
+  assert.equal(await allowed(host + binding(String.raw`/cache/run/unknown\177`), '/cache/other'), false)
+  assert.equal(await allowed(host + 'malformed\n', '/cache/other'), false)
+  assert.equal(await allowed('', '/cache/other'), false)
+})

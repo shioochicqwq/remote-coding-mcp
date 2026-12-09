@@ -1,5 +1,32 @@
 #!/usr/bin/env bash
 # A private, single-owner, disposable dependency-cache lifecycle, not a shared cache.
+# GNU rm --one-file-system does not catch a same-device bind mount.
+# Check the namespace mount table first. Decode only the four kernel escapes
+# rather than feeding a path into printf %b (which would interpret other escapes).
+mount_free() {
+  local dir=$1 table=${2:-/proc/self/mountinfo}
+  local id parent device fsroot target rest check seen=0
+  while IFS=' ' read -r id parent device fsroot target rest; do
+    [[ $id =~ ^[0-9]+$ && $parent =~ ^[0-9]+$ && $device =~ ^[0-9]+:[0-9]+$ &&
+       $fsroot == /* && $target == /* && $rest == *' - '* ]] || return 1
+    seen=1
+    check=${target//\\040/}
+    check=${check//\\011/}
+    check=${check//\\012/}
+    check=${check//\\134/}
+    [[ $check != *\\* ]] || return 1
+    target=${target//\\040/ }
+    target=${target//\\011/$'\t'}
+    target=${target//\\012/$'\n'}
+    target=${target//\\134/\\}
+    [[ $target != "$dir" && $target != "$dir"/* ]] || return 1
+  done < "$table" || return 1
+  [[ $seen == 1 ]]
+}
+
+# Allow focused tests to source the read-only parser without invoking the CLI.
+if [[ ${BASH_SOURCE[0]} != "$0" ]]; then return 0; fi
+
 set -euo pipefail
 umask 077
 unset CDPATH
@@ -13,7 +40,7 @@ root=${RCM_DISPOSABLE_CACHE_ROOT:-}
 [[ $root == /* && $root != / && $root != *$'\n'* && $root != *$'\r'* ]] || usage
 [[ $(realpath -e -- "$root") == "$root" && -d $root && ! -L $root ]] || fail 'Use a canonical cache directory.'
 [[ $(stat -c '%u:%a' -- "$root") == "$EUID:700" ]] || fail 'Cache root must be mode 0700 and owned by this UID.'
-command -v flock >/dev/null && command -v mountpoint >/dev/null || fail 'Linux flock and mountpoint are required.'
+command -v flock >/dev/null || fail 'Linux flock is required.'
 
 # No lockfile allocation: the directory inode is the lock. Protect reservation/publication
 # against sweep, and hold the per-job directory lock for the entire foreground command.
@@ -31,10 +58,7 @@ is_managed() {
   local contents
   IFS= read -r contents < "$marker" || return 1
   [[ $contents == "rcm-cache-v1:$id" ]] || return 1
-  local ret=0
-  mountpoint -q -- "$dir" || ret=$?
-  # util-linux returns 32 for not-a-mountpoint, 1 for errors (refuse).
-  [[ $ret == 32 ]]
+  mount_free "$dir"
 }
 
 root_marker=$root/.rcm-cache-root
