@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import { execFileSync } from 'node:child_process'
 import os from 'node:os'
 import path from 'node:path'
 import { runDiskRecovery } from '../bin/rcm-disk-recovery.mjs'
@@ -83,5 +84,19 @@ test('real allocated blocks are cleaned if provisioning encounters ENOSPC after 
     },
   }
   assert.throws(() => f.call('provision', [], injected), { code: 'ENOSPC' })
+  assert.equal(f.call('status').present, false)
+})
+
+test('status, provision and release refuse an active operator volume lock', linux, (t) => {
+  const f = fixture(t)
+  const fd = fs.openSync(f.root, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY)
+  try {
+    execFileSync('flock', ['-nx', '3'], { stdio: ['ignore', 'ignore', 'pipe', fd] })
+    for (const action of ['status', 'provision', 'release']) {
+      assert.throws(() => f.call(action, action === 'release' ? ['--yes'] : []), /Another recovery operation/)
+    }
+  } finally {
+    fs.closeSync(fd)
+  }
   assert.equal(f.call('status').present, false)
 })

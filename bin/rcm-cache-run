@@ -21,7 +21,7 @@ mount_free() {
     target=${target//\\134/\\}
     [[ $target != "$dir" && $target != "$dir"/* ]] || return 1
   done < "$table" || return 1
-  [[ $seen == 1 ]]
+  [[ $seen == 1 && -z $id$parent$device$fsroot$target$rest ]]
 }
 
 # Allow focused tests to source the read-only parser without invoking the CLI.
@@ -51,14 +51,14 @@ dev=$(stat -c '%d' -- "$root")
 
 is_managed() {
   local dir=$1 id=${1##*/} marker=$1/.rcm-managed
-  [[ $id =~ ^run\.[A-Za-z0-9]{12}$ && -d $dir && ! -L $dir &&
+  [[ $id =~ ^run\.[A-Za-z0-9]{12}$ && -d $dir && ! -L $dir ]] && mount_free "$dir" || return 1
+  [[
      $(stat -c '%d:%u:%a' -- "$dir" 2>/dev/null) == "$dev:$EUID:700" &&
      -f $marker && ! -L $marker &&
      $(stat -c '%d:%u:%a:%h:%s' -- "$marker" 2>/dev/null) == "$dev:$EUID:600:1:30" ]] || return 1
   local contents
   IFS= read -r contents < "$marker" || return 1
-  [[ $contents == "rcm-cache-v1:$id" ]] || return 1
-  mount_free "$dir"
+  [[ $contents == "rcm-cache-v1:$id" ]]
 }
 
 root_marker=$root/.rcm-cache-root

@@ -59,3 +59,8 @@ namespace and fail safe if its mount table cannot be read or parsed. Do not
 change mounts concurrently with the cache tool. The mount parser was tested
 against a real same-device nested bind mount under an 1 MiB private tmpfs,
 with the mounted sentinel preserved.
+
+An RCM version rollback does not write or remove cache data. When retiring an
+opt-in cache root, stop its users, run dry-run sweep, then apply individually
+reviewed reclamation and keep unrecognized entries for manual handling. Keep
+the helper in the release until that maintenance is complete.

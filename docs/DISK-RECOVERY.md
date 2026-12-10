@@ -17,7 +17,7 @@ volume separately if it is also full.
 
 ## Prepare while there is room
 
-The Linux-only recovery script is shipped under bin/ in the release. Run it
+The Linux-only recovery script is shipped under bin/ in the release and needs util-linux flock. Run it
 from the installed release with its installed Node binary; neither the script
 nor Node should depend on the checkout partition being writable. Pass the
 effective, canonical directory explicitly in WORKSPACE_DIR or DATA_DIR.
@@ -29,7 +29,7 @@ Do not source deployment secrets just to run disk recovery.
 Run this as the same local operator account for provisioning, status, and
 release. The mount directory must be owned by root or the operator, not
 group/world-writable, and under trusted ancestors. Do not point the command
-at an untrusted checkout. Run one recovery operation per volume at a time.
+at an untrusted checkout. The helper locks the existing directory inode without creating a lockfile. If another operator has the lock, retry after their command finishes. TLS credentials and MCP job state are not used.
 The command will allocate 32 MiB under a fixed, private name only when at
 least 128 MiB and a free inode are available. Do not provision twice on the
 same filesystem: if DATA_DIR and WORKSPACE_DIR are different mounts, check
@@ -99,3 +99,23 @@ with a size-checked tmpfs (never fill a shared volume):
       test "$(cat /tmp/sentinel)" = evidence
       printf recovered > /tmp/new-write
     '
+
+## Deployment and rollback preparation
+
+- Verify the installed release contains both bin/rcm-disk-recovery.mjs and,
+  if using opt-in disposable job cache sweeps, bin/rcm-cache-run. Verify the
+  installed Node and host flock are accessible even when the workspace mount
+  is read-only or full. Use the actual service mount paths, not a worker view.
+- As the designated recovery operator, record workspace and control-plane
+  mount IDs/device names, backing image (if any), available blocks and inodes,
+  and the command path. Verify status for both mounts, then provision on
+  each distinct filesystem only after capacity and operator ownership are
+  reviewed. Provisioning deliberately spends 32 MiB and one inode.
+- Do not auto-release the reserve on startup or upgrades. Keep it across an
+  RCM code rollback; these standalone commands require no database migration.
+  To stop using the feature, preview status and release the operator-owned
+  reserve explicitly while the helper is still installed.
+- For an initial smoke check, use a private throwaway filesystem only. Do not
+  intentionally fill either production mount, or use a production emergency
+  reserve as a test artifact. If the process cannot mount a test filesystem,
+  run the injected ENOSPC suite and label the result accordingly.

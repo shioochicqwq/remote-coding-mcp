@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Intentionally independent of the server, job logs, state, and installed packages.
 import fs from 'node:fs'
+import { spawnSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { isAbsolute, normalize, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -50,6 +51,13 @@ export function runDiskRecovery(args, env = process.env, io = fs) {
     if ((dir.uid !== uid && dir.uid !== 0n) || (dir.mode & 0o022n) !== 0n) {
       throw new Error('Volume directory must be owned by the operator or root and must not be group/other-writable.')
     }
+    // The child receives the same open-file description; the flock survives
+    // its exit and is released when this process closes rootFd. It allocates
+    // no new file, including when the volume is out of blocks and inodes.
+    const lock = spawnSync('flock', ['-n', '-E', '75', action === 'status' ? '-s' : '-x', '3'],
+      { stdio: ['ignore', 'ignore', 'pipe', rootFd] })
+    if (lock.status === 75) throw new Error('Another recovery operation is active on this volume; retry shortly.')
+    if (lock.error || lock.status !== 0) throw new Error('Cannot lock the volume directory with Linux flock.')
     const pinned = '/proc/self/fd/' + rootFd
     const target = pinned + '/' + reserve
     const statfs = () => {

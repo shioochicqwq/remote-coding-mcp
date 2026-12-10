@@ -106,4 +106,5 @@ test('mount table parser rejects same-device nested mounts and malformed input',
   assert.equal(await allowed(host + binding(String.raw`/cache/run/unknown\177`), '/cache/other'), false)
   assert.equal(await allowed(host + 'malformed\n', '/cache/other'), false)
   assert.equal(await allowed('', '/cache/other'), false)
+  assert.equal(await allowed(host + 'unterminated', '/cache/other'), false)
 })
