@@ -31,6 +31,8 @@ export interface SandboxOptions {
   nodeExecutable?: string
   modulesDir?: string
   npmDir?: string
+  dshArtifactsDir?: string
+  packageArchivesDir?: string
   /**
    * Trusted per-job dependency proxy socket. When set, it is bind-mounted read-only and the
    * command runs behind a loopback bridge with a registry-only proxy environment. The network
@@ -184,6 +186,8 @@ export function buildSandboxLaunch(options: SandboxOptions): SandboxLaunch {
   const node = runtimeMount(options.nodeExecutable, 'Node executable', 'file')
   const modules = runtimeMount(options.modulesDir, 'Worker modules', 'dir')
   const npm = runtimeMount(options.npmDir, 'npm directory', 'dir')
+  const dshArtifacts = runtimeMount(options.dshArtifactsDir, 'DSH artifact directory', 'dir')
+  const archives = runtimeMount(options.packageArchivesDir, 'Package archive directory', 'dir')
   if (npm && !node) throw new Error('The npm mount requires the trusted Node executable.')
   if (command === SANDBOX_NODE && !node) throw new Error('The Node executable mount is not configured.')
 
@@ -239,6 +243,10 @@ export function buildSandboxLaunch(options: SandboxOptions): SandboxLaunch {
     '--setenv', 'DEEPSEEK_API_KEY', 'rcm-local-model-relay',
     '--setenv', 'DEEPSEEK_BASE_URL', `http://127.0.0.1:${SANDBOX_BRIDGE_PORT}`,
   )
+  if (dshArtifacts) argv.push('--ro-bind', dshArtifacts, '/runtime/dsh-artifacts',
+    '--setenv', 'RCM_DSH_ARTIFACTS', '/runtime/dsh-artifacts')
+  if (archives) argv.push('--ro-bind', archives, '/runtime/package-archives',
+    '--setenv', 'RCM_PACKAGE_ARCHIVES', '/runtime/package-archives')
   if (modules) argv.push('--ro-bind', modules, SANDBOX_MODULES)
   if (npm) argv.push(
     '--ro-bind', npm, '/runtime/npm',

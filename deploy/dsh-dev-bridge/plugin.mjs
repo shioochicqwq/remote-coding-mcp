@@ -93,8 +93,338 @@ function messageText(message) {
   return content.filter(part => part?.type === 'text' && typeof part.text === 'string').map(part => part.text).join('\n').slice(0, 16000)
 }
 
-function modelFor(config, id) {
-  return (config.models ?? []).find(model => model.id === id) ?? (config.models ?? []).find(model => model.id === config.defaultModel)
+const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$/
+const PROVIDER_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
+const PRESET_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
+const REASONING_EFFORT_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/
+
+const REMOTE_ERROR_CODES = new Map([
+  ['session/model-unavailable', 'MODEL_UNAVAILABLE'],
+  ['agent-preset/not-found', 'PRESET_UNAVAILABLE'],
+  ['agent-preset/no-default', 'PRESET_UNAVAILABLE'],
+  ['agent-preset/invalid', 'PRESET_INVALID'],
+  ['agent-preset/locked', 'PRESET_LOCKED'],
+])
+
+function normalizeErrorCode(error, fallback) {
+  const raw = typeof error?.code === 'string' ? error.code : ''
+  if (!raw) return fallback
+  const mapped = REMOTE_ERROR_CODES.get(raw)
+  if (mapped) return mapped
+  if (/^[A-Za-z0-9_.:-]{1,80}$/.test(raw)) return raw
+  if (/^[A-Za-z0-9_.:/-]{1,80}$/.test(raw)) return raw.replace(/\//g, '_').toUpperCase()
+  return fallback
+}
+
+function parseConfiguredModels(config) {
+  const entries = []
+  const seen = new Set()
+  for (const raw of Array.isArray(config?.models) ? config.models : []) {
+    let id = ''
+    let provider
+    if (typeof raw === 'string') {
+      id = raw.trim()
+    } else if (raw && typeof raw === 'object') {
+      if (typeof raw.id === 'string') id = raw.id.trim()
+      if (typeof raw.provider === 'string' && raw.provider.trim()) provider = raw.provider.trim()
+    }
+    if (!id || !MODEL_ID.test(id)) continue
+    if (provider !== undefined && !PROVIDER_ID.test(provider)) continue
+    const dedupeKey = `${provider ?? ''}\0${id}`
+    if (seen.has(dedupeKey)) continue
+    seen.add(dedupeKey)
+    entries.push(provider === undefined ? { id } : { id, provider })
+  }
+  return entries
+}
+
+function parseConfiguredPresets(config) {
+  const presets = []
+  const seen = new Set()
+  for (const raw of Array.isArray(config?.presets) ? config.presets : []) {
+    const id = typeof raw === 'string' ? raw.trim() : (raw && typeof raw === 'object' && typeof raw.id === 'string' ? raw.id.trim() : '')
+    if (!id || !PRESET_ID.test(id) || seen.has(id)) continue
+    seen.add(id)
+    presets.push(id)
+  }
+  return presets
+}
+
+async function readHostModelCatalog(ctx) {
+  if (typeof ctx.sessionController?.modelCatalog !== 'function') {
+    throw Object.assign(new Error('The DSH model catalog is unavailable on this host.'), {
+      code: 'MODEL_CATALOG_UNAVAILABLE',
+    })
+  }
+  let catalog
+  try {
+    catalog = await ctx.sessionController.modelCatalog()
+  } catch (error) {
+    throw Object.assign(new Error(`The DSH model catalog could not be read: ${cleanText(error?.message ?? error ?? 'unknown error', 400)}`), {
+      code: 'MODEL_CATALOG_UNAVAILABLE',
+    })
+  }
+  const entries = []
+  for (const group of Array.isArray(catalog?.groups) ? catalog.groups : []) {
+    if (typeof group?.id !== 'string' || !PROVIDER_ID.test(group.id)) continue
+    for (const model of Array.isArray(group.models) ? group.models : []) {
+      if (typeof model?.id !== 'string' || !MODEL_ID.test(model.id)) continue
+      const efforts = Array.isArray(model.reasoning?.efforts)
+        ? model.reasoning.efforts
+          .map(effort => (typeof effort?.id === 'string' ? effort.id : ''))
+          .filter(effortId => REASONING_EFFORT_ID.test(effortId))
+        : []
+      const defaultEffort = typeof model.reasoning?.defaultEffort === 'string' && efforts.includes(model.reasoning.defaultEffort)
+        ? model.reasoning.defaultEffort
+        : undefined
+      entries.push({
+        provider: group.id,
+        model: model.id,
+        canonical: `${group.id}/${model.id}`,
+        ...(typeof model.name === 'string' && model.name ? { name: cleanText(model.name, 120) } : {}),
+        ...(efforts.length > 0 ? { reasoning: { efforts, ...(defaultEffort === undefined ? {} : { defaultEffort }) } } : {}),
+      })
+    }
+  }
+  return entries
+}
+
+function matchAllowlistEntryInCatalog(liveEntries, entry) {
+  if (entry.provider !== undefined) {
+    const match = liveEntries.find(item => item.provider === entry.provider && item.model === entry.id)
+    if (!match) {
+      return {
+        status: 'unavailable',
+        reason: `Model "${entry.id}" on provider "${entry.provider}" is not available in the DSH model catalog.`,
+      }
+    }
+    return { status: 'ok', entry: match }
+  }
+  const bareMatches = liveEntries.filter(item => item.model === entry.id)
+  if (bareMatches.length === 1) return { status: 'ok', entry: bareMatches[0] }
+  if (bareMatches.length > 1) {
+    return { status: 'ambiguous', providers: [...new Set(bareMatches.map(item => item.provider))].sort() }
+  }
+  const slash = entry.id.indexOf('/')
+  if (slash > 0) {
+    const provider = entry.id.slice(0, slash)
+    const modelId = entry.id.slice(slash + 1)
+    const match = liveEntries.find(item => item.provider === provider && item.model === modelId)
+    if (match) return { status: 'ok', entry: match }
+  }
+  return { status: 'unavailable', reason: `Model "${entry.id}" is not available in the DSH model catalog.` }
+}
+
+/**
+ * Resolve one RCM-facing model ID (and optional native reasoning effort) against
+ * BOTH the bridge's explicit allowlist (`config.models`) and the live DSH model
+ * catalog (`sessionController.modelCatalog()`). Never falls back silently and
+ * never expands authorization beyond `config.models`.
+ */
+export async function resolveModel(ctx, config, requested, reasoningEffort) {
+  if (reasoningEffort !== undefined && (typeof reasoningEffort !== 'string' || !REASONING_EFFORT_ID.test(reasoningEffort))) {
+    throw Object.assign(new Error('Invalid DSH reasoning effort.'), { code: 'REASONING_EFFORT_UNAVAILABLE' })
+  }
+  const allowed = parseConfiguredModels(config)
+  const id = requested === undefined ? (typeof config?.defaultModel === 'string' ? config.defaultModel.trim() : undefined) : requested
+  if (id === undefined || id === '') {
+    if (reasoningEffort !== undefined) {
+      throw Object.assign(new Error('Selecting a reasoning effort requires an explicit or default model.'), { code: 'MODEL_UNAVAILABLE' })
+    }
+    if (allowed.length > 0) {
+      throw Object.assign(new Error('No default model is configured in the DSH bridge; specify an allowlisted model.'), { code: 'MODEL_UNAVAILABLE' })
+    }
+    return undefined
+  }
+  if (typeof id !== 'string' || !MODEL_ID.test(id)) {
+    throw Object.assign(new Error('Invalid DSH model ID.'), { code: 'MODEL_UNAVAILABLE' })
+  }
+  if (allowed.length === 0) {
+    throw Object.assign(new Error(`Model "${id}" is not allowed by the DSH bridge configuration.`), { code: 'MODEL_NOT_ALLOWED' })
+  }
+
+  const liveEntries = await readHostModelCatalog(ctx)
+  const candidates = []
+  for (const entry of allowed) {
+    const canonicalPinned = entry.provider !== undefined ? `${entry.provider}/${entry.id}` : undefined
+    if (entry.id === id || canonicalPinned === id) {
+      candidates.push(entry)
+      continue
+    }
+    if (entry.provider === undefined) {
+      const matched = matchAllowlistEntryInCatalog(liveEntries, entry)
+      if (matched.status === 'ok' && matched.entry.canonical === id) {
+        candidates.push(entry)
+      }
+    }
+  }
+  if (candidates.length === 0) {
+    throw Object.assign(new Error(`Model "${id}" is not allowed by the DSH bridge configuration.`), { code: 'MODEL_NOT_ALLOWED' })
+  }
+  if (candidates.length > 1) {
+    const providers = [...new Set(candidates.map(entry => entry.provider).filter(Boolean))].sort().join(', ')
+    throw Object.assign(new Error(`Model "${id}" matches multiple allowlisted DSH providers${providers ? ` (${providers})` : ''}; specify provider/model.`), {
+      code: 'MODEL_AMBIGUOUS',
+    })
+  }
+
+  const resolved = matchAllowlistEntryInCatalog(liveEntries, candidates[0])
+  if (resolved.status === 'ambiguous') {
+    throw Object.assign(new Error(`Model "${id}" is provided by multiple DSH providers (${resolved.providers.join(', ')}); configure a provider in cordis.yml.`), {
+      code: 'MODEL_AMBIGUOUS',
+    })
+  }
+  if (resolved.status !== 'ok') {
+    throw Object.assign(new Error(resolved.reason), { code: 'MODEL_UNAVAILABLE' })
+  }
+  const live = resolved.entry
+  if (reasoningEffort !== undefined) {
+    const efforts = live.reasoning?.efforts ?? []
+    if (efforts.length === 0) {
+      throw Object.assign(new Error(`Model "${live.canonical}" does not support reasoning effort selection.`), {
+        code: 'REASONING_EFFORT_UNAVAILABLE',
+      })
+    }
+    if (!efforts.includes(reasoningEffort)) {
+      throw Object.assign(new Error(`Model "${live.canonical}" does not support reasoning effort "${reasoningEffort}" (supported: ${efforts.join(', ')}).`), {
+        code: 'REASONING_EFFORT_UNAVAILABLE',
+      })
+    }
+  }
+  return {
+    id: live.model,
+    provider: live.provider,
+    canonical: live.canonical,
+    ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
+  }
+}
+
+/**
+ * Resolve one optional agent preset for a new Session against BOTH the bridge's
+ * explicit preset allowlist (`config.presets`) and the live DSH preset registry.
+ * Omitting a preset when no defaultPreset is configured keeps DSH's profile default.
+ */
+export async function resolvePreset(ctx, config, requestedPreset) {
+  const allowed = parseConfiguredPresets(config)
+  const wanted = requestedPreset === undefined
+    ? (typeof config?.defaultPreset === 'string' && config.defaultPreset.trim() ? config.defaultPreset.trim() : undefined)
+    : requestedPreset
+  if (wanted === undefined) return undefined
+  if (typeof wanted !== 'string' || !PRESET_ID.test(wanted)) {
+    throw Object.assign(new Error('Invalid DSH agent preset ID.'), { code: 'PRESET_INVALID' })
+  }
+  if (allowed.length === 0 || !allowed.includes(wanted)) {
+    throw Object.assign(new Error(`Agent preset "${wanted}" is not allowed by the DSH bridge configuration.`), {
+      code: 'PRESET_NOT_ALLOWED',
+    })
+  }
+  const registry = ctx.get?.('agentPresets')
+  if (!registry || typeof registry.list !== 'function') {
+    throw Object.assign(new Error('The DSH agent preset registry is unavailable on this host.'), {
+      code: 'PRESET_UNAVAILABLE',
+    })
+  }
+  let rows
+  try {
+    rows = await registry.list()
+  } catch (error) {
+    throw Object.assign(new Error(`The DSH agent preset registry could not be read: ${cleanText(error?.message ?? error ?? 'unknown error', 400)}`), {
+      code: 'PRESET_UNAVAILABLE',
+    })
+  }
+  const match = Array.isArray(rows) ? rows.find(item => item?.id === wanted) : undefined
+  if (!match) {
+    throw Object.assign(new Error(`Agent preset "${wanted}" is not available in this DSH profile.`), {
+      code: 'PRESET_UNAVAILABLE',
+    })
+  }
+  if (match.broken) {
+    throw Object.assign(new Error(`Agent preset "${wanted}" is broken in this DSH profile: ${cleanText(match.broken, 240)}`), {
+      code: 'PRESET_UNAVAILABLE',
+    })
+  }
+  return wanted
+}
+
+/**
+ * Compute the live authorized model & preset catalog (allowlist intersected with
+ * the host DSH modelCatalog and agentPresets registry).
+ */
+export async function buildBridgeCatalog(ctx, config) {
+  const allowedModels = parseConfiguredModels(config)
+  const liveEntries = await readHostModelCatalog(ctx)
+  const idCounts = new Map()
+  for (const entry of allowedModels) {
+    idCounts.set(entry.id, (idCounts.get(entry.id) ?? 0) + 1)
+  }
+  const models = []
+  const seenCanonical = new Set()
+  for (const entry of allowedModels) {
+    const matched = matchAllowlistEntryInCatalog(liveEntries, entry)
+    if (matched.status !== 'ok') continue
+    const live = matched.entry
+    if (seenCanonical.has(live.canonical)) continue
+    seenCanonical.add(live.canonical)
+    const exposedId = (idCounts.get(entry.id) ?? 0) > 1 ? live.canonical : entry.id
+    models.push({
+      id: exposedId,
+      canonical: live.canonical,
+      provider: live.provider,
+      model: live.model,
+      ...(live.name === undefined ? {} : { name: live.name }),
+      ...(live.reasoning === undefined ? {} : {
+        reasoning_efforts: [...live.reasoning.efforts],
+        ...(live.reasoning.defaultEffort === undefined ? {} : { default_reasoning_effort: live.reasoning.defaultEffort }),
+      }),
+    })
+  }
+  let defaultModel = null
+  let defaultCanonical = null
+  if (typeof config?.defaultModel === 'string' && config.defaultModel.trim()) {
+    try {
+      const resolvedDefault = await resolveModel(ctx, config, config.defaultModel.trim())
+      if (resolvedDefault) {
+        const listed = models.find(item => item.canonical === resolvedDefault.canonical)
+        defaultModel = listed?.id ?? resolvedDefault.canonical
+        defaultCanonical = resolvedDefault.canonical
+      }
+    } catch {}
+  }
+
+  const allowedPresets = parseConfiguredPresets(config)
+  const presets = []
+  let hostDefaultPreset = null
+  const registry = ctx.get?.('agentPresets')
+  if (registry && typeof registry.list === 'function') {
+    try {
+      const rows = await registry.list()
+      const defaultId = typeof registry.defaultId === 'string' ? registry.defaultId : undefined
+      if (defaultId && PRESET_ID.test(defaultId)) hostDefaultPreset = defaultId
+      const byId = new Map((Array.isArray(rows) ? rows : []).filter(row => row && typeof row.id === 'string' && !row.broken).map(row => [row.id, row]))
+      for (const id of allowedPresets) {
+        const row = byId.get(id)
+        if (!row) continue
+        presets.push({
+          id,
+          ...(typeof row.name === 'string' && row.name ? { name: cleanText(row.name, 120) } : {}),
+          ...(typeof row.description === 'string' && row.description ? { description: cleanText(row.description, 240) } : {}),
+          is_default: id === hostDefaultPreset,
+        })
+      }
+    } catch {}
+  }
+  const configuredDefaultPreset = typeof config?.defaultPreset === 'string' && config.defaultPreset.trim() ? config.defaultPreset.trim() : undefined
+  const defaultPreset = configuredDefaultPreset && presets.some(preset => preset.id === configuredDefaultPreset)
+    ? configuredDefaultPreset
+    : null
+  return {
+    models,
+    default_model: defaultModel,
+    default_canonical: defaultCanonical,
+    presets,
+    default_preset: defaultPreset,
+    host_default_preset: hostDefaultPreset,
+  }
 }
 
 function temporaryCwd(cwd) {
@@ -112,6 +442,25 @@ function bindingOf(entry) {
   return entry?.binding === 'workspace' || entry?.binding === 'native'
     ? entry.binding
     : (typeof entry?.workspaceId === 'string' ? 'workspace' : 'native')
+}
+
+/** Keep valid native and workspace bindings across a bridge restart. */
+export function parseSessionState(value) {
+  const result = []
+  if (!Array.isArray(value)) return result
+  for (const entry of value) {
+    if (!entry || typeof entry.sessionId !== 'string' || !NATIVE_SESSION_ID.test(entry.sessionId) ||
+        typeof entry.cwd !== 'string') continue
+    const binding = bindingOf(entry)
+    const workspaceId = entry.workspaceId
+    if (workspaceId !== undefined && !WORKSPACE_ID.test(workspaceId)) continue
+    if (binding === 'workspace' && workspaceId === undefined) continue
+    const originalCwd = typeof entry.originalCwd === 'string' ? entry.originalCwd : undefined
+    result.push({ sessionId: entry.sessionId, binding,
+      ...(workspaceId === undefined ? {} : { workspaceId }), cwd: entry.cwd,
+      ...(originalCwd === undefined ? {} : { originalCwd }) })
+  }
+  return result
 }
 
 /** Only a running turn, a queued user prompt, or pending owner input makes a Session busy. */
@@ -143,12 +492,8 @@ export function apply(ctx, config = {}) {
   }
   try {
     if (existsSync(statePath)) {
-      const parsed = JSON.parse(readFileSync(statePath, 'utf8'))
-      if (Array.isArray(parsed)) for (const entry of parsed) {
-        if (entry && typeof entry.sessionId === 'string' && NATIVE_SESSION_ID.test(entry.sessionId) &&
-            WORKSPACE_ID.test(entry.workspaceId) && typeof entry.cwd === 'string') {
-          sessions.set(entry.sessionId, { sessionId: entry.sessionId, workspaceId: entry.workspaceId, cwd: entry.cwd })
-        }
+      for (const entry of parseSessionState(JSON.parse(readFileSync(statePath, 'utf8')))) {
+        sessions.set(entry.sessionId, entry)
       }
     }
   } catch (error) {
@@ -295,13 +640,47 @@ export function apply(ctx, config = {}) {
       const values = projections?.values ?? {}
       const selection = values.modelSelection?.lastUsed ?? values.modelSelection?.next
       const model = selection && typeof selection.provider === 'string' && typeof selection.model === 'string'
-        ? { provider: cleanText(selection.provider, 80), model: cleanText(selection.model, 120) } : undefined
+        ? {
+          provider: cleanText(selection.provider, 80),
+          model: cleanText(selection.model, 120),
+          ...(typeof selection.reasoningEffort === 'string' && selection.reasoningEffort
+            ? { reasoningEffort: cleanText(selection.reasoningEffort, 32) } : {}),
+        } : undefined
       const raw = values.permissions && typeof values.permissions === 'object' ? values.permissions : undefined
       const preset = raw && typeof raw.currentValue === 'string' ? raw.currentValue
         : raw && typeof raw.preset === 'string' ? raw.preset : undefined
       const permissions = preset === undefined ? undefined : { preset: cleanText(preset, 80) }
-      return { ...(model === undefined ? {} : { model }), ...(permissions === undefined ? {} : { permissions }) }
+      const agentPreset = typeof values.agentPreset === 'string' && values.agentPreset
+        ? cleanText(values.agentPreset, 64) : undefined
+      return {
+        ...(model === undefined ? {} : { model }),
+        ...(permissions === undefined ? {} : { permissions }),
+        ...(agentPreset === undefined ? {} : { agentPreset }),
+      }
     } catch { return {} }
+  }
+
+  const cleanupOrphanSession = async (sessionId, hadBinding) => {
+    if (hadBinding) {
+      sessions.delete(sessionId)
+      try { await saveSessions() } catch {}
+    }
+    const workspaceController = ctx.get('workspaceController')
+    if (workspaceController && typeof workspaceController.archiveSession === 'function') {
+      try { await workspaceController.archiveSession({ sessionId }) } catch {}
+    }
+  }
+
+  const sendCatalog = async socket => {
+    try {
+      const catalog = await buildBridgeCatalog(ctx, config)
+      send(socket, { type: 'catalog', ...catalog })
+    } catch (error) {
+      const code = normalizeErrorCode(error, 'CATALOG_FAILED')
+      send(socket, { type: 'error', code,
+        error: `The dev DSH catalog lookup failed: ${cleanText(error?.message ?? error ?? 'unknown error', 700)}` })
+    }
+    socket.end()
   }
 
   const listSessions = async (request, socket) => {
@@ -319,6 +698,7 @@ export function apply(ctx, config = {}) {
           const permissions = values.permissions && typeof values.permissions === 'object' ? values.permissions : undefined
           const permissionPreset = permissions && typeof permissions.currentValue === 'string'
             ? permissions.currentValue : permissions && typeof permissions.preset === 'string' ? permissions.preset : undefined
+          const agentPreset = typeof values.agentPreset === 'string' && values.agentPreset ? cleanText(values.agentPreset, 64) : undefined
           return {
             session_id: item.sessionId,
             cwd,
@@ -333,9 +713,15 @@ export function apply(ctx, config = {}) {
             parent_session_id: typeof item.parentSessionId === 'string' ? cleanText(item.parentSessionId, 128) : undefined,
             format_status: item.formatStatus === 'migration-required' ? 'migration-required' : item.formatStatus === 'current' ? 'current' : undefined,
             permission_preset: permissionPreset === undefined ? undefined : cleanText(permissionPreset, 80),
+            ...(agentPreset === undefined ? {} : { agent_preset: agentPreset }),
             title: typeof values.title === 'string' ? cleanText(values.title, 240) : undefined,
             model: model && typeof model.provider === 'string' && typeof model.model === 'string'
-              ? { provider: cleanText(model.provider, 80), model: cleanText(model.model, 120) } : undefined,
+              ? {
+                provider: cleanText(model.provider, 80),
+                model: cleanText(model.model, 120),
+                ...(typeof model.reasoningEffort === 'string' && model.reasoningEffort
+                  ? { reasoning_effort: cleanText(model.reasoningEffort, 32) } : {}),
+              } : undefined,
           }
         })
         .filter(item => request.includeSubagent === true || item.origin !== 'subagent')
@@ -356,8 +742,7 @@ export function apply(ctx, config = {}) {
         count: detailed.length, next_offset: offset + detailed.length < mapped.length ? offset + detailed.length : null,
         sessions: detailed })
     } catch (error) {
-      const code = typeof error?.code === 'string' && /^[A-Za-z0-9_.:-]{1,80}$/.test(error.code) ? error.code
-        : error?.name === 'TimeoutError' ? 'LIST_TIMEOUT' : 'LIST_FAILED'
+      const code = error?.name === 'TimeoutError' ? 'LIST_TIMEOUT' : normalizeErrorCode(error, 'LIST_FAILED')
       send(socket, { type: 'error', code,
         error: `The dev DSH session list failed: ${cleanText(error?.message ?? error ?? 'unknown error', 700)}` })
     }
@@ -414,9 +799,10 @@ export function apply(ctx, config = {}) {
       await saveSessions()
       send(socket, { type: 'session', sessionId: nativeSessionId, adopted: true, binding, cwd, originalCwd,
         migrated: migrateCwd, ...(metadata.model === undefined ? {} : { model: metadata.model }),
-        ...(metadata.permissions === undefined ? {} : { permissions: metadata.permissions }) })
+        ...(metadata.permissions === undefined ? {} : { permissions: metadata.permissions }),
+        ...(metadata.agentPreset === undefined ? {} : { agentPreset: metadata.agentPreset }) })
     } catch (error) {
-      const code = typeof error?.code === 'string' && /^[A-Za-z0-9_.:-]{1,80}$/.test(error.code) ? error.code : 'ADOPT_FAILED'
+      const code = normalizeErrorCode(error, 'ADOPT_FAILED')
       send(socket, { type: 'error', code, error: cleanText(error?.message ?? 'Session binding failed.', 1800) })
     }
     socket.end()
@@ -461,7 +847,7 @@ export function apply(ctx, config = {}) {
       await saveSessions()
       send(socket, { type: 'released', sessionId: nativeSessionId, restored, cwd, originalCwd, externalChange })
     } catch (error) {
-      const code = typeof error?.code === 'string' && /^[A-Za-z0-9_.:-]{1,80}$/.test(error.code) ? error.code : 'RELEASE_FAILED'
+      const code = normalizeErrorCode(error, 'RELEASE_FAILED')
       send(socket, { type: 'error', code, error: cleanText(error?.message ?? 'Session unbind failed.', 1800) })
     }
     socket.end()
@@ -472,6 +858,11 @@ export function apply(ctx, config = {}) {
     let headerSeen = false
     lineReader(socket, async request => {
       if (!consumer) {
+        if (request?.type === 'catalog') {
+          headerSeen = true
+          await sendCatalog(socket)
+          return
+        }
         if (request?.type === 'list') {
           headerSeen = true
           await listSessions(request, socket)
@@ -495,13 +886,23 @@ export function apply(ctx, config = {}) {
           return
         }
         headerSeen = true
+        let createdNewSessionId
+        let savedNewBinding = false
         try {
           let sessionId = typeof request.sessionId === 'string' ? request.sessionId : ''
           let resumed = false
           let agent
           let binding = 'workspace'
           let boundCwd
+          let selectedModel
+          let selectedPreset
+          let effectivePreset
           if (sessionId) {
+            if (request.agentPreset !== undefined || request.reasoningEffort !== undefined) {
+              throw Object.assign(new Error('Cannot change agent preset or reasoning effort when continuing an existing session.'), {
+                code: 'INVALID_REQUEST',
+              })
+            }
             if (!NATIVE_SESSION_ID.test(sessionId)) throw new Error('Invalid native DSH session ID.')
             const known = sessions.get(sessionId)
             if (!known) throw new Error('Unknown native session binding; call agent_adopt first.')
@@ -524,21 +925,40 @@ export function apply(ctx, config = {}) {
             resumed = true
           } else {
             const cwd = await visibleWorkspace(request.workspaceId)
-            const created = await ctx.sessionController.create({ cwd })
+            selectedModel = await resolveModel(ctx, config, request.model, request.reasoningEffort)
+            selectedPreset = await resolvePreset(ctx, config, request.agentPreset)
+            const createRequest = selectedPreset === undefined ? { cwd } : { cwd, agentPreset: selectedPreset }
+            const created = await ctx.sessionController.create(createRequest)
             sessionId = created.sessionId
             if (!NATIVE_SESSION_ID.test(sessionId)) throw new Error('DSH returned an invalid native session ID.')
-            sessions.set(sessionId, { sessionId, binding: 'workspace', workspaceId: request.workspaceId,
-              cwd, originalCwd: cwd })
-            await saveSessions()
+            createdNewSessionId = sessionId
+            if (selectedPreset !== undefined && typeof created.agentPreset === 'string' && created.agentPreset !== selectedPreset) {
+              throw Object.assign(new Error(`DSH created session with preset "${created.agentPreset}" instead of requested "${selectedPreset}".`), {
+                code: 'PRESET_MISMATCH',
+              })
+            }
+            effectivePreset = typeof created.agentPreset === 'string' ? created.agentPreset : selectedPreset
             const resolved = await ctx.sessionController.resolveAgent(sessionId)
             if (resolved.error) throw new Error(resolved.error.message)
             agent = resolved.agent
             binding = 'workspace'
             boundCwd = cwd
           }
-          const model = modelFor(config, request.model)
           if (!resumed) {
-            if (model) await ctx.sessionController.selectModel({ sessionId, provider: model.provider, model: model.id })
+            if (selectedModel) {
+              const selectionRequest = {
+                sessionId,
+                provider: selectedModel.provider,
+                model: selectedModel.id,
+                ...(selectedModel.reasoningEffort === undefined ? {} : { reasoningEffort: selectedModel.reasoningEffort }),
+              }
+              const selectionResult = await ctx.sessionController.selectModel(selectionRequest)
+              const confirmed = selectionResult?.selected
+              if (confirmed && (confirmed.provider !== selectedModel.provider || confirmed.model !== selectedModel.id ||
+                  (selectedModel.reasoningEffort !== undefined && confirmed.reasoningEffort !== selectedModel.reasoningEffort))) {
+                throw Object.assign(new Error('DSH did not confirm the requested model selection.'), { code: 'MODEL_MISMATCH' })
+              }
+            }
             const presets = ctx.get('permissionPresets')
             if (presets && config.permissionPreset) presets.set(agent.session, config.permissionPreset)
             const approval = ctx.get('approval')
@@ -550,19 +970,34 @@ export function apply(ctx, config = {}) {
           if (busy.busy) {
             throw Object.assign(new Error(`The dev DSH session is busy (running=${busy.running}, queued_user_messages=${busy.queuedUserMessages}, pending_input=${busy.pendingInput.join(',') || 'none'}).`), { code: 'SESSION_BUSY' })
           }
+          if (!resumed) {
+            sessions.set(sessionId, { sessionId, binding: 'workspace', workspaceId: request.workspaceId,
+              cwd: boundCwd, originalCwd: boundCwd })
+            await saveSessions()
+            savedNewBinding = true
+          }
           consumer = {
             socket, sessionId, binding, cwd: boundCwd, workspaceId: request.workspaceId, requestId: request.taskId,
             prompt: request.prompt, turn: undefined, startedTurn: undefined, messageId: undefined,
             toolNames: new Map(), finalReport: '', finished: false, lastApproval: 0,
           }
           consumers.set(sessionId, consumer)
-          send(socket, { type: 'session', sessionId, binding, cwd: boundCwd })
+          send(socket, {
+            type: 'session',
+            sessionId,
+            binding,
+            cwd: boundCwd,
+            ...(effectivePreset === undefined ? {} : { agentPreset: effectivePreset }),
+          })
           send(socket, { type: 'progress', text: resumed ? 'Resumed the existing DSH session; submitting the RCM turn.' : 'Created a new DSH session; submitting the RCM turn.' })
           await ctx.sessionController.prompt({ requestId: request.taskId, sessionId, mode: 'queue', content: [{ type: 'text', text: request.prompt }] }, AbortSignal.timeout(10000))
           send(socket, { type: 'progress', text: 'DSH accepted the RCM prompt.' })
           return
         } catch (error) {
-          const code = typeof error?.code === 'string' && /^[A-Za-z0-9_.:-]{1,80}$/.test(error.code) ? error.code : 'START_FAILED'
+          if (createdNewSessionId && (!consumer || consumer.turn === undefined)) {
+            await cleanupOrphanSession(createdNewSessionId, savedNewBinding)
+          }
+          const code = normalizeErrorCode(error, 'START_FAILED')
           if (consumer) fail(consumer, error?.message ?? 'The DSH bridge could not start the turn.', code)
           else socket.end(JSON.stringify({ type: 'error', code,
             error: cleanText(error?.message ?? 'The DSH bridge could not start the turn.', 1800) }) + '\n')

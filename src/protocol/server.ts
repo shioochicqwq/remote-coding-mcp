@@ -1,10 +1,10 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { z } from 'zod'
+import { diskVolumes, topWorkspaceUsage } from '../runtime/disk.js'
 import type { AgentManager } from '../delegation/manager.js'
 import { AGENT_TOOL_NAMES, registerAgentTools } from '../delegation/tools.js'
 import { listDevSessions } from '../delegation/dev-bridge.js'
-import { listAgySessions } from '../delegation/agy-remote.js'
-import { isDevSessionClient, isAgySessionClient, SERVICE_VERSION, type ServerConfig } from '../config.js'
+import { isDevSessionClient, SERVICE_VERSION, type ServerConfig } from '../config.js'
 import type { McpAuthorization } from '../auth/oauth.js'
 import type { WorkspaceFileOperation } from '../runtime/file-worker.js'
 import { runWorkspaceFileOperationResult, type WorkspaceFileResult } from '../runtime/sandbox-runner.js'
@@ -181,6 +181,7 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
       }
       const operation = { ...input, workspaceRoot: ws.checkoutDir }
       switch (operation.kind) {
+        case 'usage': return { text: JSON.stringify(await topWorkspaceUsage(ws.checkoutDir)) }
         case 'read': return readWorkspaceFileContent(operation)
         case 'grep': return { text: await grepWorkspace(operation) }
         case 'edit': return { text: await batchEditWorkspaceFile(operation) }
@@ -195,14 +196,13 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
   const principal = access.principal
   if (deps.agents && principal && deps.config.authMode === 'oauth21' && deps.config.deploymentProfile === 'isolated') {
     registerAgentTools(server, deps.agents, principal, access.canWrite)
-    if (isDevSessionClient(deps.config, principal) || isAgySessionClient(deps.config, principal)) {
+    if (isDevSessionClient(deps.config, principal)) {
       addTool(
         'agent_dev_sessions',
         {
-          title: 'List Dev Agent Sessions',
-          description: 'Read-only metadata for sessions visible to the owner-authorized DSH or Antigravity Remote harness. Returns native session IDs for agent_adopt. `cwd` is the effective DSH working directory and `original_cwd` is the immutable Session header path; neither authorizes an RCM workspace. Live sessions include real busy/queue/pending-input state from DSH. Never returns prompts, transcripts, tool output, or credentials.',
+          title: 'List Dev DSH Sessions',
+          description: 'Read-only metadata for sessions visible to the owner-authorized dev DSH Web harness. Returns native session IDs for agent_adopt. `cwd` is the effective DSH working directory and `original_cwd` is the immutable Session header path; neither authorizes an RCM workspace. Live sessions include real busy/queue/pending-input state from DSH. Never returns prompts, transcripts, tool output, or credentials.',
           inputSchema: {
-            harness: z.enum(['dsh', 'antigravity']).optional().describe('Defaults to dsh when available; antigravity lists existing AGY Remote sessions.'),
             limit: z.number().int().min(1).max(50).optional().describe('Maximum sessions to return (default 20).'),
             offset: z.number().int().min(0).max(100000).optional().describe('Zero-based session offset for pagination (default 0).'),
             include_subagent: z.boolean().optional().describe('Include subagent sessions (default false).'),
@@ -213,13 +213,10 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
         },
         async (args) => {
           try {
-            const harness = args.harness ?? (isDevSessionClient(deps.config, principal) ? 'dsh' : 'antigravity')
-            const options = { limit: args.limit, offset: args.offset, includeSubagent: args.include_subagent === true,
-              includeBlank: args.include_blank === true, includeTemporary: args.include_temporary === true }
-            if (harness === 'antigravity' ? !isAgySessionClient(deps.config, principal) : !isDevSessionClient(deps.config, principal)) throw new Error('Agent session listing is not authorized.')
-            const page = harness === 'antigravity'
-              ? await listAgySessions(deps.config.agentAgyRemote!, options)
-              : await listDevSessions(deps.config.agentDevBridge!.socketPath, options)
+            const page = await listDevSessions(deps.config.agentDevBridge!.socketPath, {
+              limit: args.limit, offset: args.offset, includeSubagent: args.include_subagent === true,
+              includeBlank: args.include_blank === true, includeTemporary: args.include_temporary === true,
+            })
             return textOk(JSON.stringify({ ...page, filters: {
               include_subagent: args.include_subagent === true, include_blank: args.include_blank === true,
               include_temporary: args.include_temporary === true,
@@ -343,9 +340,10 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
     {
       title: 'Workspace Status',
       description:
-        'Return the current Git branch, HEAD commit, ahead/behind count, dirty status, and recent commits for a persistent workspace.',
+        'Return Git status or, with storage set, a no-write disk capacity/breakdown report (no Git or job required).',
       inputSchema: {
         workspace_id: z.string().min(1).describe('Workspace ID from open_workspace or list_workspaces.'),
+        storage: z.enum(['capacity','breakdown']).optional().describe('Skip Git; inspect volume capacity or add a bounded allocated-byte inventory (not a deletion list).'),
       },
       annotations: {
         readOnlyHint: true,
@@ -356,6 +354,18 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
     },
     async (args) => {
       try {
+        if (args.storage) {
+          await deps.workspaces.requireWorkspace(args.workspace_id, access.principal)
+          const volumes = await diskVolumes(deps.config.workspaceDir, deps.config.dataDir)
+          if (args.storage === 'capacity') return textOk(JSON.stringify({ volumes }))
+          // Inventory can be busy or unavailable when under pressure. Capacity never needs a job.
+          try {
+            const usage = JSON.parse(await fileOperation(args.workspace_id, { kind: 'usage' }))
+            return textOk(JSON.stringify({ volumes, usage }))
+          } catch {
+            return textOk(JSON.stringify({ volumes, usage:null, breakdownUnavailable:true }))
+          }
+        }
         const st = await deps.workspaces.getWorkspaceStatus(args.workspace_id, access.principal)
         return textOk(
           [
@@ -690,6 +700,7 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
         timeout_ms: z.number().int().min(1000).max(1800000).optional().describe('Optional execution timeout in milliseconds.'),
         sync_wait_ms: z.number().int().min(50).max(30000).optional().describe('Initial wait in ms (default 3000). Does not stop the job.'),
         max_output_bytes: z.number().int().min(512).max(262144).optional().describe('Limit this output page in bytes, up to the server cap.'),
+        expected_disk_bytes: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional().describe('Estimated additional workspace allocation for heavyweight builds; registry jobs automatically apply the install estimate.'),
         stdin_open: z.boolean().optional().describe('Keep stdin pipe open so subsequent job_status calls can write stdin or send EOF (default false).'),
       },
       annotations: {
@@ -711,6 +722,7 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
           command: args.command,
           cwd: args.cwd,
           network: args.network,
+          expectedDiskBytes: args.expected_disk_bytes,
           timeoutMs: args.timeout_ms,
           syncWaitMs: args.sync_wait_ms,
           maxBytes: args.max_output_bytes,

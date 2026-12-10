@@ -10,6 +10,8 @@ function capture(capabilities: Record<string, unknown>, canWrite = true) {
   const calls: unknown[] = []
   const manager = {
     capabilities: () => capabilities,
+    getCapabilities: async () => capabilities,
+    submit: async (principal: string, input: unknown) => { calls.push({ principal, operation: 'submit', input }); return { task_id: `agent_task_${'a'.repeat(24)}`, session_id: `agent_session_${'a'.repeat(24)}` } },
     adopt: async (principal: string, input: unknown) => { calls.push({ principal, operation: 'adopt', input }); return { session_id: `agent_session_${'a'.repeat(24)}` } },
     unbind: async (principal: string, sessionId: string, options: unknown) => {
       calls.push({ principal, operation: 'unbind', sessionId, options })
@@ -39,7 +41,7 @@ test('agent_adopt requires allowlisted write access and never exposes a model-sw
   assert.equal(tool.meta.inputSchema.safeParse({ native_session_id: 'f3ef4b7e-862b-4b39-a35f-af348578209f',
     workspace_id: `ws_${'b'.repeat(24)}`, migrate_cwd: true }).success, true)
   assert.equal(tool.meta.inputSchema.safeParse({ native_session_id: 'f3ef4b7e-862b-4b39-a35f-af348578209f',
-    workspace_id: `ws_${'b'.repeat(24)}`, model: 'deepseek-flash' }).success, false)
+    workspace_id: `ws_${'b'.repeat(24)}`, model: 'fixture-model' }).success, false)
   const unbind = tools.get('agent_unbind')
   assert.ok(unbind)
   assert.equal(unbind.meta.inputSchema.safeParse({ session_id: `agent_session_${'c'.repeat(24)}`,
@@ -81,4 +83,42 @@ test('agent_adopt is absent for an allowlisted read-only client', async () => {
   assert.equal(tools.has('agent_unbind'), false)
   assert.equal((await capability(tools)).native_session_adoption, false)
   assert.equal((await capability(tools)).native_session_unbind, false)
+})
+
+test('agent_submit accepts optional agent_preset and reasoning_effort while preserving old callers', async () => {
+  const { tools, calls } = capture({ isolation: 'existing_dev_harness', native_session_adoption: false,
+    native_session_unbind: false, harnesses: [{ id: 'dsh', models: ['fixture'], default_model: 'fixture', presets: ['standard', 'agy-dsh-standard'], live_catalog: true }], limits: {} })
+  const submit = tools.get('agent_submit')!
+  assert.equal(submit.meta.inputSchema.safeParse({ workspace_id: `ws_${'a'.repeat(24)}`, prompt: 'legacy caller' }).success, true)
+  assert.equal(submit.meta.inputSchema.safeParse({
+    workspace_id: `ws_${'a'.repeat(24)}`, prompt: 'new caller', model: 'antigravity-acp/gemini-4-hydrogen',
+    agent_preset: 'agy-dsh-standard', reasoning_effort: 'high',
+  }).success, true)
+  assert.equal(submit.meta.inputSchema.safeParse({
+    workspace_id: `ws_${'a'.repeat(24)}`, prompt: 'bad preset', agent_preset: 'bad preset!',
+  }).success, false)
+  await submit.handler({
+    workspace_id: `ws_${'a'.repeat(24)}`, prompt: 'new caller', model: 'antigravity-acp/gemini-4-hydrogen',
+    agent_preset: 'agy-dsh-standard', reasoning_effort: 'high',
+  }, { signal: new AbortController().signal })
+  assert.deepEqual(calls[0], {
+    principal: 'fixture-client',
+    operation: 'submit',
+    input: {
+      workspaceId: `ws_${'a'.repeat(24)}`,
+      prompt: 'new caller',
+      harness: undefined,
+      model: 'antigravity-acp/gemini-4-hydrogen',
+      agentPreset: 'agy-dsh-standard',
+      reasoningEffort: 'high',
+      sessionId: undefined,
+      timeoutMs: undefined,
+      requestId: undefined,
+    },
+  })
+  const caps = await capability(tools)
+  assert.deepEqual(caps.harnesses[0].presets, ['standard', 'agy-dsh-standard'])
+  assert.equal(caps.harnesses[0].live_catalog, true)
+  assert.ok(!caps.unavailable_harnesses.includes('antigravity'))
+  assert.equal(submit.meta.inputSchema.safeParse({ workspace_id: `ws_${'a'.repeat(24)}`, prompt: 'retired', harness: 'antigravity' }).success, false)
 })

@@ -19,6 +19,9 @@ test('isolated MCP keeps all 18 tools and confines a coding workflow to its auth
   const origin = 'https://mcp.example.test'
   const owner = crypto.randomBytes(32).toString('base64url')
   const protectedMarker = path.join(root, 'control-only.txt')
+  const sharedRuntime = path.join(root, 'fixture-dsh-v1')
+  await fs.mkdir(sharedRuntime,{mode:0o755})
+  await fs.writeFile(path.join(sharedRuntime,'version.txt'),'fixture-v1',{mode:0o644})
   await fs.writeFile(protectedMarker, 'private test marker')
   await fs.mkdir(seed)
   const git = (cwd: string, ...args: string[]) => execFileSync('/usr/bin/git', args, {
@@ -35,14 +38,17 @@ test('isolated MCP keeps all 18 tools and confines a coding workflow to its auth
     git(seed, 'add', 'sample.txt')
     git(seed, 'commit', '-m', 'seed')
     git(seed, 'push', bare, 'HEAD:refs/heads/main')
-    app = await startRemoteCodingServer(loadConfig({
+    const config = loadConfig({
       host: '127.0.0.1', port: 0, publicBaseUrl: origin, authMode: 'oauth21', oauthAdminPassword: owner,
       deploymentProfile: 'isolated', execBackend: 'sandbox', githubToken: 'fixture-unused-token',
       githubApiBaseUrl: 'https://api.github.com', allowedRepos: ['*'], allowProtectedBranchPush: false,
       oauthRedirectUri: 'https://gemini.google.com/oauth-redirect',
+      sharedRuntimeArtifacts: {dsh:sharedRuntime},
       dataDir: path.join(root, 'control'), workspaceDir: path.join(root, 'workspaces'),
-    }), { testLocalRemotes: new Map([[repo, bare]]) })
-    const base = app.baseUrl
+    })
+    const options = { testLocalRemotes: new Map([[repo, bare]]) }
+    app = await startRemoteCodingServer(config, options)
+    let base = app.baseUrl
     async function post(route: string, body: string | URLSearchParams, expected: number, headers: Record<string, string> = {}) {
       const response = await fetch(base + route, { method: 'POST', headers, body, redirect: 'manual' })
       assert.equal(response.status, expected)
@@ -86,6 +92,10 @@ test('isolated MCP keeps all 18 tools and confines a coding workflow to its auth
     const { workspace_id, branch } = JSON.parse(created.content[0].text)
     assert.equal((await call('read', { workspace_id, file_path: 'sample.txt' }, second)).isError, true)
     assert.deepEqual(JSON.parse((await call('list_workspaces', {}, second)).content[0].text).workspaces, [])
+    assert.equal((await call('workspace_status',{workspace_id,storage:'capacity'},second)).isError,true)
+    const disk = await call('workspace_status',{workspace_id,storage:'breakdown'})
+    assert.equal(disk.isError,undefined,disk.content[0].text)
+    assert.ok(JSON.parse(disk.content[0].text).usage.top.some((e: {name:string}) => e.name === 'sample.txt'))
     const args = { workspace_id, file_path: 'sample.txt' }
     assert.match((await call('read', { ...args, limit_lines: 1 })).content[0].text, /1\|start\nnext_offset_line: 2/)
     const conflict = await call('batch_edit', { ...args, edits: [{ old_string: 'absent context', new_string: 'changed' }] })
@@ -93,6 +103,12 @@ test('isolated MCP keeps all 18 tools and confines a coding workflow to its auth
     assert.match(conflict.content[0].text, /error_code: EDIT_OP_NOT_FOUND\nedit_number: 1/)
     assert.equal((await call('batch_edit', { ...args, edits: [{ old_string: 'start', new_string: 'changed' }] })).isError, undefined)
     assert.match((await call('grep', { workspace_id, pattern: 'changed', literal: true })).content[0].text, /changed/)
+    const runtimeJob = await call('exec', {workspace_id, command:
+      'test "$(cat "$RCM_DSH_ARTIFACTS/version.txt")" = fixture-v1 && ' +
+      'node -e \'const fs=require("node:fs");try {fs.writeFileSync(process.env.RCM_DSH_ARTIFACTS+"/version.txt","changed");process.exitCode=1}catch(e){if(e.code!=="EROFS")throw e; console.log("artifact is read-only")}\''})
+    assert.match(runtimeJob.content[0].text,/status: succeeded/)
+    assert.match(runtimeJob.content[0].text,/artifact is read-only/)
+    assert.equal(await fs.readFile(path.join(sharedRuntime,'version.txt'),'utf8'),'fixture-v1')
     const command = `test ! -e '${protectedMarker}' && test -z "\${GITHUB_TOKEN:-}" && git -c user.name='MCP Test' -c user.email=mcp@example.test commit -am done`
     const job = await call('exec', { workspace_id, command, max_output_bytes: 512 })
     assert.match(job.content[0].text, /status: succeeded\nexit_code: 0\nnext_cursor: \d+\nhas_more: false\noutput_capped: false/)
@@ -103,6 +119,15 @@ test('isolated MCP keeps all 18 tools and confines a coding workflow to its auth
     assert.equal(push.isError, undefined, push.content[0].text)
     assert.equal(git(bare, 'show', `refs/heads/${branch}:sample.txt`), 'changed')
     assert.equal(git(bare, 'show', 'refs/heads/main:sample.txt'), 'start')
+
+    // Restart with existing state, already-issued OAuth clients, a completed job and a published checkout.
+    await app.close()
+    app = await startRemoteCodingServer(config, options)
+    base = app.baseUrl
+    assert.match((await call('read', { ...args, limit_lines:1 })).content[0].text,/changed/)
+    assert.match((await call('job_status', {job_id:jobId})).content[0].text,/status: succeeded/)
+    assert.equal((await call('job_status', {job_id:jobId},second)).isError,true)
+    assert.equal((await call('workspace_status', {workspace_id,storage:'capacity'})).isError,undefined)
   } finally {
     await app?.close()
     await fs.rm(root, { recursive: true, force: true })

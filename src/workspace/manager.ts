@@ -12,6 +12,7 @@ import { hasWorkspaceGrant, WORKSPACE_ID } from './grants.js'
 import { listManualClients } from '../auth/client-registry.js'
 import { GitBroker, type WorkerGit } from './git-broker.js'
 import { runSandbox } from '../runtime/sandbox-runner.js'
+import { sandboxStartupProbeDir } from '../runtime/disk.js'
 
 const PROTECTED_BRANCHES = new Set(['main', 'master', 'production', 'prod'])
 
@@ -452,13 +453,9 @@ export class WorkspaceManager {
       // The probe verifies that bubblewrap can bind the workspace directory. It is skipped only
       // when a trusted test hook replaced the sandbox launcher.
       if (this.sandboxProbe) {
-        const probe = await fs.mkdtemp(path.join(this.config.workspaceDir, '.probe-'))
-        try {
-          const result = await runSandbox({ workspaceDir: probe, workspaceMode: 'ro', command: '/usr/bin/true', maxOutputBytes: 1024 })
-          if (result.code !== 0) throw new Error('Workspace sandbox launcher failed its startup check.')
-        } finally {
-          await fs.rmdir(probe)
-        }
+        const probe = await sandboxStartupProbeDir(this.config.workspaceDir)
+        const result = await runSandbox({ workspaceDir: probe, workspaceMode: 'ro', command: '/usr/bin/true', maxOutputBytes: 1024 })
+        if (result.code !== 0) throw new Error('Workspace sandbox launcher failed its startup check.')
       }
     }
   }

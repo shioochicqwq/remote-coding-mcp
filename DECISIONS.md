@@ -58,7 +58,7 @@
 
 ## D011 — dev DSH 旧会话信息按 OAuth 客户端最小暴露
 
-新增 `agent_dev_sessions` 只读元数据接口；只有配置在 `AGENT_DSH_SESSION_CLIENT_IDS` 中的 OAuth 客户端可见。返回字段限于会话身份、cwd/映射 workspace、时间、运行状态、标题和模型，最多枚举最近 500 条并通过 `limit`/`offset` 分页；不提供 transcript、prompt、工具输出或凭据。默认不开放；当前仅 ChatGPT。完整记录导出和继续/删除操作不在本决策范围内。
+新增 `agent_dev_sessions` 只读元数据接口；只有配置在 `AGENT_DSH_SESSION_CLIENT_IDS` 中的 OAuth 客户端可见。返回字段限于会话身份、cwd/映射 workspace、时间、运行状态、标题和模型，最多枚举最近 500 条并通过 `limit`/`offset` 分页；不提供 transcript、prompt、工具输出或凭据。默认不开放，需在白名单显式配置受信任客户端。完整记录导出和继续/删除操作不在本决策范围内。
 
 ## D012 — dev DSH 旧会话通过原生工作目录绑定继续
 
@@ -76,3 +76,8 @@
 修正 D012/D013 的绑定语义：已有原生 DSH Session 默认以原生 cwd 继续，保留其 `AGENTS.md`、权限、模型和历史，不要求创建或克隆 Git 工作区，也不产生 Git 快照。`agent_adopt` 的 `workspace_id` 只做可选关联；只有显式 `migrate_cwd=true` 才调用 DSH `workingDirectory.set` 进入 RCM checkout。原生绑定任务不获取 RCM workspace lease、不执行 Git snapshot，仍受同一 OAuth 客户端白名单、`mcp:write`、会话所有权和任务级并发控制约束；路径字符串不构成授权，也不扩大 RCM 文件工具权限。
 
 `agent_unbind` 仅删除 RCM-to-native 映射，不删除原生会话、运维文件或 RCM 任务记录。`restore_cwd=true` 只在当前 cwd 仍等于绑定时记录的 RCM checkout 时才恢复到 Session header 中的原始 cwd；owner 已恢复或已移动到其他路径时不覆盖。`agent_dev_sessions` 同时返回 effective `cwd` 和 immutable `original_cwd`，并区分 DSH state 中 running、queued user prompt、pending input 与 context-only next-step queue，避免把上下文队列误报为 busy，也不忽略真实 busy。
+
+## D015 — 统一通过原生 DSH 目录与预设接入 provider，移除过渡 AGY Remote 适配器
+
+- dev DSH bridge 严格执行双侧显式白名单与宿主 `sessionController.modelCatalog()` / `agentPresets` 交集，取消控制端 8 模型硬上限（放宽至 64），支持规范 `<provider>/<model>` 消歧、新建 Session 的白名单 `agent_preset` 与模型原生 `reasoning_effort` 选择，并在 `create` 前完成校验、失败时清理孤儿空会话；已有会话续接始终保持原模型、预设、权限与 cwd，不放宽任何权限边界。
+- 移除 RCM 专用过渡 `antigravity`（AGY Remote HTTPS）适配器、配置与工具分支；新 Antigravity/Gemini 会话直接经 DSH 原生桥接调用 `agy2dsh` 等 DSH provider。存储层保留独立的 legacy persisted harness 枚举，使历史 `antigravity` 任务与会话记录保持只读可查并显式标明 `resumable: false`，绝不静默丢弃或伪造 DSH 映射。

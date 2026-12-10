@@ -157,6 +157,8 @@ Run `rcm --help` for configuration, workspace maintenance, updates, and uninstal
 
 ## Documentation
 
+- [Storage pressure: preflight, shared runtimes, safe cache reclamation and emergency recovery](docs/DISK-PRESSURE.md)
+
 - [Deployment and upgrades](docs/DEPLOYMENT.md) · [Runtime tools](docs/RUNTIMES.md) · [Security model](docs/SECURITY.md)
 - [Architecture](docs/ARCHITECTURE.md) · [Troubleshooting](docs/TROUBLESHOOTING.md)
 - [Harness reuse decisions](docs/REUSE-DECISION.md) · [Contributing](CONTRIBUTING.md) · [Security reporting](SECURITY.md) · [MIT License](LICENSE)

@@ -24,6 +24,18 @@ const event = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('error'), cursor: z.number(), at: z.number(), code: z.string().max(128),
     status: z.number().int().min(100).max(599).optional(), text: z.string() }),
 ])
+export const ACTIVE_AGENT_HARNESS_IDS = ['dsh', 'codex', 'pi'] as const
+/** Retired adapters retained strictly for read-only parsing of historical persisted records. */
+export const LEGACY_PERSISTED_AGENT_HARNESS_IDS = ['antigravity'] as const
+export const PERSISTED_AGENT_HARNESS_IDS = [...ACTIVE_AGENT_HARNESS_IDS, ...LEGACY_PERSISTED_AGENT_HARNESS_IDS] as const
+export type ActiveAgentHarnessId = (typeof ACTIVE_AGENT_HARNESS_IDS)[number]
+export type LegacyPersistedAgentHarnessId = (typeof LEGACY_PERSISTED_AGENT_HARNESS_IDS)[number]
+export type PersistedAgentHarnessId = (typeof PERSISTED_AGENT_HARNESS_IDS)[number]
+export function isLegacyPersistedHarness(harness: string): harness is LegacyPersistedAgentHarnessId {
+  return (LEGACY_PERSISTED_AGENT_HARNESS_IDS as readonly string[]).includes(harness)
+}
+
+const persistedHarness = z.enum(PERSISTED_AGENT_HARNESS_IDS)
 const binding = z.enum(['workspace', 'native'])
 const nativePermissions = z.object({
   preset: z.string().max(80).optional(), sandbox: z.string().max(80).optional(), approval: z.string().max(80).optional(),
@@ -31,7 +43,8 @@ const nativePermissions = z.object({
 const record = z.object({
   id: z.string().regex(TASK_ID), sessionId: z.string().regex(SESSION_ID),
   binding: binding.optional(), workspaceId: z.string().regex(WORKSPACE_ID).optional(), cwd: z.string().max(4096).optional(),
-  principal: z.string().min(1).max(256), harness: z.enum(['dsh', 'codex', 'pi', 'antigravity']), model: z.string().min(1).max(256),
+  principal: z.string().min(1).max(256), harness: persistedHarness, model: z.string().min(1).max(256),
+  agentPreset: z.string().max(64).optional(), reasoningEffort: z.string().max(32).optional(),
   isolation: z.enum(['rcm_linux_bubblewrap', 'rcm_full_access_worker', 'existing_dev_harness']).optional(),
   status: z.enum(['queued', 'running', 'completed', 'failed', 'timed_out', 'cancelled', 'interrupted']),
   createdAt: z.number(), startedAt: z.number().nullable(), endedAt: z.number().nullable(), timeoutMs: z.number().int().nonnegative(),
@@ -49,11 +62,13 @@ const agentSession = z.object({
   id: z.string().regex(SESSION_ID), principal: z.string().min(1).max(256),
   binding: binding.optional(), workspaceId: z.string().regex(WORKSPACE_ID).optional(), cwd: z.string().max(4096).optional(),
   originalCwd: z.string().max(4096).optional(),
-  harness: z.enum(['dsh', 'codex', 'pi', 'antigravity']), model: z.string().min(1).max(256),
+  harness: persistedHarness, model: z.string().min(1).max(256),
+  agentPreset: z.string().max(64).optional(), reasoningEffort: z.string().max(32).optional(),
   isolation: z.enum(['rcm_linux_bubblewrap', 'rcm_full_access_worker', 'existing_dev_harness']),
   nativeId: z.string().regex(NATIVE_ID),
-  nativeModel: z.object({ provider: z.string().max(80), model: z.string().max(120) }).optional(),
+  nativeModel: z.object({ provider: z.string().max(80), model: z.string().max(120), reasoningEffort: z.string().max(32).optional() }).optional(),
   nativePermissions: nativePermissions.optional(),
+  nativeAgentPreset: z.string().max(64).optional(),
   createdAt: z.number(), updatedAt: z.number(),
 })
 export type StoredAgentSession = z.infer<typeof agentSession>
@@ -140,7 +155,7 @@ export class DelegationStore {
       }
       const sessions = z.array(agentSession).max(maxRecords).parse(JSON.parse(await handle.readFile('utf8')))
       if (new Set(sessions.map(session => session.id)).size !== sessions.length ||
-          new Set(sessions.map(session => session.nativeId)).size !== sessions.length) {
+          new Set(sessions.map(session => `${session.harness}:${session.nativeId}`)).size !== sessions.length) {
         throw new Error('Duplicate agent session binding.')
       }
       return sessions

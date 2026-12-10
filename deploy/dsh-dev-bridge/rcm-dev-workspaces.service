@@ -1,14 +1,16 @@
 [Unit]
-Description=Idmapped RCM workspace view for the dev DSH harness
+Description=Idmapped RCM workspace view for the existing DSH harness
 RequiresMountsFor=/var/lib/remote-coding-mcp-isolated/workspaces
-Before=rcm-dev-agent.socket user@1000.service
+Before=rcm-dev-agent.socket
 ConditionPathIsDirectory=/var/lib/remote-coding-mcp-isolated/workspaces
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/bin/sh -ec 'install -d -o dev -g dev -m 0755 /home/dev/rcm-workspaces; mountpoint -q /home/dev/rcm-workspaces || exec /usr/bin/mount --bind --map-users 997:1000:1 --map-groups 988:1000:1 /var/lib/remote-coding-mcp-isolated/workspaces /home/dev/rcm-workspaces'
-ExecStop=/bin/sh -ec 'mountpoint -q /home/dev/rcm-workspaces && exec /usr/bin/umount /home/dev/rcm-workspaces || true'
+# Template: replace <dsh-user>, <dsh-group>, <dsh-uid>, <dsh-gid>,
+# <rcm-uid>, and <rcm-gid> with the actual host identities.
+ExecStart=/bin/sh -ec 'install -d -o <dsh-user> -g <dsh-group> -m 0755 /home/<dsh-user>/rcm-workspaces; mountpoint -q /home/<dsh-user>/rcm-workspaces || exec /usr/bin/mount --bind --map-users <rcm-uid>:<dsh-uid>:1 --map-groups <rcm-gid>:<dsh-gid>:1 /var/lib/remote-coding-mcp-isolated/workspaces /home/<dsh-user>/rcm-workspaces'
+ExecStop=/bin/sh -ec 'mountpoint -q /home/<dsh-user>/rcm-workspaces && exec /usr/bin/umount /home/<dsh-user>/rcm-workspaces || true'
 
 [Install]
 WantedBy=multi-user.target

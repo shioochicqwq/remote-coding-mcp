@@ -4,16 +4,20 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { buildSandboxLaunch, pinWorkspaceCheckout, SANDBOX_MODULES, SANDBOX_NODE } from './sandbox.js'
 import type { WorkspaceFileOperation } from './file-worker.js'
+import type { SharedRuntimeArtifacts } from './runtime-artifacts.js'
 import { EditError } from './pareto-edit.js'
 
 interface SandboxResult { stdout: Buffer; stderr: Buffer; code: number }
 
-export function sandboxRuntime(): { nodeExecutable: string; modulesDir: string; npmDir?: string } {
-  const npmDir = path.resolve(path.dirname(process.execPath), '../lib/node_modules/npm')
+export function sandboxRuntime(artifacts?: SharedRuntimeArtifacts) {
+  const nodeExecutable = artifacts?.node ?? process.execPath
+  const adjacentNpm = path.resolve(path.dirname(nodeExecutable), '../lib/node_modules/npm')
   return {
-    nodeExecutable: process.execPath,
+    nodeExecutable,
     modulesDir: path.dirname(fileURLToPath(import.meta.url)),
-    npmDir: existsSync(path.join(npmDir, 'bin/npm-cli.js')) ? npmDir : undefined,
+    npmDir: artifacts?.npm ?? (existsSync(path.join(adjacentNpm, 'bin/npm-cli.js')) ? adjacentNpm : undefined),
+    dshArtifactsDir: artifacts?.dsh,
+    packageArchivesDir: artifacts?.packages,
   }
 }
 
@@ -81,7 +85,7 @@ export async function runWorkspaceFileOperationResult(workspaceDir: string, oper
   const isBinaryRead = operation.kind === 'read' && (operation.encoding === 'image' || operation.encoding === 'base64')
   const result = await runSandbox({
     workspaceDir, pinnedRoot,
-    workspaceMode: operation.kind === 'read' || operation.kind === 'grep' ? 'ro' : 'rw',
+    workspaceMode: operation.kind === 'usage' || operation.kind === 'read' || operation.kind === 'grep' ? 'ro' : 'rw',
     command: SANDBOX_NODE,
     args: ['--input-type=module', '-e', `await import('${SANDBOX_MODULES}/file-worker.js')`],
     stdin: Buffer.from(JSON.stringify(operation)),
