@@ -24,4 +24,11 @@ jobs:
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
       - run: npm ci --ignore-scripts
       - run: npm run build
-      - run: RCM_TEST_NPM_CLI="$(realpath "$(command -v npm)")" bash scripts/verify-resource-linux.sh --full
+      - name: Native sandbox, pressure recovery, and MCP compatibility
+        run: RCM_TEST_NPM_CLI="$(realpath "$(command -v npm)")" bash scripts/verify-resource-linux.sh
+      - name: Full regression suite
+        timeout-minutes: 8
+        env:
+          RCM_TEST_BWRAP: '1'
+          TMPDIR: /tmp
+        run: RCM_TEST_NPM_CLI="$(realpath "$(command -v npm)")" node --test dist/tests/*.test.js tests/disk-recovery.mjs tests/disposable-cache.mjs
