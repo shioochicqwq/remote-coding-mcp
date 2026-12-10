@@ -1,3 +1,4 @@
+import { topWorkspaceUsage } from './disk.js'
 import { SANDBOX_WORKSPACE } from './sandbox.js'
 import {
   batchEditWorkspaceFile,
@@ -10,6 +11,7 @@ import {
 import { EditError, type EditOperation } from './pareto-edit.js'
 
 export type WorkspaceFileOperation =
+  | { kind: 'usage' }
   | { kind: 'read'; filePath: string; offsetLine?: number; limitLines: number; maxBytes: number; offsetByte?: number; encoding?: ReadEncoding }
   | { kind: 'grep'; pattern: string; subpath?: string; caseSensitive?: boolean; maxMatches?: number; maxBytes: number; offsetMatches?: number; literal?: boolean }
   | { kind: 'edit'; filePath: string; edits?: EditOperation[]; old_string?: string; new_string?: string; replace_all?: boolean }
@@ -18,6 +20,7 @@ export type WorkspaceFileOperation =
 async function run(operation: WorkspaceFileOperation): Promise<ReadFileResult> {
   const input = { ...operation, workspaceRoot: SANDBOX_WORKSPACE }
   switch (input.kind) {
+    case 'usage': return { text: JSON.stringify(await topWorkspaceUsage(input.workspaceRoot)) }
     case 'read': return readWorkspaceFileContent(input)
     case 'grep': return { text: await grepWorkspace(input) }
     case 'edit': return { text: await batchEditWorkspaceFile(input) }

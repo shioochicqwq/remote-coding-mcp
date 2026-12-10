@@ -10,7 +10,7 @@ import { startRemoteCodingServer } from '../src/server.js'
 
 const repo = 'fixture/model-broker'
 const workspace_id = `ws_${'1'.repeat(24)}`
-const args = { workspace_id, model: 'gpt-6.2-sol' as const, prompt: '  Explicit request only.\n你好  ' }
+const args = { workspace_id, model: 'fixture-model' as const, prompt: '  Explicit request only.\n你好  ' }
 
 type ToolResult = { isError?: boolean; content: { type: string; text: string }[] }
 type Tool = { name: string; inputSchema: { properties: Record<string, object>; required: string[]; additionalProperties: boolean } }

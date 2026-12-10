@@ -1,16 +1,25 @@
-# Apply with: dsh --profile web --patch /home/dev/dsh/rcm-dev-dsh/deploy/dsh-dev-bridge/cordis.yml
+# Template for one existing DSH profile. Replace every <...> placeholder.
+# The bridge starts no model client; model credentials and providers stay in DSH.
 # Inserted relative paths are resolved beside this file.
 - insert:
     - id: rcm-dev-agent-bridge
       name: './plugin.mjs'
       config:
-        socketPath: /home/dev/.dsh/run/rcm-dev-agent.sock
-        visibleRoot: /home/dev/rcm-workspaces
-        statePath: /home/dev/.dsh/run/rcm-dev-agent-sessions.json
-        defaultModel: deepseek-flash
+        socketPath: "<dsh-home>/.dsh/run/rcm-dev-agent.sock"
+        visibleRoot: "<dsh-home>/rcm-workspaces"
+        statePath: "<dsh-home>/.dsh/run/rcm-dev-agent-sessions.json"
+        # Explicit RCM-facing model allowlist (intersected with the live DSH
+        # modelCatalog). Set provider (or use "<provider>/<model>" as id) to
+        # disambiguate a model ID exposed by more than one DSH provider.
         models:
-          - id: deepseek-flash
-            provider: deepseek-official
-          - id: gpt-6.2-sol
-            provider: cpa
+          - id: "<dsh-model-id>"
+            # provider: "<dsh-provider-id>"
+        defaultModel: "<dsh-model-id>"
+        # Optional explicit allowlist of DSH agent presets selectable for new
+        # Sessions (intersected with live non-broken agentPresets). Omit to
+        # always inherit the DSH profile's default preset.
+        # presets:
+        #   - "standard"
+        #   - "agy-dsh-standard"
+        # defaultPreset: "standard"
         approvalPolicy: ask

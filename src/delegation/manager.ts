@@ -1,19 +1,47 @@
 import crypto from 'node:crypto'
 import fs from 'node:fs/promises'
 import path from 'node:path'
-import { isDevSessionClient, isAgySessionClient, type ServerConfig } from '../config.js'
+import { isDevSessionClient, type ServerConfig } from '../config.js'
 import { listManualClients } from '../auth/client-registry.js'
 import { WORKSPACE_ID } from '../workspace/grants.js'
 import type { WorkspaceManager, WorkspaceLease } from '../workspace/manager.js'
 import type { WorkspaceRecord } from '../workspace/store.js'
 import { startExecutionTimeout } from './execution-timeout.js'
-import { DelegationStore, NATIVE_ID, SESSION_ID, TASK_ID, type DelegationTask, type DelegationEvent, type SnapshotDto, type StoredAgentSession } from './store.js'
+import {
+  DelegationStore, isLegacyPersistedHarness, NATIVE_ID, SESSION_ID, TASK_ID,
+  type ActiveAgentHarnessId, type DelegationTask, type DelegationEvent, type PersistedAgentHarnessId, type SnapshotDto, type StoredAgentSession,
+} from './store.js'
 
 export type AgentIsolation = NonNullable<DelegationTask['isolation']>
-export type AgentHarnessId = 'dsh' | 'codex' | 'pi' | 'antigravity'
+export type AgentHarnessId = ActiveAgentHarnessId
 export type AgentBinding = 'workspace' | 'native'
-export interface NativeModel { provider: string; model: string }
+export interface NativeModel { provider: string; model: string; reasoningEffort?: string }
 export interface NativePermissions { preset?: string; sandbox?: string; approval?: string }
+export interface AgentModelInfo {
+  id: string
+  provider?: string
+  model?: string
+  canonical?: string
+  name?: string
+  reasoning_efforts?: readonly string[]
+  default_reasoning_effort?: string
+}
+export interface AgentPresetInfo {
+  id: string
+  name?: string
+  description?: string
+  is_default?: boolean
+}
+export interface AgentLiveCapabilities {
+  models: readonly string[]
+  defaultModel: string | null
+  modelDetails?: readonly AgentModelInfo[]
+  presets?: readonly string[]
+  defaultPreset?: string | null
+  presetDetails?: readonly AgentPresetInfo[]
+  liveCatalog: boolean
+  catalogError?: string
+}
 export type AgentEvent =
   | { kind: 'session'; nativeSessionId: string }
   | { kind: 'progress'; text: string }
@@ -39,7 +67,13 @@ export interface AgentAdapter {
   id: AgentHarnessId
   models: readonly string[]
   defaultModel: string
+  presets?: readonly string[]
+  defaultPreset?: string
   isolation?: AgentIsolation
+  liveCapabilities?(): Promise<AgentLiveCapabilities>
+  resolveNewSession?(input: { model?: string; agentPreset?: string; reasoningEffort?: string }): Promise<{
+    model: string; agentPreset?: string; reasoningEffort?: string
+  }>
   run(input: {
     taskId: string
     principal: string
@@ -48,6 +82,8 @@ export interface AgentAdapter {
     sessionDirectory: string
     nativeSessionId?: string
     model: string
+    agentPreset?: string
+    reasoningEffort?: string
     prompt: string
     signal: AbortSignal
     emit: (event: AgentEvent) => Promise<void>
@@ -57,7 +93,7 @@ export interface AgentAdapter {
   /** Optional binding of an existing native harness session; cwd migration is explicit. */
   adoptSession?(input: { nativeSessionId: string; workspaceId?: string; migrateCwd: boolean }): Promise<{
     nativeSessionId: string; binding: AgentBinding; cwd: string; originalCwd: string;
-    model?: NativeModel; permissions?: NativePermissions
+    model?: NativeModel; permissions?: NativePermissions; agentPreset?: string
   }>
   /** Optional unbinding that may restore the native session's original working directory. */
   releaseSession?(input: { nativeSessionId: string; restoreCwd: boolean }): Promise<{
@@ -66,14 +102,15 @@ export interface AgentAdapter {
 }
 
 type SubmitInput = {
-  workspaceId?: string; prompt: string; harness?: string; model?: string; sessionId?: string;
-  timeoutMs?: number; requestId?: string;
+  workspaceId?: string; prompt: string; harness?: string; model?: string; agentPreset?: string; reasoningEffort?: string;
+  sessionId?: string; timeoutMs?: number; requestId?: string;
 }
 type Stop = 'cancelled' | 'timed_out' | 'interrupted'
 type Session = {
   id: string; principal: string; binding: AgentBinding; workspaceId?: string; cwd?: string; originalCwd?: string;
-  harness: AgentHarnessId; model: string; isolation: AgentIsolation; nativeId?: string; nativeModel?: NativeModel;
-  nativePermissions?: NativePermissions; createdAt: number; updatedAt: number
+  harness: PersistedAgentHarnessId; model: string; agentPreset?: string; reasoningEffort?: string;
+  isolation: AgentIsolation; nativeId?: string; nativeModel?: NativeModel;
+  nativePermissions?: NativePermissions; nativeAgentPreset?: string; createdAt: number; updatedAt: number
 }
 interface Pending {
   id: string
@@ -152,11 +189,11 @@ export class AgentManager {
   private adapterFor(harness: string): AgentAdapter | undefined {
     return this.adapters.find(a => a.id === harness)
   }
-  private canUse(harness: string, principal?: string): boolean {
-    return harness !== 'antigravity' || (typeof principal === 'string' && isAgySessionClient(this.config, principal))
+  private canUse(harness: string, _principal?: string): boolean {
+    return !isLegacyPersistedHarness(harness)
   }
   private canBind(harness: string, principal: string): boolean {
-    return harness === 'antigravity' ? isAgySessionClient(this.config, principal) : isDevSessionClient(this.config, principal)
+    return !isLegacyPersistedHarness(harness) && isDevSessionClient(this.config, principal)
   }
 
   constructor(
@@ -193,8 +230,10 @@ export class AgentManager {
         throw new Error('Inconsistent saved agent session.')
       }
       const session: Session = previous ?? { id: task.sessionId, principal: task.principal, binding,
-        workspaceId: task.workspaceId, cwd: task.cwd, harness: task.harness, model: task.model, isolation,
-        nativeId: task.nativeSessionId, createdAt: task.createdAt, updatedAt: task.endedAt ?? task.startedAt ?? task.createdAt }
+        workspaceId: task.workspaceId, cwd: task.cwd, harness: task.harness, model: task.model,
+        ...(task.agentPreset === undefined ? {} : { agentPreset: task.agentPreset }),
+        ...(task.reasoningEffort === undefined ? {} : { reasoningEffort: task.reasoningEffort }),
+        isolation, nativeId: task.nativeSessionId, createdAt: task.createdAt, updatedAt: task.endedAt ?? task.startedAt ?? task.createdAt }
       this.sessions.set(task.sessionId, session)
       if (session.nativeId) {
         const bound = this.nativeSessions.get(session.harness + ':' + session.nativeId)
@@ -221,7 +260,13 @@ export class AgentManager {
     const available = this.adapters.filter(a => this.canUse(a.id, principal))
     return {
       isolation: available[0]?.isolation ?? SANDBOX,
-      harnesses: available.map(a => ({ id: a.id, models: [...a.models], default_model: a.defaultModel, interactive_approval: false })),
+      harnesses: available.map(a => ({
+        id: a.id,
+        models: [...a.models],
+        default_model: a.defaultModel as string | null,
+        ...(a.presets?.length ? { presets: [...a.presets], ...(a.defaultPreset ? { default_preset: a.defaultPreset } : {}) } : {}),
+        interactive_approval: false,
+      })),
       native_session_adoption: typeof principal === 'string' && available.some(a => a.adoptSession && this.canBind(a.id, principal)),
       native_session_unbind: typeof principal === 'string' && available.some(a => a.releaseSession && this.canBind(a.id, principal)),
       native_session_binding_modes: ['native', 'workspace'],
@@ -232,6 +277,36 @@ export class AgentManager {
         max_status_events: MAX_PAGE, max_status_wait_ms: MAX_WAIT_MS, max_list: MAX_LIST,
       },
     }
+  }
+
+  async getCapabilities(principal?: string) {
+    const base = this.capabilities(principal)
+    const available = this.adapters.filter(a => this.canUse(a.id, principal))
+    const harnesses = await Promise.all(available.map(async adapter => {
+      if (!adapter.liveCapabilities) {
+        return {
+          id: adapter.id,
+          models: [...adapter.models],
+          default_model: adapter.defaultModel as string | null,
+          ...(adapter.presets?.length ? { presets: [...adapter.presets], ...(adapter.defaultPreset ? { default_preset: adapter.defaultPreset } : {}) } : {}),
+          interactive_approval: false,
+        }
+      }
+      const live = await adapter.liveCapabilities()
+      return {
+        id: adapter.id,
+        models: [...live.models],
+        default_model: live.defaultModel,
+        ...(live.modelDetails ? { model_details: live.modelDetails } : {}),
+        ...(live.presets !== undefined ? { presets: [...live.presets] } : {}),
+        ...(live.defaultPreset !== undefined ? { default_preset: live.defaultPreset } : {}),
+        ...(live.presetDetails ? { preset_details: live.presetDetails } : {}),
+        live_catalog: live.liveCatalog,
+        ...(live.catalogError ? { catalog_error: live.catalogError } : {}),
+        interactive_approval: false,
+      }
+    }))
+    return { ...base, harnesses }
   }
 
   private serialize<T>(fn: () => Promise<T>): Promise<T> {
@@ -297,6 +372,8 @@ export class AgentManager {
       if (binding === 'workspace') {
         if (!workspaceId) throw new Error('Workspace-bound Agent session is unavailable.')
         ws = await this.ownerWorkspace(principal, workspaceId)
+      } else if (isLegacyPersistedHarness(session.harness)) {
+        throw new Error(`Legacy ${session.harness} sessions are read-only and cannot be resumed because the transitional adapter has been removed. Start a new session with the dsh harness instead.`)
       } else if (!this.canBind(session.harness, principal)) {
         throw new Error('Agent session not found.')
       } else if (input.workspaceId !== undefined) {
@@ -316,13 +393,46 @@ export class AgentManager {
         if (!current || current.principal !== principal || current.binding !== binding ||
             current.workspaceId !== workspaceId) throw new Error('Agent session not found.')
       }
+      if (session && isLegacyPersistedHarness(session.harness)) {
+        throw new Error(`Legacy ${session.harness} sessions are read-only and cannot be resumed because the transitional adapter has been removed. Start a new session with the dsh harness instead.`)
+      }
       const selected = input.harness ?? session?.harness ?? this.adapters.find(a => this.canUse(a.id, principal))?.id
       const adapter = selected && this.adapterFor(selected)
       if (!adapter || !this.canUse(adapter.id, principal) || (session && adapter.id !== session.harness)) throw new Error('Agent harness is unavailable.')
       const harness = adapter.id
-      const model = input.model ?? session?.model ?? adapter.defaultModel
-      if (!adapter.models.includes(model) || (session && model !== session.model)) throw new Error('Agent model is unavailable.')
-      const fingerprint = hash([binding, workspaceId ?? null, cwd ?? null, input.sessionId ?? null, harness, model, timeoutMs, input.prompt])
+      let model: string
+      let agentPreset: string | undefined
+      let reasoningEffort: string | undefined
+      if (session) {
+        if (input.agentPreset !== undefined || input.reasoningEffort !== undefined) {
+          throw new Error('Cannot change agent_preset or reasoning_effort when continuing an existing Agent session.')
+        }
+        if (input.model !== undefined && input.model !== session.model) {
+          throw new Error('Agent model is unavailable.')
+        }
+        model = session.model
+        agentPreset = session.agentPreset
+        reasoningEffort = session.reasoningEffort
+      } else if (adapter.resolveNewSession) {
+        const resolved = await adapter.resolveNewSession({
+          model: input.model,
+          agentPreset: input.agentPreset,
+          reasoningEffort: input.reasoningEffort,
+        })
+        model = resolved.model
+        agentPreset = resolved.agentPreset
+        reasoningEffort = resolved.reasoningEffort
+      } else {
+        if (input.agentPreset !== undefined) throw new Error('Agent preset selection is not supported by this harness.')
+        if (input.reasoningEffort !== undefined) throw new Error('Reasoning effort selection is not supported by this harness.')
+        model = input.model ?? adapter.defaultModel
+        if (!adapter.models.includes(model)) throw new Error('Agent model is unavailable.')
+      }
+      const fingerprintParts: unknown[] = [binding, workspaceId ?? null, cwd ?? null, input.sessionId ?? null, harness, model, timeoutMs, input.prompt]
+      if (!session && (agentPreset !== undefined || reasoningEffort !== undefined)) {
+        fingerprintParts.push({ agentPreset: agentPreset ?? null, reasoningEffort: reasoningEffort ?? null })
+      }
+      const fingerprint = hash(fingerprintParts)
       const requestKey = input.requestId === undefined ? undefined : hash([principal, input.requestId])
       const previousId = requestKey ? this.requests.get(requestKey) : undefined
       if (previousId) {
@@ -345,7 +455,10 @@ export class AgentManager {
       if (this.tasks.size >= MAX_TASK_RECORDS) throw new Error('Agent history is full; ask the operator to archive completed task records offline.')
       const task: DelegationTask = {
         id: id('agent_task'), sessionId: session?.id ?? id('agent_session'), binding, workspaceId, cwd,
-        principal, harness, model, isolation, status: 'queued', createdAt: Date.now(), startedAt: null, endedAt: null,
+        principal, harness, model,
+        ...(agentPreset === undefined ? {} : { agentPreset }),
+        ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
+        isolation, status: 'queued', createdAt: Date.now(), startedAt: null, endedAt: null,
         timeoutMs, exitCode: null, signal: null, requestKey, fingerprint, events: [], outputCapped: false,
       }
       await this.save(task, true)
@@ -353,7 +466,10 @@ export class AgentManager {
       if (!session) {
         const now = Date.now()
         this.sessions.set(task.sessionId, { id: task.sessionId, principal, binding, workspaceId,
-          cwd, harness, model, isolation, createdAt: now, updatedAt: now })
+          cwd, harness, model,
+          ...(agentPreset === undefined ? {} : { agentPreset }),
+          ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
+          isolation, createdAt: now, updatedAt: now })
       }
       const controller = new AbortController()
       let resolve!: () => void
@@ -380,8 +496,12 @@ export class AgentManager {
   private storedSession(session: Session): StoredAgentSession {
     return { id: session.id, principal: session.principal, binding: session.binding, workspaceId: session.workspaceId,
       cwd: session.cwd, originalCwd: session.originalCwd, harness: session.harness, model: session.model,
+      ...(session.agentPreset === undefined ? {} : { agentPreset: session.agentPreset }),
+      ...(session.reasoningEffort === undefined ? {} : { reasoningEffort: session.reasoningEffort }),
       isolation: session.isolation, nativeId: session.nativeId!, nativeModel: session.nativeModel,
-      nativePermissions: session.nativePermissions, createdAt: session.createdAt, updatedAt: session.updatedAt }
+      nativePermissions: session.nativePermissions,
+      ...(session.nativeAgentPreset === undefined ? {} : { nativeAgentPreset: session.nativeAgentPreset }),
+      createdAt: session.createdAt, updatedAt: session.updatedAt }
   }
 
   private async persistSessions(): Promise<void> {
@@ -427,7 +547,9 @@ export class AgentManager {
       const session: Session = { id: id('agent_session'), principal, binding: adopted.binding, workspaceId: ws?.id,
         cwd: adopted.cwd, originalCwd: adopted.originalCwd, harness: adapter.id, model: adapter.defaultModel,
         isolation: adapter.isolation ?? SANDBOX, nativeId, nativeModel: adopted.model,
-        nativePermissions: adopted.permissions, createdAt: now, updatedAt: now }
+        nativePermissions: adopted.permissions,
+        ...(adopted.agentPreset === undefined ? {} : { nativeAgentPreset: adopted.agentPreset }),
+        createdAt: now, updatedAt: now }
       this.sessions.set(session.id, session)
       this.nativeSessions.set(adapter.id + ':' + nativeId, session.id)
       let directory: string | undefined
@@ -452,6 +574,9 @@ export class AgentManager {
       this.assertAccepting()
       const session = SESSION_ID.test(sessionId) ? this.sessions.get(sessionId) : undefined
       if (!session || session.principal !== principal) throw new Error('Agent session not found.')
+      if (isLegacyPersistedHarness(session.harness)) {
+        throw new Error(`Legacy ${session.harness} sessions are read-only; the transitional adapter has been removed and historical records were preserved.`)
+      }
       const adapter = this.adapterFor(session.harness)
       if (!adapter?.releaseSession || !this.canBind(session.harness, principal)) throw new Error('Native Agent session unbinding is not authorized for this OAuth client.')
       if ([...this.pending.values()].some(task => task.sessionId === session.id)) {
@@ -488,7 +613,9 @@ export class AgentManager {
       migrated: session.binding === 'workspace',
       workspace_association: session.workspaceId ?? null,
       harness: session.harness, model_label: session.model, native_model: session.nativeModel ?? null,
-      native_permissions: session.nativePermissions ?? null, model_changed: false,
+      native_permissions: session.nativePermissions ?? null,
+      ...(session.nativeAgentPreset === undefined ? {} : { native_agent_preset: session.nativeAgentPreset }),
+      model_changed: false,
       model_semantics: session.nativeModel
         ? 'The existing native session model was read and left unchanged; model_label is RCM bookkeeping only.'
         : 'The native session model was not reported; no model switch was requested or applied.',
@@ -586,7 +713,10 @@ export class AgentManager {
         result = await adapter.run({ taskId: pending.id, principal: pending.principal, workspace: ws,
           nativeCwd: pending.binding === 'native' ? session.cwd : undefined,
           sessionDirectory: directory, nativeSessionId: session.nativeId,
-          model: session.model, prompt: pending.prompt, signal,
+          model: session.model,
+          ...(session.nativeId === undefined && session.agentPreset !== undefined ? { agentPreset: session.agentPreset } : {}),
+          ...(session.nativeId === undefined && session.reasoningEffort !== undefined ? { reasoningEffort: session.reasoningEffort } : {}),
+          prompt: pending.prompt, signal,
           emit: event => acceptingEvents ? this.emit(pending, session, event) : Promise.resolve() })
       } finally {
         acceptingEvents = false
@@ -725,8 +855,10 @@ export class AgentManager {
     if (binding === 'workspace') {
       if (!task.workspaceId) throw new Error('Agent task not found.')
       try { await this.ownerWorkspace(principal, task.workspaceId) } catch { throw new Error('Agent task not found.') }
-    } else if (!this.canBind(task.harness, principal)) throw new Error('Agent task not found.')
-    if (!this.canUse(task.harness, principal)) throw new Error('Agent task not found.')
+    } else if (!isLegacyPersistedHarness(task.harness) && !this.canBind(task.harness, principal)) {
+      throw new Error('Agent task not found.')
+    }
+    if (!isLegacyPersistedHarness(task.harness) && !this.canUse(task.harness, principal)) throw new Error('Agent task not found.')
     return this.tasks.get(taskId)!
   }
 
@@ -742,7 +874,12 @@ export class AgentManager {
       task_id: task.id, session_id: task.sessionId, binding: task.binding ?? (task.workspaceId ? 'workspace' : 'native'),
       workspace_id: task.workspaceId, cwd: task.cwd ?? session?.cwd, original_cwd: session?.originalCwd,
       native_permissions: session?.nativePermissions,
-      harness: task.harness, model: task.model, native_model: session?.nativeModel,
+      ...(session?.nativeAgentPreset === undefined ? {} : { native_agent_preset: session.nativeAgentPreset }),
+      harness: task.harness,
+      ...(isLegacyPersistedHarness(task.harness) ? { legacy_harness: true, resumable: false } : {}),
+      model: task.model, native_model: session?.nativeModel,
+      ...(task.agentPreset === undefined ? {} : { agent_preset: task.agentPreset }),
+      ...(task.reasoningEffort === undefined ? {} : { reasoning_effort: task.reasoningEffort }),
       isolation: task.isolation ?? SANDBOX, status: task.status,
       created_at: task.createdAt, started_at: task.startedAt, ended_at: task.endedAt, timeout_ms: task.timeoutMs || null,
       exit_code: task.exitCode, signal: task.signal,
@@ -809,12 +946,13 @@ export class AgentManager {
     for (const task of [...this.tasks.values()].sort((a, b) => (b.endedAt ?? b.startedAt ?? b.createdAt) - (a.endedAt ?? a.startedAt ?? a.createdAt))) {
       if (task.principal !== principal || (workspaceId !== undefined && task.workspaceId !== workspaceId)) continue
       const binding: AgentBinding = task.binding ?? (task.workspaceId ? 'workspace' : 'native')
-      if (!this.canUse(task.harness, principal)) continue
-      const authKey = binding === 'workspace' ? `workspace:${task.workspaceId}` : 'native:' + task.harness
+      const legacy = isLegacyPersistedHarness(task.harness)
+      if (!legacy && !this.canUse(task.harness, principal)) continue
+      const authKey = binding === 'workspace' ? `workspace:${task.workspaceId}` : `native:${task.harness}`
       if (!authorized.has(authKey)) {
         const allowed = binding === 'workspace'
           ? workspaceId !== undefined || await this.ownerWorkspace(principal, task.workspaceId!).then(() => true, () => false)
-          : this.canBind(task.harness, principal)
+          : (legacy ? true : this.canBind(task.harness, principal))
         authorized.set(authKey, allowed)
       }
       if (!authorized.get(authKey)) continue
@@ -826,12 +964,14 @@ export class AgentManager {
     for (const task of compact) if (!uniqueSessions.has(task.session_id)) uniqueSessions.set(task.session_id, task)
     const sessions = [...uniqueSessions.values()].map(task => {
       const session = this.sessions.get(task.session_id)
+      const legacy = isLegacyPersistedHarness(task.harness)
       return {
         session_id: task.session_id, binding: task.binding, workspace_id: task.workspace_id, cwd: task.cwd,
         original_cwd: task.original_cwd, harness: task.harness, model: task.model,
         native_model: task.native_model, latest_task_id: task.task_id, status: task.status,
         updated_at: task.ended_at ?? task.started_at ?? task.created_at,
-        resumable: Boolean(session?.nativeId) && Boolean(this.adapterFor(task.harness)) && task.isolation === (this.adapterFor(task.harness)?.isolation ?? SANDBOX) &&
+        ...(legacy ? { legacy_harness: true, non_resumable_reason: `The transitional ${task.harness} adapter has been removed; historical records are read-only. Start a new session with the dsh harness.` } : {}),
+        resumable: !legacy && Boolean(session?.nativeId) && Boolean(this.adapterFor(task.harness)) && task.isolation === (this.adapterFor(task.harness)?.isolation ?? SANDBOX) &&
           ![...this.pending.values()].some(item => item.sessionId === task.session_id),
       }
     })

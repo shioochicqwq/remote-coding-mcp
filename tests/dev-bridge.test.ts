@@ -4,8 +4,8 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
-import { adoptDevSession, createDevBridgeAgentAdapter, listDevSessions, releaseDevSession } from '../src/delegation/dev-bridge.js'
-import type { ServerConfig } from '../src/config.js'
+import { adoptDevSession, createDevBridgeAgentAdapter, intersectDevCatalog, listDevSessions, queryDevCatalog, releaseDevSession } from '../src/delegation/dev-bridge.js'
+import { assertSafeStartup, loadConfig, type ServerConfig } from '../src/config.js'
 import type { WorkspaceManager } from '../src/workspace/manager.js'
 
 const workspaceId = `ws_${'a'.repeat(24)}`
@@ -19,7 +19,7 @@ async function config(socketPath: string) {
     oauthClientRegistry: '/etc/rcm-fixture-clients', workerIdentity: {
       socketPath: '/run/rcm-fixture/worker.sock', scratchDir: '/var/rcm-fixture/scratch', workspaceDir: '/var/rcm-fixture/workspaces', uid: 996,
     },
-    agentDevBridge: { socketPath, models: ['gpt-6.2-sol'], defaultModel: 'gpt-6.2-sol' },
+    agentDevBridge: { socketPath, models: ['fixture-model'], defaultModel: 'fixture-model' },
   } as unknown as ServerConfig
 }
 
@@ -52,6 +52,31 @@ async function withServer(handler: Parameters<typeof lineServer>[0], run: (socke
   }
 }
 
+test('dev DSH bridge requires an explicit model allowlist and no built-in model default', () => {
+  const keys = ['AGENT_DSH_BRIDGE_SOCKET', 'AGENT_DSH_BRIDGE_MODELS', 'AGENT_DSH_BRIDGE_DEFAULT_MODEL', 'AGENT_DSH_RUNTIME_DIR']
+  const saved = new Map(keys.map(key => [key, process.env[key]]))
+  try {
+    for (const key of keys) delete process.env[key]
+    assert.equal(loadConfig().agentDevBridge, undefined)
+    process.env.AGENT_DSH_BRIDGE_SOCKET = '/run/rcm-fixture/dev-bridge.sock'
+    const loaded = loadConfig()
+    assert.deepEqual(loaded.agentDevBridge, { socketPath: '/run/rcm-fixture/dev-bridge.sock', models: [], defaultModel: '' })
+    assert.throws(() => assertSafeStartup({
+      ...loaded, deploymentProfile: 'isolated', execBackend: 'local', allowUnsandboxedExec: true, authMode: 'oauth21',
+      oauthClientRegistry: '/etc/rcm-fixture-clients', workerIdentity: {
+        socketPath: '/run/rcm-fixture/worker.sock', scratchDir: '/var/rcm-fixture/scratch',
+        workspaceDir: '/var/rcm-fixture/workspaces', uid: 996,
+      },
+    }), /dev DSH bridge/)
+  } finally {
+    for (const key of keys) {
+      const value = saved.get(key)
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+  }
+})
+
 test('dev DSH bridge maps session, progress, tool, approval and final result', async () => {
   await withServer((line, socket) => {
     assert.equal(line.type, 'start')
@@ -68,7 +93,7 @@ test('dev DSH bridge maps session, progress, tool, approval and final result', a
     const events: Array<{ kind: string }> = []
     const outcome = await adapter.run({
       taskId, principal: 'fixture-client', workspace: { id: workspaceId, checkoutDir: '/fixture/checkout' } as any,
-      sessionDirectory: '/fixture/session', model: 'gpt-6.2-sol', prompt: 'fixture prompt', signal: new AbortController().signal,
+      sessionDirectory: '/fixture/session', model: 'fixture-model', prompt: 'fixture prompt', signal: new AbortController().signal,
       emit: event => { events.push(event); return Promise.resolve() },
     })
     assert.equal(outcome.exitCode, 0)
@@ -89,7 +114,7 @@ test('dev DSH bridge accepts legacy bare UUID native session identities', async 
     const events: Array<{ kind: string; nativeSessionId?: string }> = []
     const outcome = await adapter.run({
       taskId, principal: 'fixture-client', workspace: { id: workspaceId, checkoutDir: '/fixture/checkout' } as any,
-      sessionDirectory: '/fixture/session', model: 'gpt-6.2-sol', prompt: 'fixture prompt', signal: new AbortController().signal,
+      sessionDirectory: '/fixture/session', model: 'fixture-model', prompt: 'fixture prompt', signal: new AbortController().signal,
       emit: event => { events.push(event as { kind: string; nativeSessionId?: string }); return Promise.resolve() },
     })
     assert.equal(outcome.exitCode, 0)
@@ -104,7 +129,7 @@ test('dev DSH session listing is paginated and client filters legacy flat respon
     assert.equal(line.offset, 1)
     assert.equal(line.includeSubagent, false)
     socket.end(JSON.stringify({ type: 'sessions', paged: true, total: 2, offset: 1, count: 1, next_offset: null,
-      sessions: [{ session_id: bareSessionId, cwd: '/home/dev/project', original_cwd: '/home/dev/project',
+      sessions: [{ session_id: bareSessionId, cwd: '/srv/fixture-project', original_cwd: '/srv/fixture-project',
         updated_at: 123, running: false, agent_available: true, busy: false, queued_user_messages: 0,
         pending_input: [], blank: false, permission_preset: 'danger-full-access', title: 'Fixture title',
         model: { provider: 'fixture', model: 'fixture' },
@@ -114,7 +139,7 @@ test('dev DSH session listing is paginated and client filters legacy flat respon
     assert.equal(page.total, 2)
     assert.equal(page.next_offset, null)
     assert.deepEqual(page.sessions[0], {
-      session_id: bareSessionId, cwd: '/home/dev/project', original_cwd: '/home/dev/project',
+      session_id: bareSessionId, cwd: '/srv/fixture-project', original_cwd: '/srv/fixture-project',
       workspace_id: undefined, cwd_changed: false, updated_at: 123, running: false, agent_available: true,
       busy: false, queued_user_messages: 0, pending_input: [], blank: false, origin: undefined,
       parent_session_id: undefined, format_status: undefined, permission_preset: 'danger-full-access',
@@ -126,9 +151,9 @@ test('dev DSH session listing is paginated and client filters legacy flat respon
 
   await withServer((_line, socket) => {
     socket.end(JSON.stringify({ type: 'sessions', sessions: [
-      { session_id: bareSessionId, cwd: '/home/dev/project', updated_at: 5, running: false, agent_available: true, blank: false },
-      { session_id: 'session-12345678-abcd-abcd-abcd-000000000002', cwd: '/home/dev/project', updated_at: 4, running: false, agent_available: true, blank: true },
-      { session_id: 'session-12345678-abcd-abcd-abcd-000000000003', cwd: '/home/dev/project', updated_at: 3, running: false, agent_available: true, blank: false, origin: 'subagent' },
+      { session_id: bareSessionId, cwd: '/srv/fixture-project', updated_at: 5, running: false, agent_available: true, blank: false },
+      { session_id: 'session-12345678-abcd-abcd-abcd-000000000002', cwd: '/srv/fixture-project', updated_at: 4, running: false, agent_available: true, blank: true },
+      { session_id: 'session-12345678-abcd-abcd-abcd-000000000003', cwd: '/srv/fixture-project', updated_at: 3, running: false, agent_available: true, blank: false, origin: 'subagent' },
       { session_id: 'session-12345678-abcd-abcd-abcd-000000000004', cwd: '/tmp/test', updated_at: 2, running: false, agent_available: true, blank: false },
     ] }) + '\n')
   }, async socketPath => {
@@ -145,14 +170,14 @@ test('dev DSH bridge binds a native session without changing cwd and supports ex
     assert.equal(line.workspaceId, undefined)
     assert.equal(line.migrateCwd, false)
     socket.end(JSON.stringify({ type: 'session', sessionId: bareSessionId, adopted: true, binding: 'native',
-      cwd: '/home/dev/ops/schoolfree-migration', originalCwd: '/home/dev/ops/schoolfree-migration',
-      model: { provider: 'deepseek-official', model: 'deepseek-chat' },
+      cwd: '/srv/native-project', originalCwd: '/srv/native-project',
+      model: { provider: 'fixture-provider', model: 'fixture-chat' },
       permissions: { preset: 'danger-full-access', sandbox: 'danger-full-access', approval: 'never' } }) + '\n')
   }, async socketPath => {
     const adopted = await adoptDevSession(socketPath, undefined, bareSessionId)
     assert.deepEqual(adopted, { nativeSessionId: bareSessionId, binding: 'native',
-      cwd: '/home/dev/ops/schoolfree-migration', originalCwd: '/home/dev/ops/schoolfree-migration',
-      model: { provider: 'deepseek-official', model: 'deepseek-chat' },
+      cwd: '/srv/native-project', originalCwd: '/srv/native-project',
+      model: { provider: 'fixture-provider', model: 'fixture-chat' },
       permissions: { preset: 'danger-full-access', sandbox: 'danger-full-access', approval: 'never' } })
     await assert.rejects(adoptDevSession(socketPath, undefined, 'not a session id'), /Invalid native DSH session ID/)
   })
@@ -162,12 +187,12 @@ test('dev DSH bridge binds a native session without changing cwd and supports ex
     assert.equal(line.workspaceId, workspaceId)
     assert.equal(line.migrateCwd, true)
     socket.end(JSON.stringify({ type: 'session', sessionId: bareSessionId, adopted: true, binding: 'workspace',
-      cwd: '/fixture/checkout', originalCwd: '/home/dev/ops/schoolfree-migration' }) + '\n')
+      cwd: '/fixture/checkout', originalCwd: '/srv/native-project' }) + '\n')
   }, async socketPath => {
     const adopted = await adoptDevSession(socketPath, workspaceId, bareSessionId, true)
     assert.equal(adopted.binding, 'workspace')
     assert.equal(adopted.cwd, '/fixture/checkout')
-    assert.equal(adopted.originalCwd, '/home/dev/ops/schoolfree-migration')
+    assert.equal(adopted.originalCwd, '/srv/native-project')
   })
 })
 
@@ -177,12 +202,12 @@ test('dev DSH bridge unbinds a native session and optionally restores cwd', asyn
     assert.equal(line.sessionId, bareSessionId)
     assert.equal(line.restoreCwd, true)
     socket.end(JSON.stringify({ type: 'released', sessionId: bareSessionId, restored: true,
-      cwd: '/home/dev/ops/schoolfree-migration', originalCwd: '/home/dev/ops/schoolfree-migration',
+      cwd: '/srv/native-project', originalCwd: '/srv/native-project',
       externalChange: false }) + '\n')
   }, async socketPath => {
     assert.deepEqual(await releaseDevSession(socketPath, bareSessionId, true), {
-      nativeSessionId: bareSessionId, restored: true, cwd: '/home/dev/ops/schoolfree-migration',
-      originalCwd: '/home/dev/ops/schoolfree-migration', externalChange: false,
+      nativeSessionId: bareSessionId, restored: true, cwd: '/srv/native-project',
+      originalCwd: '/srv/native-project', externalChange: false,
     })
   })
 })
@@ -191,14 +216,14 @@ test('dev DSH bridge starts a native-bound session without a workspace value', a
   await withServer((line, socket) => {
     assert.equal(line.type, 'start')
     assert.equal(line.workspaceId, undefined)
-    assert.equal(line.cwd, '/home/dev/ops/schoolfree-migration')
+    assert.equal(line.cwd, '/srv/native-project')
     socket.write(JSON.stringify({ type: 'session', sessionId: bareSessionId, binding: 'native',
-      cwd: '/home/dev/ops/schoolfree-migration' }) + '\n')
+      cwd: '/srv/native-project' }) + '\n')
     socket.end(JSON.stringify({ type: 'result', exitCode: 0, finalReport: 'native cwd ok' }) + '\n')
   }, async socketPath => {
     const adapter = createDevBridgeAgentAdapter(await config(socketPath), {} as WorkspaceManager)!
-    const outcome = await adapter.run({ taskId, principal: 'fixture-client', nativeCwd: '/home/dev/ops/schoolfree-migration',
-      sessionDirectory: '/fixture/session', nativeSessionId: bareSessionId, model: 'gpt-6.2-sol', prompt: 'native cwd',
+    const outcome = await adapter.run({ taskId, principal: 'fixture-client', nativeCwd: '/srv/native-project',
+      sessionDirectory: '/fixture/session', nativeSessionId: bareSessionId, model: 'fixture-model', prompt: 'native cwd',
       signal: new AbortController().signal, emit: () => Promise.resolve() })
     assert.equal(outcome.exitCode, 0)
     assert.equal(outcome.finalReport, 'native cwd ok')
@@ -217,7 +242,7 @@ test('dev DSH bridge preserves provider error code, status and sanitized message
     const events: Array<{ kind: string; code?: string; status?: number; text?: string }> = []
     const outcome = await adapter.run({
       taskId, principal: 'fixture-client', workspace: { id: workspaceId, checkoutDir: '/fixture/checkout' } as any,
-      sessionDirectory: '/fixture/session', model: 'gpt-6.2-sol', prompt: 'fixture prompt', signal: new AbortController().signal,
+      sessionDirectory: '/fixture/session', model: 'fixture-model', prompt: 'fixture prompt', signal: new AbortController().signal,
       emit: event => { events.push(event as { kind: string; code?: string; status?: number; text?: string }); return Promise.resolve() },
     })
     assert.equal(outcome.exitCode, 1)
@@ -239,11 +264,174 @@ test('dev DSH bridge cancellation is explicit and bounded', async () => {
     const adapter = createDevBridgeAgentAdapter(await config(socketPath), {} as WorkspaceManager)!
     const controller = new AbortController()
     const run = adapter.run({ taskId, principal: 'fixture-client', workspace: { id: workspaceId, checkoutDir: '/fixture/checkout' } as any,
-      sessionDirectory: '/fixture/session', model: 'gpt-6.2-sol', prompt: 'fixture prompt', signal: controller.signal, emit: () => Promise.resolve() })
+      sessionDirectory: '/fixture/session', model: 'fixture-model', prompt: 'fixture prompt', signal: controller.signal, emit: () => Promise.resolve() })
     await new Promise(resolve => setTimeout(resolve, 30))
     controller.abort()
     const outcome = await run
     assert.equal(outcome.exitCode, null)
     assert.match(outcome.failure ?? '', /cancelled|closed/i)
+  })
+})
+
+test('dev DSH bridge supports >8 models, live host catalog intersection, presets and native reasoning efforts', async () => {
+  const twelveModels = Array.from({ length: 12 }, (_, index) => `provider-a/model-${index + 1}`)
+  const cfg = await config('/run/rcm-fixture/bridge.sock')
+  cfg.agentDevBridge = {
+    socketPath: '/run/rcm-fixture/bridge.sock',
+    models: twelveModels,
+    defaultModel: twelveModels[0]!,
+    presets: ['standard', 'agy-native', 'agy-dsh-standard', 'agy-optimized-e2'],
+    defaultPreset: 'standard',
+  }
+  const adapter12 = createDevBridgeAgentAdapter(cfg, {} as WorkspaceManager)!
+  assert.equal(adapter12.models.length, 12)
+
+  // Intersect allowlist with host catalog: never auto-opens unlisted models/presets, handles collisions & removed providers.
+  const intersected = intersectDevCatalog({
+    models: ['deepseek-flash', 'antigravity-acp/gemini-4-hydrogen', 'shared-model', 'removed-model'],
+    defaultModel: 'removed-model',
+    presets: ['standard', 'agy-dsh-standard', 'missing-preset'],
+    defaultPreset: 'standard',
+  }, {
+    models: [
+      { id: 'deepseek-flash', canonical: 'deepseek-official/deepseek-flash', provider: 'deepseek-official', model: 'deepseek-flash' },
+      { id: 'antigravity-acp/gemini-4-hydrogen', canonical: 'antigravity-acp/gemini-4-hydrogen', provider: 'antigravity-acp', model: 'gemini-4-hydrogen',
+        reasoning_efforts: ['low', 'high'], default_reasoning_effort: 'high' },
+      { id: 'p1/shared-model', canonical: 'p1/shared-model', provider: 'p1', model: 'shared-model' },
+      { id: 'p2/shared-model', canonical: 'p2/shared-model', provider: 'p2', model: 'shared-model' },
+      { id: 'secret-host-model', canonical: 'secret/secret-host-model', provider: 'secret', model: 'secret-host-model' },
+    ],
+    default_model: 'deepseek-flash',
+    default_canonical: 'deepseek-official/deepseek-flash',
+    presets: [
+      { id: 'standard', name: 'Standard', is_default: true },
+      { id: 'agy-dsh-standard', name: 'AGY DSH Standard', is_default: false },
+      { id: 'unlisted-host-preset', name: 'Unlisted', is_default: false },
+    ],
+    default_preset: null,
+    host_default_preset: 'standard',
+  })
+  assert.deepEqual(intersected.models, ['deepseek-flash', 'antigravity-acp/gemini-4-hydrogen'])
+  assert.equal(intersected.defaultModel, null, 'missing default model must not silently fall back to another model')
+  assert.deepEqual(intersected.presets, ['standard', 'agy-dsh-standard'])
+  assert.equal(intersected.defaultPreset, 'standard')
+
+  let liveIncludesGemini = true
+  const startPayloads: Record<string, unknown>[] = []
+  await withServer((line, socket) => {
+    if (line.type === 'catalog') {
+      socket.end(JSON.stringify({
+        type: 'catalog',
+        models: [
+          { id: 'deepseek-flash', canonical: 'deepseek-official/deepseek-flash', provider: 'deepseek-official', model: 'deepseek-flash' },
+          ...(liveIncludesGemini ? [{
+            id: 'gemini-4-hydrogen', canonical: 'antigravity-acp/gemini-4-hydrogen', provider: 'antigravity-acp', model: 'gemini-4-hydrogen',
+            reasoning_efforts: ['low', 'high'], default_reasoning_effort: 'high',
+          }] : []),
+          { id: 'unlisted-host-model', canonical: 'extra/unlisted-host-model', provider: 'extra', model: 'unlisted-host-model' },
+        ],
+        default_model: 'deepseek-flash',
+        default_canonical: 'deepseek-official/deepseek-flash',
+        presets: [
+          { id: 'standard', name: 'Standard', is_default: true },
+          { id: 'agy-native', name: 'AGY Native', is_default: false },
+          { id: 'agy-dsh-standard', name: 'AGY DSH Standard', is_default: false },
+          { id: 'agy-optimized-e2', name: 'AGY Optimized E2', is_default: false },
+          { id: 'unlisted-preset', name: 'Unlisted', is_default: false },
+        ],
+        default_preset: null,
+        host_default_preset: 'standard',
+      }) + '\n')
+      return
+    }
+    startPayloads.push(line)
+    socket.write(JSON.stringify({ type: 'session', sessionId, agentPreset: line.agentPreset }) + '\n')
+    socket.end(JSON.stringify({ type: 'result', exitCode: 0, finalReport: 'ok' }) + '\n')
+  }, async socketPath => {
+    const liveCfg = await config(socketPath)
+    liveCfg.agentDevBridge = {
+      socketPath,
+      models: ['deepseek-flash', 'antigravity-acp/gemini-4-hydrogen'],
+      defaultModel: 'antigravity-acp/gemini-4-hydrogen',
+      presets: ['standard', 'agy-native', 'agy-dsh-standard', 'agy-optimized-e2'],
+    }
+    const adapter = createDevBridgeAgentAdapter(liveCfg, {} as WorkspaceManager)!
+    const catalogRes = await queryDevCatalog(socketPath)
+    assert.equal(catalogRes.supported, true)
+    const caps = await adapter.liveCapabilities!()
+    assert.equal(caps.liveCatalog, true)
+    assert.deepEqual(caps.models, ['deepseek-flash', 'antigravity-acp/gemini-4-hydrogen'])
+    assert.equal(caps.defaultModel, 'antigravity-acp/gemini-4-hydrogen')
+    assert.deepEqual(caps.presets, ['standard', 'agy-native', 'agy-dsh-standard', 'agy-optimized-e2'])
+
+    const resolved = await adapter.resolveNewSession!({
+      model: 'antigravity-acp/gemini-4-hydrogen',
+      agentPreset: 'agy-dsh-standard',
+      reasoningEffort: 'high',
+    })
+    assert.deepEqual(resolved, {
+      model: 'antigravity-acp/gemini-4-hydrogen',
+      agentPreset: 'agy-dsh-standard',
+      reasoningEffort: 'high',
+    })
+    await assert.rejects(adapter.resolveNewSession!({ model: 'antigravity-acp/gemini-4-hydrogen', reasoningEffort: 'xhigh' }), /reasoning_effort/)
+    await assert.rejects(adapter.resolveNewSession!({ model: 'deepseek-flash', reasoningEffort: 'low' }), /does not support reasoning_effort/)
+    await assert.rejects(adapter.resolveNewSession!({ model: 'unlisted-host-model' }), /model is unavailable/i)
+    await assert.rejects(adapter.resolveNewSession!({ model: 'deepseek-flash', agentPreset: 'unlisted-preset' }), /preset is unavailable/i)
+
+    // Dynamic update: default provider disappears -> no silent fallback.
+    liveIncludesGemini = false
+    const updatedCaps = await adapter.liveCapabilities!()
+    assert.deepEqual(updatedCaps.models, ['deepseek-flash'])
+    assert.equal(updatedCaps.defaultModel, null)
+    await assert.rejects(adapter.resolveNewSession!({}), /default DSH model is currently unavailable/)
+    liveIncludesGemini = true
+
+    const outcome = await adapter.run({
+      taskId, principal: 'fixture-client', workspace: { id: workspaceId, checkoutDir: '/fixture/checkout' } as any,
+      sessionDirectory: '/fixture/session', model: 'antigravity-acp/gemini-4-hydrogen',
+      agentPreset: 'agy-dsh-standard', reasoningEffort: 'high',
+      prompt: 'new session with preset and effort', signal: new AbortController().signal,
+      emit: () => Promise.resolve(),
+    })
+    assert.equal(outcome.exitCode, 0)
+    assert.equal(startPayloads[0]?.agentPreset, 'agy-dsh-standard')
+    assert.equal(startPayloads[0]?.reasoningEffort, 'high')
+
+    // Continuing an existing session keeps historical model label and rejects preset/effort overrides.
+    await assert.rejects(adapter.run({
+      taskId, principal: 'fixture-client', nativeCwd: '/srv/native',
+      sessionDirectory: '/fixture/session', nativeSessionId: sessionId,
+      model: 'historical-model-label', agentPreset: 'agy-native',
+      prompt: 'bad resume override', signal: new AbortController().signal,
+      emit: () => Promise.resolve(),
+    }), /Cannot change agent_preset or reasoning_effort/)
+    const resumed = await adapter.run({
+      taskId, principal: 'fixture-client', nativeCwd: '/srv/native',
+      sessionDirectory: '/fixture/session', nativeSessionId: sessionId,
+      model: 'historical-model-label', prompt: 'continue existing session',
+      signal: new AbortController().signal, emit: () => Promise.resolve(),
+    })
+    assert.equal(resumed.exitCode, 0)
+    assert.equal(startPayloads[1]?.agentPreset, undefined)
+    assert.equal(startPayloads[1]?.reasoningEffort, undefined)
+  })
+})
+
+test('dev DSH bridge degrades cleanly when connected to an older bridge without catalog RPC', async () => {
+  await withServer((line, socket) => {
+    if (line.type === 'catalog') {
+      socket.end(JSON.stringify({ type: 'error', code: 'INVALID_REQUEST', error: 'Invalid RCM bridge request.' }) + '\n')
+      return
+    }
+    socket.end(JSON.stringify({ type: 'error', code: 'UNEXPECTED', error: 'unexpected' }) + '\n')
+  }, async socketPath => {
+    const adapter = createDevBridgeAgentAdapter(await config(socketPath), {} as WorkspaceManager)!
+    const caps = await adapter.liveCapabilities!()
+    assert.equal(caps.liveCatalog, false)
+    assert.deepEqual(caps.models, ['fixture-model'])
+    assert.deepEqual(await adapter.resolveNewSession!({}), { model: 'fixture-model' })
+    await assert.rejects(adapter.resolveNewSession!({ agentPreset: 'standard' }), /does not support agent_preset/)
+    await assert.rejects(adapter.resolveNewSession!({ reasoningEffort: 'high' }), /does not support agent_preset or reasoning_effort/)
   })
 })

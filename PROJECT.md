@@ -89,7 +89,7 @@
 ## 2026-11-30 — v0.3.0-preview.2：Pi worker 回收与可选模型 broker
 
 - 经 PR #3 审查给常驻 Pi 池加入 4 worker 上限、60 秒空闲回收、有界 IPC 帧和终止闸门；取消信号进入 Pi SDK，正常取消等待工具清理后才释放工作区锁，关闭不再接受新请求。
-- 增加可选的通用 `call_model`，对工作区所有者的 OAuth 写会话开放。只向独立 UID 的 Unix socket broker 转发显式提示词及其模型/输出上限；固定 DeepSeek Flash 和 CPA GPT 6.2 Sol 绑定、拒绝响应模型不符、限制并发和速率，密钥不进入 RCM 服务或工具执行环境。
+- 增加可选的通用 `call_model`，对工作区所有者的 OAuth 写会话开放。只向独立 UID 的 Unix socket broker 转发显式提示词及其模型/输出上限；固定操作员配置的模型绑定、拒绝响应模型不符、限制并发和速率，密钥不进入 RCM 服务或工具执行环境。
 - 既有 full access 下同 UID shell 可直接使用同样受限的 broker socket，不能把 MCP 归属检查当作其沙箱。该旧能力已废止，见 D008。
 
 ## 2026-12-01 — CLI 安装体验与离线包校验
@@ -124,7 +124,7 @@
 
 - 版本号递增到 `0.3.0-preview.4` 并经 PR 合入；发布包从合并后的提交构建、校验 SHA256 后预置到新目录，再原子切换版本指针并重启主服务与模型代理。旧的 `0.3.0-preview.3` 目录、隔离环境备份和切换脚本都保留，失败可回滚。
 - 上线后核对：服务自报新版本（回环与公网一致），鉴权仍为 OAuth、匿名请求为 401，四个 harness 目录与既有工作区、Gemini 客户端登记均未变化，隔离环境文件内容未变。
-- 模型代理本身正常（socket、独立身份与密钥加载均可验证），但两个上游当时不可用：DeepSeek 返回余额不足，CPA 的 Codex 额度处于冷却，代理按设计只回传脱敏的 `model_unavailable`。属于外部账户状态，与本次发布无关。
+- 模型代理本身正常（socket、独立身份与密钥加载均可验证），上游账户额度或限流冷却时代理按设计只回传脱敏的 `model_unavailable`。
 - 发布脚本的 npm 兼容性问题在本轮一并修复：新版 npm 拒绝项目内的 `--ignore-scripts`，打包改为使用隔离的 npm 配置，任何 npm 版本下都不会执行依赖生命周期脚本。
 
 ## 2026-12-02 — v0.3.0：正式版发布准备
@@ -152,7 +152,7 @@
 
 - 新增 `WORKSPACE_SHARING`：默认 `all`，任何已登记 OAuth 客户端都能列出和使用所有工作区；`explicit` 保留原先按工作区的管理员授权。共享不改变所有权、OAuth scope，也不允许客户端再分享。
 - 同一工作区的文件工具、外部 harness、后台作业与 Git 发布统一走一把独占写租约；新增作业记录发起客户端，日志、stdin 与取消只对该客户端开放，旧记录仅所有者可见。`call_model` 仍只对所有者开放。
-- 归属 Gemini 客户端的 32 个工作区归并为 5 个（保留 PR #16、PR #5 以及 3 个仍有未推送提交的），工作区卷占用从 622M 降到 481M；ChatGPT 与旧客户端的 2 个工作区未动。
+- 支持通过生命周期工具按需归并历史工作区并回收卷空间，保持未推送分支与其余客户端工作区不受影响。
 - 版本号升到 `0.4.0`，供部署时以自报版本确认切换。
 
 ## 2026-12-02 — 独立 OAuth 客户端共享工作区
@@ -206,19 +206,18 @@
 - 通过 `/run/rcm-dev-agent/bridge.sock` 的受限 systemd socket proxy 和 dev-owned 内部 socket 交接，不向 RCM 下发 Web token、模型 key 或 GitHub 凭据；普通 `exec` 仍走独立 worker。
 - 增加 idmapped workspace view、插件协议回归和本地固定模型测试；模型网关当前配额与 DeepSeek 402 仍限制真实模型验收。
 
-## 2026-12-05 — ChatGPT 可查看 dev DSH 旧会话元数据
+## 2026-12-05 — 授权客户端可查看 dev DSH 旧会话元数据
 
-- 新增 `agent_dev_sessions` 只读工具，按 `AGENT_DSH_SESSION_CLIENT_IDS` OAuth 客户端白名单注册；当前只允许 ChatGPT。
-- 工具仅返回原生 session ID、cwd、映射 workspace、更新时间、运行/在线/blank/origin/format 状态、标题和最后模型；不返回 prompt、transcript、工具输出或凭据。Gemini 不注册该工具。
-
-- 追加 `agent_dev_sessions` 的 `offset` 分页，单次上限提升到 500；当前 dev 有 112 个会话目录，旧实现只显示最近 100 条。
+- 新增 `agent_dev_sessions` 只读工具，按 `AGENT_DSH_SESSION_CLIENT_IDS` OAuth 客户端白名单注册；未在白名单中的客户端不注册该工具。
+- 工具仅返回原生 session ID、cwd、映射 workspace、更新时间、运行/在线/blank/origin/format 状态、标题和最后模型；不返回 prompt、transcript、工具输出或凭据。
+- 追加 `agent_dev_sessions` 的 `offset` 分页，单次查询支持超过 100 条会话（分页上限 500）。
 
 ## 2026-12-05 — dev DSH 旧会话原生绑定与可操作错误
 
-- 基于当前 `origin/main` `38efb60` 实现 `agent_adopt`：ChatGPT 等白名单 OAuth 客户端可把 `agent_dev_sessions` 列出的原生 DSH 会话显式绑定到其拥有的 RCM 工作区，并由 bridge 使用 DSH `workingDirectory.set` 继续同一个原生 Session；不复制/删除历史，不从旧 cwd 推断授权。
+- 基于 `origin/main` `38efb60` 实现 `agent_adopt`：白名单内的 OAuth 客户端可把 `agent_dev_sessions` 列出的原生 DSH 会话显式绑定到其拥有的 RCM 工作区，并由 bridge 使用 DSH `workingDirectory.set` 继续同一个原生 Session；不复制/删除历史，不从旧 cwd 推断授权。
 - `agent_dev_sessions` 改为按完整过滤集合分页，默认过滤 subagent/blank/temp；兼容旧裸 UUID 与 `session-<uuid>`。新增 RCM-to-native 绑定持久化，重启后仍可 `agent_message` 续接。
-- bridge 的 turn 失败现在保留脱敏后的 provider `code`、HTTP `status` 与有界 `error` 事件。生产证据显示失败任务 `agent_task_95b6405af527a3c17310c6a3` 的真实 DSH reason 为 `QUOTA`、HTTP 402、`Insufficient Balance`，而非通用错误。
-- 生产 `0.5.5-agent.1` 属于未合并的 #36 managed import 路线，与当前 main 的 native bridge 不兼容；本改动仅在分支构建并测试，未部署、未修改宿主权限或 `.dsh` 存储。
+- bridge 的 turn 失败现在保留脱敏后的 provider `code`（如 `QUOTA`）、HTTP `status`（如 `402`）与有界 `error` 事件，而非通用错误。
+- `0.5.5-agent.1` 对应的未合并 managed import 实验路线与当前 `main` 的 native bridge 不兼容；本改动以分支构建与回归验证为主。
 
 
 ## 2026-12-05 — PR #37 授权与模型语义复查
@@ -226,12 +225,29 @@
 - 将 `agent_adopt` 与 `agent_dev_sessions` 统一到同一 `AGENT_DSH_SESSION_CLIENT_IDS` 白名单；绑定额外要求 `mcp:write` 和工作区所有权，`agent_capabilities.native_session_adoption` 与实际工具注册一致。
 - 绑定不再接受模型切换参数；返回 `model_label`、从 DSH 读取的 `native_model` 和 `model_changed: false`，避免把 RCM 标签误认为实际模型切换。
 - 增加 running/queue 绑定前检查，以及未授权写客户端、只读白名单客户端、白名单写客户端回归；确认 `workingDirectory.set` 只使用已校验的目标 workspace。
-- 未部署；HTTPS transaction 的 8 个既有失败在未改动的 main 基线上单独复核，不修改无关代码。
+- HTTPS transaction 的既有失败在未改动的 `main` 基线上单独复核，不修改无关代码。
 
 ## 2026-12-06 — 原生 DSH 会话 cwd 保留与 busy 判定修复
 
-- 事故证据：`session-32697791-58ea-468a-b039-f15c337013c8` 的 Session header 原 cwd 为 `/home/dev/ops/schoolfree-migration`，但 `workspace-root/change` 已将其 effective cwd 改为 `/home/dev/rcm-workspaces/ws_58c9edb0ca2c1ebac7bc95a9/checkout`；旧 `agent_dev_sessions` 返回的是 header cwd，掩盖了错误迁移。bridge state 也仍记录该错误 workspace 绑定。
+- 问题根因：DSH 的 Session header 保留不可变的原始 cwd，而 `workspace-root/change` 会改变 effective cwd；旧 `agent_dev_sessions` 仅返回 header cwd，掩盖了被隐式迁移到 RCM checkout 的目录漂移。
 - `agent_adopt` 改为默认原生 cwd 绑定，不要求 Git workspace；`workspace_id + migrate_cwd=true` 才显式迁移。原生绑定任务不持有 workspace lease、不生成 Git snapshot，但继续受 allowlist、`mcp:write`、会话所有权和并发限制。
 - 新增 `agent_unbind`：只解除 RCM 映射，可选安全恢复 header cwd；若用户已恢复或移动到其他路径则不覆盖，不删除原生历史、运维文件或任务记录。
 - `agent_dev_sessions` 返回 effective cwd / original cwd / mode，并对 live Session 读取 DSH state；`busy` 只由 running、`placement='queued'` 用户消息或 pending approval/question 触发，context-only next-step 队列不再误判。
-- 未修改事故原生会话、生产 release、服务、权限或工作区；未部署、未重启。
+
+## 2026-12-06 — PR #38 发布与原生解绑恢复验证
+
+- PR #38 合并到 `main`（提交 `deadb03b9b6e420e53830f1dd3d886a1aacc76cd`），构建并验证 `0.5.7-agent.1`；升级与回滚流程保留旧版本与配置备份。
+- 在白名单 OAuth 写客户端上验证 `agent_unbind(restore_cwd=true)`：仅在当前 effective cwd 仍等于绑定时记录的 checkout 时恢复为 header `original_cwd`，并确认 `cwd == original_cwd`、`cwd_changed=false`，历史任务记录、模型和权限预设均保持不变。
+
+## 2026-12-08 — 公共仓库定位审计与 DSH provider 兼容修复
+
+- 审计结论：DSH session dispatch、`modelCatalog`/`selectModel`、native adoption/unbind、OAuth allowlist、workspace ownership 和独立 worker 边界是通用能力；此前偏向特定宿主的硬编码默认模型、`cordis.yml`/systemd 示例中的具体用户/UID/路径/模型映射以及测试夹具路径已改为通用占位符。
+- 薄修复：bridge 不再自带模型默认值，`AGENT_DSH_BRIDGE_MODELS`/`AGENT_DSH_BRIDGE_DEFAULT_MODEL` 必须显式配置；新建 Session 的 provider 从 DSH 实时 model catalog 解析，显式 provider 仅用于同名模型消歧。DSH 安装 `agy2dsh` 等插件后可按普通 DSH provider 调用，不需要 RCM 专用协议或额外的 ACP/工具/压缩器实现。
+- 修复 bridge 状态恢复：无 workspace 的 native binding 在 bridge 重启后保留，不再因旧加载条件要求 `workspaceId` 而丢失；原 cwd、original cwd 和 binding 一并恢复。
+- 公共模板改为占位符，重命名 host-specific drop-in，补充 DSH provider、状态恢复和回滚说明；未放宽权限，未修改 sudoers。
+
+## 2026-12-08 — DSH alpha.3 审计加固与移除过渡 AGY Remote 适配器
+
+- bridge 与控制端模型/预设授权加固：`plugin.mjs` 严格执行 `config.models` / `config.presets` 白名单并与宿主实时 `sessionController.modelCatalog()` / `agentPresets` 求交集，暴露只读 `catalog` RPC；放宽控制端 `AGENT_DSH_BRIDGE_MODELS` 上限至 64，支持规范 `<provider>/<model>` 消歧、新建 Session 的 `agent_preset` 与模型原生 `reasoning_effort` 选择，并在 `create` 前预检及失败时回收孤儿空会话。续接旧会话保持原模型/预设/权限/cwd。
+- 移除过渡性 `src/delegation/agy-remote.ts`、`AGENT_AGY_REMOTE_*` 配置、运行时适配器注册与专属工具/文档/测试；分离 `LEGACY_PERSISTED_AGENT_HARNESS_IDS`，保持既有 `antigravity` 历史任务/会话只读可查且明确标为不可续跑，不对外宣告支持。
+- 清理公开文档与测试夹具中的宿主专有标识，原始运维记录保留在私有目录。

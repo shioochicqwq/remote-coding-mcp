@@ -221,6 +221,17 @@ test('Phase 1-3: Persistence across restart, allowlist, path/symlink jail, Paret
     ws2Id = ws2.id
     assert.notEqual(ws1.checkoutDir, ws2.checkoutDir)
 
+    // Storage reads need neither Git nor a job. An impossible declared build must not start.
+    const report = await mcpCall(srv1.baseUrl, 'tools/call', {name:'workspace_status',
+      arguments:{workspace_id:ws1Id,storage:'breakdown'}})
+    const disk = JSON.parse(report.body.result.content[0].text)
+    assert.deepEqual(disk.volumes.map((v: {role:string}) => v.role), ['workspace','control','host'])
+    assert.ok(disk.usage.top.some((e: {name:string}) => e.name === '.git'))
+    const refused = await mcpCall(srv1.baseUrl, 'tools/call', {name:'exec', arguments:{workspace_id:ws1Id,
+      command:'echo should-not-run', expected_disk_bytes: Number.MAX_SAFE_INTEGER}})
+    assert.match(refused.body.result.content[0].text,/Disk preflight refused/)
+    assert.equal((await srv1.store.listJobs(ws1Id)).length,0)
+
     // Path traversal & symlink escape blocked
     const outsideFile = path.join(tmp, 'host-secret.txt')
     await fs.writeFile(outsideFile, 'HOST_SECRET', 'utf8')

@@ -9,7 +9,15 @@ export interface AgentDevBridgeConfig {
   socketPath: string
   models: string[]
   defaultModel: string
+  presets?: string[]
+  defaultPreset?: string
 }
+
+export const MAX_DEV_BRIDGE_MODELS = 64
+export const MAX_DEV_BRIDGE_PRESETS = 32
+const MODEL_ID = /^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,95}$/
+const PRESET_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
+const REASONING_EFFORT_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/
 
 const MAX_LINE = 1024 * 1024
 const CANCELLED = 'The delegated turn was cancelled.'
@@ -93,8 +101,9 @@ export interface DevHarnessSessionInfo {
   parent_session_id?: string
   format_status?: 'current' | 'migration-required'
   permission_preset?: string
+  agent_preset?: string
   title?: string
-  model?: { provider: string; model: string }
+  model?: { provider: string; model: string; reasoning_effort?: string }
 }
 
 export interface DevSessionListOptions {
@@ -158,9 +167,15 @@ function parseDevSession(raw: unknown): DevHarnessSessionInfo | undefined {
     parent_session_id: typeof item.parent_session_id === 'string' ? clean(item.parent_session_id, 128) : undefined,
     format_status: item.format_status === 'migration-required' ? 'migration-required' : item.format_status === 'current' ? 'current' : undefined,
     permission_preset: typeof item.permission_preset === 'string' ? clean(item.permission_preset, 80) : undefined,
+    ...(typeof item.agent_preset === 'string' && PRESET_ID.test(item.agent_preset) ? { agent_preset: clean(item.agent_preset, 64) } : {}),
     title: typeof item.title === 'string' ? clean(item.title, 240) : undefined,
     model: model && typeof model.provider === 'string' && typeof model.model === 'string'
-      ? { provider: clean(model.provider, 80), model: clean(model.model, 120) } : undefined,
+      ? {
+        provider: clean(model.provider, 80),
+        model: clean(model.model, 120),
+        ...(typeof model.reasoning_effort === 'string' && REASONING_EFFORT_ID.test(model.reasoning_effort)
+          ? { reasoning_effort: clean(model.reasoning_effort, 32) } : {}),
+      } : undefined,
   }
 }
 
@@ -220,8 +235,203 @@ export interface DevAdoptedSession {
   binding: 'workspace' | 'native'
   cwd: string
   originalCwd: string
-  model?: { provider: string; model: string }
+  model?: { provider: string; model: string; reasoningEffort?: string }
   permissions?: { preset?: string; sandbox?: string; approval?: string }
+  agentPreset?: string
+}
+
+export interface DevBridgeCatalogModel {
+  id: string
+  canonical: string
+  provider: string
+  model: string
+  name?: string
+  reasoning_efforts?: string[]
+  default_reasoning_effort?: string
+}
+
+export interface DevBridgeCatalogPreset {
+  id: string
+  name?: string
+  description?: string
+  is_default?: boolean
+}
+
+export interface DevBridgeCatalog {
+  models: DevBridgeCatalogModel[]
+  default_model: string | null
+  default_canonical: string | null
+  presets: DevBridgeCatalogPreset[]
+  default_preset: string | null
+  host_default_preset: string | null
+}
+
+export type DevCatalogQueryResult =
+  | { supported: true; catalog: DevBridgeCatalog }
+  | { supported: false }
+
+function parseCatalogModel(raw: unknown): DevBridgeCatalogModel | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const item = raw as Record<string, unknown>
+  if (typeof item.id !== 'string' || !MODEL_ID.test(item.id) ||
+      typeof item.provider !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(item.provider) ||
+      typeof item.model !== 'string' || !MODEL_ID.test(item.model)) {
+    return undefined
+  }
+  const canonical = typeof item.canonical === 'string' && MODEL_ID.test(item.canonical)
+    ? item.canonical : `${item.provider}/${item.model}`
+  const efforts = Array.isArray(item.reasoning_efforts)
+    ? [...new Set(item.reasoning_efforts.filter((value): value is string => typeof value === 'string' && REASONING_EFFORT_ID.test(value)))]
+    : []
+  const defaultEffort = typeof item.default_reasoning_effort === 'string' && efforts.includes(item.default_reasoning_effort)
+    ? item.default_reasoning_effort : undefined
+  return {
+    id: item.id,
+    canonical,
+    provider: item.provider,
+    model: item.model,
+    ...(typeof item.name === 'string' && item.name ? { name: clean(item.name, 120) } : {}),
+    ...(efforts.length > 0 ? { reasoning_efforts: efforts, ...(defaultEffort === undefined ? {} : { default_reasoning_effort: defaultEffort }) } : {}),
+  }
+}
+
+function parseCatalogPreset(raw: unknown): DevBridgeCatalogPreset | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const item = raw as Record<string, unknown>
+  if (typeof item.id !== 'string' || !PRESET_ID.test(item.id)) return undefined
+  return {
+    id: item.id,
+    ...(typeof item.name === 'string' && item.name ? { name: clean(item.name, 120) } : {}),
+    ...(typeof item.description === 'string' && item.description ? { description: clean(item.description, 240) } : {}),
+    ...(typeof item.is_default === 'boolean' ? { is_default: item.is_default } : {}),
+  }
+}
+
+/** Query the live allowlisted model & preset catalog exposed by the dev DSH bridge. */
+export async function queryDevCatalog(socketPath: string, timeoutMs = 5000): Promise<DevCatalogQueryResult> {
+  return new Promise((resolve, reject) => {
+    const socket = createConnection(socketPath)
+    let pending = Buffer.alloc(0)
+    let settled = false
+    const finish = (error?: Error, result?: DevCatalogQueryResult) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      socket.destroy()
+      if (error) reject(error)
+      else resolve(result!)
+    }
+    const timer = setTimeout(() => finish(new Error('The dev DSH catalog lookup timed out.')), timeoutMs)
+    socket.on('error', () => finish(new Error('The dev DSH bridge is unavailable.')))
+    socket.on('close', () => { if (!settled) finish(new Error('The dev DSH bridge closed before returning its catalog.')) })
+    socket.on('connect', () => { send(socket, { type: 'catalog' }) })
+    socket.on('data', chunk => {
+      if (settled) return
+      pending = Buffer.concat([pending, chunk as Buffer])
+      if (pending.length > MAX_LINE) return finish(new Error('The dev DSH catalog exceeded its limit.'))
+      const newline = pending.indexOf(10)
+      if (newline < 0) return
+      let message: Record<string, unknown>
+      try { message = JSON.parse(pending.subarray(0, newline).toString('utf8')) } catch {
+        return finish(new Error('The dev DSH catalog returned invalid data.'))
+      }
+      if (message.type === 'error') {
+        // Older bridge plugins do not implement the `catalog` RPC and reply INVALID_REQUEST.
+        if (message.code === 'INVALID_REQUEST') return finish(undefined, { supported: false })
+        return finish(bridgeError(message, 'The dev DSH catalog is unavailable.'))
+      }
+      if (message.type !== 'catalog' || !Array.isArray(message.models)) {
+        return finish(new Error('The dev DSH catalog returned invalid data.'))
+      }
+      const models = message.models.slice(0, MAX_DEV_BRIDGE_MODELS * 2)
+        .map(parseCatalogModel)
+        .filter((item): item is DevBridgeCatalogModel => item !== undefined)
+      const presets = Array.isArray(message.presets)
+        ? message.presets.slice(0, MAX_DEV_BRIDGE_PRESETS * 2)
+          .map(parseCatalogPreset)
+          .filter((item): item is DevBridgeCatalogPreset => item !== undefined)
+        : []
+      finish(undefined, {
+        supported: true,
+        catalog: {
+          models,
+          default_model: typeof message.default_model === 'string' && MODEL_ID.test(message.default_model) ? message.default_model : null,
+          default_canonical: typeof message.default_canonical === 'string' && MODEL_ID.test(message.default_canonical) ? message.default_canonical : null,
+          presets,
+          default_preset: typeof message.default_preset === 'string' && PRESET_ID.test(message.default_preset) ? message.default_preset : null,
+          host_default_preset: typeof message.host_default_preset === 'string' && PRESET_ID.test(message.host_default_preset) ? message.host_default_preset : null,
+        },
+      })
+    })
+  })
+}
+
+export interface IntersectedDevCatalog {
+  models: string[]
+  defaultModel: string | null
+  modelDetails: DevBridgeCatalogModel[]
+  presets: string[]
+  defaultPreset?: string | null
+  presetDetails: DevBridgeCatalogPreset[]
+}
+
+/**
+ * Intersect the RCM-side explicit model/preset allowlist with the live host
+ * bridge catalog. Never expands authorization beyond RCM's configured allowlist,
+ * resolves canonical provider/model identity, and never silently falls back to
+ * a different default model when the configured default is unavailable.
+ */
+export function intersectDevCatalog(bridge: Pick<AgentDevBridgeConfig, 'models' | 'defaultModel' | 'presets' | 'defaultPreset'>,
+  host: DevBridgeCatalog): IntersectedDevCatalog {
+  const allowedModels = [...new Set(bridge.models)]
+  const modelDetails: DevBridgeCatalogModel[] = []
+  const seenCanonical = new Set<string>()
+  const idLookup = new Map<string, DevBridgeCatalogModel[]>()
+  for (const item of host.models) {
+    const list = idLookup.get(item.id) ?? []
+    list.push(item)
+    idLookup.set(item.id, list)
+  }
+  const bareModelLookup = new Map<string, DevBridgeCatalogModel[]>()
+  for (const item of host.models) {
+    const list = bareModelLookup.get(item.model) ?? []
+    list.push(item)
+    bareModelLookup.set(item.model, list)
+  }
+  for (const allowed of allowedModels) {
+    const byCanonical = host.models.find(item => item.canonical === allowed)
+    let matched = byCanonical
+    if (!matched) {
+      const byId = idLookup.get(allowed) ?? []
+      if (byId.length === 1) matched = byId[0]
+      else if (byId.length === 0) {
+        const byModel = bareModelLookup.get(allowed) ?? []
+        if (byModel.length === 1) matched = byModel[0]
+      }
+    }
+    if (!matched || seenCanonical.has(matched.canonical)) continue
+    seenCanonical.add(matched.canonical)
+    modelDetails.push({ ...matched, id: allowed })
+  }
+  const defaultEntry = modelDetails.find(item => item.id === bridge.defaultModel || item.canonical === bridge.defaultModel)
+  const allowedPresets = [...new Set(bridge.presets ?? [])]
+  const hostPresets = new Map(host.presets.map(preset => [preset.id, preset]))
+  const presetDetails: DevBridgeCatalogPreset[] = []
+  for (const id of allowedPresets) {
+    const found = hostPresets.get(id)
+    if (found) presetDetails.push(found)
+  }
+  const defaultPreset = bridge.defaultPreset
+    ? (presetDetails.some(preset => preset.id === bridge.defaultPreset) ? bridge.defaultPreset : null)
+    : undefined
+  return {
+    models: modelDetails.map(item => item.id),
+    defaultModel: defaultEntry?.id ?? null,
+    modelDetails,
+    presets: presetDetails.map(item => item.id),
+    defaultPreset,
+    presetDetails,
+  }
 }
 
 /** Bind an existing native DSH session; workspace migration is opt-in. */
@@ -270,7 +480,12 @@ export async function adoptDevSession(socketPath: string, workspaceId: string | 
           if (!cwd) return finish(new Error('The dev DSH bridge did not report the native working directory.'))
           const rawModel = message.model && typeof message.model === 'object' ? message.model as Record<string, unknown> : undefined
           const model = rawModel && typeof rawModel.provider === 'string' && typeof rawModel.model === 'string'
-            ? { provider: clean(rawModel.provider, 80), model: clean(rawModel.model, 120) } : undefined
+            ? {
+              provider: clean(rawModel.provider, 80),
+              model: clean(rawModel.model, 120),
+              ...(typeof rawModel.reasoningEffort === 'string' && REASONING_EFFORT_ID.test(rawModel.reasoningEffort)
+                ? { reasoningEffort: clean(rawModel.reasoningEffort, 32) } : {}),
+            } : undefined
           const rawPermissions = message.permissions && typeof message.permissions === 'object'
             ? message.permissions as Record<string, unknown> : undefined
           const permissions = rawPermissions ? {
@@ -278,8 +493,11 @@ export async function adoptDevSession(socketPath: string, workspaceId: string | 
             ...(typeof rawPermissions.sandbox === 'string' ? { sandbox: clean(rawPermissions.sandbox, 80) } : {}),
             ...(typeof rawPermissions.approval === 'string' ? { approval: clean(rawPermissions.approval, 80) } : {}),
           } : undefined
+          const agentPreset = typeof message.agentPreset === 'string' && PRESET_ID.test(message.agentPreset)
+            ? clean(message.agentPreset, 64) : undefined
           return finish(undefined, { nativeSessionId: message.sessionId, binding, cwd, originalCwd, model,
-            ...(permissions === undefined ? {} : { permissions }) })
+            ...(permissions === undefined ? {} : { permissions }),
+            ...(agentPreset === undefined ? {} : { agentPreset }) })
         }
         if (message.type === 'error') return finish(bridgeError(message, 'The dev DSH bridge rejected the session binding.'))
       }
@@ -347,21 +565,127 @@ export function createDevBridgeAgentAdapter(config: ServerConfig, workspaces: Wo
       !config.oauthClientRegistry || !config.workerIdentity) {
     throw new Error('The dev DSH bridge requires non-root isolated Linux Full Access with a separate ordinary worker and manual OAuth.')
   }
-  if (bridge.models.length === 0 || bridge.models.length > 8 || bridge.models.some(model => !/^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,95}$/.test(model))) {
-    throw new Error('Provide one to eight approved dev DSH model IDs.')
+  if (bridge.models.length === 0 || bridge.models.length > MAX_DEV_BRIDGE_MODELS || bridge.models.some(model => !MODEL_ID.test(model))) {
+    throw new Error(`Provide one to ${MAX_DEV_BRIDGE_MODELS} approved dev DSH model IDs.`)
   }
   const models = [...new Set(bridge.models)]
   if (!models.includes(bridge.defaultModel)) throw new Error('The dev DSH default model must be in the approved model list.')
+  const presets = [...new Set(bridge.presets ?? [])]
+  if (presets.length > MAX_DEV_BRIDGE_PRESETS || presets.some(preset => !PRESET_ID.test(preset))) {
+    throw new Error(`Provide up to ${MAX_DEV_BRIDGE_PRESETS} valid dev DSH agent preset IDs.`)
+  }
+  const defaultPreset = bridge.defaultPreset?.trim() || undefined
+  if (defaultPreset && !presets.includes(defaultPreset)) {
+    throw new Error('The dev DSH default agent preset must be in the approved preset list.')
+  }
   if (!path.isAbsolute(bridge.socketPath) || path.normalize(bridge.socketPath) !== bridge.socketPath) {
     throw new Error('The dev DSH bridge socket must be a normalized absolute path.')
   }
+  const normalizedBridge: AgentDevBridgeConfig = {
+    socketPath: bridge.socketPath,
+    models,
+    defaultModel: bridge.defaultModel,
+    ...(presets.length > 0 ? { presets } : {}),
+    ...(defaultPreset ? { defaultPreset } : {}),
+  }
   return {
     id: 'dsh', isolation: 'existing_dev_harness', models, defaultModel: bridge.defaultModel,
+    ...(presets.length > 0 ? { presets, ...(defaultPreset ? { defaultPreset } : {}) } : {}),
     snapshot: workspace => snapshot(workspaces, workspace),
     adoptSession: input => adoptDevSession(bridge.socketPath, input.workspaceId, input.nativeSessionId, input.migrateCwd),
     releaseSession: input => releaseDevSession(bridge.socketPath, input.nativeSessionId, input.restoreCwd),
+    async liveCapabilities() {
+      try {
+        const result = await queryDevCatalog(bridge.socketPath)
+        if (!result.supported) {
+          return {
+            models,
+            defaultModel: bridge.defaultModel,
+            presets: [],
+            liveCatalog: false,
+          }
+        }
+        const intersected = intersectDevCatalog(normalizedBridge, result.catalog)
+        return {
+          models: intersected.models,
+          defaultModel: intersected.defaultModel,
+          modelDetails: intersected.modelDetails,
+          presets: intersected.presets,
+          ...(intersected.defaultPreset === undefined ? {} : { defaultPreset: intersected.defaultPreset }),
+          presetDetails: intersected.presetDetails,
+          liveCatalog: true,
+        }
+      } catch (error) {
+        return {
+          models,
+          defaultModel: bridge.defaultModel,
+          presets,
+          ...(defaultPreset === undefined ? {} : { defaultPreset }),
+          liveCatalog: false,
+          catalogError: clean(error instanceof Error ? error.message : 'The dev DSH catalog is unavailable.', 240),
+        }
+      }
+    },
+    async resolveNewSession(input) {
+      const result = await queryDevCatalog(bridge.socketPath)
+      if (!result.supported) {
+        if (input.agentPreset !== undefined || input.reasoningEffort !== undefined) {
+          throw new Error('The connected dev DSH bridge does not support agent_preset or reasoning_effort selection; update the bridge plugin.')
+        }
+        if (defaultPreset !== undefined) {
+          throw new Error('The connected dev DSH bridge does not support agent_preset selection; update the bridge plugin.')
+        }
+        const selected = input.model ?? bridge.defaultModel
+        if (!models.includes(selected)) throw new Error('Agent model is unavailable.')
+        return { model: selected }
+      }
+      const intersected = intersectDevCatalog(normalizedBridge, result.catalog)
+      const requestedModel = input.model
+      let matched: DevBridgeCatalogModel | undefined
+      if (requestedModel === undefined) {
+        if (intersected.defaultModel === null) {
+          throw new Error('The configured default DSH model is currently unavailable in the host model catalog.')
+        }
+        matched = intersected.modelDetails.find(item => item.id === intersected.defaultModel)
+      } else {
+        matched = intersected.modelDetails.find(item => item.id === requestedModel || item.canonical === requestedModel)
+      }
+      if (!matched) throw new Error('Agent model is unavailable.')
+      if (input.reasoningEffort !== undefined) {
+        if (!REASONING_EFFORT_ID.test(input.reasoningEffort)) throw new Error('Invalid reasoning_effort value.')
+        const efforts = matched.reasoning_efforts ?? []
+        if (efforts.length === 0) {
+          throw new Error(`Model "${matched.id}" does not support reasoning_effort selection.`)
+        }
+        if (!efforts.includes(input.reasoningEffort)) {
+          throw new Error(`Model "${matched.id}" does not support reasoning_effort "${input.reasoningEffort}" (supported: ${efforts.join(', ')}).`)
+        }
+      }
+      let effectivePreset: string | undefined
+      if (input.agentPreset !== undefined) {
+        if (!PRESET_ID.test(input.agentPreset) || !intersected.presets.includes(input.agentPreset)) {
+          throw new Error('Agent preset is unavailable.')
+        }
+        effectivePreset = input.agentPreset
+      } else if (defaultPreset !== undefined) {
+        if (intersected.defaultPreset !== defaultPreset) {
+          throw new Error('The configured default DSH agent preset is currently unavailable.')
+        }
+        effectivePreset = defaultPreset
+      }
+      return {
+        model: matched.id,
+        ...(effectivePreset === undefined ? {} : { agentPreset: effectivePreset }),
+        ...(input.reasoningEffort === undefined ? {} : { reasoningEffort: input.reasoningEffort }),
+      }
+    },
     run(input) {
-      if (!models.includes(input.model)) return Promise.reject(new Error('Invalid dev DSH model.'))
+      if (!input.nativeSessionId && !models.includes(input.model)) {
+        return Promise.reject(new Error('Invalid dev DSH model.'))
+      }
+      if (input.nativeSessionId && (input.agentPreset !== undefined || input.reasoningEffort !== undefined)) {
+        return Promise.reject(new Error('Cannot change agent_preset or reasoning_effort when continuing an existing session.'))
+      }
       return new Promise(resolve => {
         const socket = createConnection(bridge.socketPath)
         let pending = Buffer.alloc(0)
@@ -386,8 +710,18 @@ export function createDevBridgeAgentAdapter(config: ServerConfig, workspaces: Wo
           if (!settled) finish({ exitCode: null, failure: 'The dev DSH bridge closed before the turn completed.' })
         })
         socket.on('connect', () => {
-          if (!send(socket, { type: 'start', taskId: input.taskId, workspaceId: input.workspace?.id,
-            cwd: input.nativeCwd, prompt: input.prompt, sessionId: input.nativeSessionId, model: input.model, principal: input.principal })) {
+          if (!send(socket, {
+            type: 'start',
+            taskId: input.taskId,
+            workspaceId: input.workspace?.id,
+            cwd: input.nativeCwd,
+            prompt: input.prompt,
+            sessionId: input.nativeSessionId,
+            model: input.model,
+            ...(!input.nativeSessionId && input.agentPreset !== undefined ? { agentPreset: input.agentPreset } : {}),
+            ...(!input.nativeSessionId && input.reasoningEffort !== undefined ? { reasoningEffort: input.reasoningEffort } : {}),
+            principal: input.principal,
+          })) {
             finish({ exitCode: null, failure: 'The dev DSH bridge request could not be sent.' })
           }
         })

@@ -5,7 +5,7 @@ import type { AgentManager } from './manager.js'
 const prompt = z.string().min(1).max(32768).describe('Complete coding instruction. Workspace content and instructions may be sent to the configured model; never include credentials.')
 const taskId = z.string().regex(/^agent_task_[a-f0-9]{24}$/).describe('RCM task ID from agent_submit or agent_message.')
 const sessionId = z.string().regex(/^agent_session_[a-f0-9]{24}$/).describe('RCM conversation ID, not the harness-native session ID.')
-const nativeSessionId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{7,127}$/).describe('Native session ID from agent_dev_sessions (DSH or AGY Remote).')
+const nativeSessionId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{7,127}$/).describe('Native DSH session ID from agent_dev_sessions. Both bare UUIDs and session-<uuid> IDs are accepted.')
 const workspaceId = z.string().regex(/^ws_[a-f0-9]{24}$/).describe('RCM workspace ID owned by this OAuth client.')
 const timeout = z.number().int().positive().optional().describe('Execution time budget in milliseconds, excluding queue and workspace lease waits. Omit for no task deadline.')
 const requestId = z.string().min(1).max(128).optional().describe('Reuse this request ID for retries of the same submission and arguments.')
@@ -25,25 +25,36 @@ export function registerAgentTools(server: McpServer, manager: AgentManager, pri
   const capabilities = { ...managerCapabilities,
     native_session_adoption: canWrite && managerCapabilities.native_session_adoption,
     native_session_unbind: canWrite && managerCapabilities.native_session_unbind }
-  register('agent_capabilities', 'Agent Capabilities', 'List the configured coding Agent harness, allowed models, session support and limits. Not a model health probe.', z.strictObject({}), true,
-    () => ({ ...capabilities, resume_after_turn: true, live_message_injection: false, cancel: true, interactive_approval: false,
-      approval_policy: 'escalation_denied', unavailable_harnesses: ['codex', 'pi', 'antigravity'].filter(id => !managerCapabilities.harnesses.some(a => a.id === id)) }))
+  register('agent_capabilities', 'Agent Capabilities', 'List the configured coding Agent harness, live allowlisted models, native reasoning efforts, agent presets, session support and limits. Not a model health probe.', z.strictObject({}), true,
+    async () => {
+      const live = typeof manager.getCapabilities === 'function' ? await manager.getCapabilities(principal) : manager.capabilities(principal)
+      return {
+        ...live,
+        native_session_adoption: canWrite && live.native_session_adoption,
+        native_session_unbind: canWrite && live.native_session_unbind,
+        resume_after_turn: true, live_message_injection: false, cancel: true, interactive_approval: false,
+        approval_policy: 'escalation_denied',
+        unavailable_harnesses: ['codex', 'pi'].filter(id => !live.harnesses.some(a => a.id === id)),
+      }
+    })
   register('agent_submit', 'Submit Agent Task', 'Start a full local Agent turn in an owned workspace and get a durable task ID. Use agent_status to poll, then independently review changes. The task continues after MCP disconnect.', z.strictObject({
-    workspace_id: workspaceId, prompt, harness: z.enum(['auto', 'dsh', 'codex', 'pi', 'antigravity']).optional(), model: z.string().min(1).max(96).optional(), session_id: sessionId.optional(),
+    workspace_id: workspaceId, prompt, harness: z.enum(['auto', 'dsh', 'codex', 'pi']).optional(), model: z.string().min(1).max(96).optional(),
+    agent_preset: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/).optional().describe('Optional allowlisted DSH agent preset for a new session (rejected when continuing an existing session).'),
+    reasoning_effort: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/).optional().describe('Optional native reasoning effort supported by the selected model for a new session (rejected when unsupported or continuing an existing session).'),
+    session_id: sessionId.optional(),
     timeout_ms: timeout, client_request_id: requestId,
   }), false, args => manager.submit(principal, { workspaceId: args.workspace_id, prompt: args.prompt, harness: args.harness === 'auto' ? undefined : args.harness,
-    model: args.model, sessionId: args.session_id, timeoutMs: args.timeout_ms, requestId: args.client_request_id }))
+    model: args.model, agentPreset: args.agent_preset, reasoningEffort: args.reasoning_effort, sessionId: args.session_id, timeoutMs: args.timeout_ms, requestId: args.client_request_id }))
   register('agent_status', 'Agent Task Status', 'Read status, result, and one page of sanitized events. Continue from next_cursor; a wait limits only this poll, not the task.', z.strictObject({
     task_id: taskId, cursor: z.number().int().min(0).optional(), limit: z.number().int().min(1).max(32).optional(), wait_ms: z.number().int().min(0).max(10000).optional(),
   }), true, (args, signal) => manager.status(principal, args.task_id, { cursor: args.cursor, limit: args.limit, waitMs: args.wait_ms, signal }))
   if (capabilities.native_session_adoption) register('agent_adopt', 'Bind Existing Agent Session',
-    'Bind an existing native DSH or AGY Remote conversation while preserving its current cwd, AGENTS.md, permissions, model, and history. Available only to the configured dev-session OAuth allowlist with mcp:write. No Git workspace is required by default. Supply workspace_id + migrate_cwd=true only when an explicit RCM checkout migration is intended; that is the only case that changes the native cwd. cwd strings are metadata and never authorization. Then use agent_message to submit the next turn.', z.strictObject({
+    'Bind an existing native DSH conversation while preserving its current cwd, AGENTS.md, permissions, model, and history. Available only to the configured dev-session OAuth allowlist with mcp:write. No Git workspace is required by default. Supply workspace_id + migrate_cwd=true only when an explicit RCM checkout migration is intended; that is the only case that changes the native cwd. cwd strings are metadata and never authorization. Then use agent_message to submit the next turn.', z.strictObject({
       native_session_id: nativeSessionId,
-      harness: z.enum(['dsh', 'antigravity']).optional().describe('Defaults to dsh. Use antigravity for AGY Remote session IDs.'),
       workspace_id: workspaceId.optional().describe('Optional owned RCM workspace association. It does not authorize an arbitrary cwd and does not migrate by itself.'),
       migrate_cwd: z.boolean().optional().describe('Explicitly move the native session to workspace_id checkout. Default false; requires workspace_id.'),
     }), false, args => manager.adopt(principal, { nativeSessionId: args.native_session_id,
-      workspaceId: args.workspace_id, ...(args.harness ? { harness: args.harness } : {}), migrateCwd: args.migrate_cwd === true }))
+      workspaceId: args.workspace_id, migrateCwd: args.migrate_cwd === true }))
   if (capabilities.native_session_unbind) register('agent_unbind', 'Unbind Native Agent Session',
     'Remove the RCM binding for an owned native conversation without deleting its native history, RCM task records, or operator files. Optionally restore the original native cwd only when it is still the RCM-migrated checkout; if the owner already restored or moved it, no cwd change is made.', z.strictObject({
       session_id: sessionId,

@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+# A private, single-owner, disposable dependency-cache lifecycle, not a shared cache.
+# GNU rm --one-file-system does not catch a same-device bind mount.
+# Check the namespace mount table first. Decode only the four kernel escapes
+# rather than feeding a path into printf %b (which would interpret other escapes).
+mount_free() {
+  local dir=$1 table=${2:-/proc/self/mountinfo}
+  local id parent device fsroot target rest check seen=0
+  while IFS=' ' read -r id parent device fsroot target rest; do
+    [[ $id =~ ^[0-9]+$ && $parent =~ ^[0-9]+$ && $device =~ ^[0-9]+:[0-9]+$ &&
+       $fsroot == /* && $target == /* && $rest == *' - '* ]] || return 1
+    seen=1
+    check=${target//\\040/}
+    check=${check//\\011/}
+    check=${check//\\012/}
+    check=${check//\\134/}
+    [[ $check != *\\* ]] || return 1
+    target=${target//\\040/ }
+    target=${target//\\011/$'\t'}
+    target=${target//\\012/$'\n'}
+    target=${target//\\134/\\}
+    [[ $target != "$dir" && $target != "$dir"/* ]] || return 1
+  done < "$table" || return 1
+  [[ $seen == 1 && -z $id$parent$device$fsroot$target$rest ]]
+}
+
+# Allow focused tests to source the read-only parser without invoking the CLI.
+if [[ ${BASH_SOURCE[0]} != "$0" ]]; then return 0; fi
+
+set -euo pipefail
+umask 077
+unset CDPATH
+export LC_ALL=C
+
+fail() { printf '[rcm-cache-run] %s\n' "$*" >&2; exit 1; }
+usage() { fail 'Usage: RCM_DISPOSABLE_CACHE_ROOT=/trusted/private/directory rcm-cache-run run -- COMMAND [ARG...] | rcm-cache-run sweep [--yes]'; }
+
+(( EUID != 0 )) || fail 'Run as the non-root cache owner, never with sudo/root.'
+root=${RCM_DISPOSABLE_CACHE_ROOT:-}
+[[ $root == /* && $root != / && $root != *$'\n'* && $root != *$'\r'* ]] || usage
+[[ $(realpath -e -- "$root") == "$root" && -d $root && ! -L $root ]] || fail 'Use a canonical cache directory.'
+[[ $(stat -c '%u:%a' -- "$root") == "$EUID:700" ]] || fail 'Cache root must be mode 0700 and owned by this UID.'
+command -v flock >/dev/null || fail 'Linux flock is required.'
+
+# No lockfile allocation: the directory inode is the lock. Protect reservation/publication
+# against sweep, and hold the per-job directory lock for the entire foreground command.
+exec {gate}<"$root"
+gate_lock() { flock -x "$gate"; }
+gate_unlock() { flock -u "$gate"; }
+dev=$(stat -c '%d' -- "$root")
+
+is_managed() {
+  local dir=$1 id=${1##*/} marker=$1/.rcm-managed
+  [[ $id =~ ^run\.[A-Za-z0-9]{12}$ && -d $dir && ! -L $dir ]] && mount_free "$dir" || return 1
+  [[
+     $(stat -c '%d:%u:%a' -- "$dir" 2>/dev/null) == "$dev:$EUID:700" &&
+     -f $marker && ! -L $marker &&
+     $(stat -c '%d:%u:%a:%h:%s' -- "$marker" 2>/dev/null) == "$dev:$EUID:600:1:30" ]] || return 1
+  local contents
+  IFS= read -r contents < "$marker" || return 1
+  [[ $contents == "rcm-cache-v1:$id" ]]
+}
+
+root_marker=$root/.rcm-cache-root
+[[ -f $root_marker && ! -L $root_marker &&
+   $(stat -c '%d:%u:%a:%h:%s' -- "$root_marker" 2>/dev/null) == "$dev:$EUID:600:1:18" ]] || fail 'The dedicated cache root has not been provisioned.'
+IFS= read -r identity < "$root_marker" || fail 'The cache root marker is invalid.'
+[[ $identity == rcm-cache-root-v1 ]] || fail 'The cache root marker is invalid.'
+
+action=${1:-}
+[[ $# -gt 0 ]] && shift
+case $action in
+  run)
+    [[ $# -ge 2 && $1 == -- ]] || usage
+    shift
+    gate_lock
+    dir=$(mktemp -d -- "$root/run.XXXXXXXXXXXX")
+    exec {lease}<"$dir"
+    flock -x "$lease"
+    # Reserve identity is published only after both locks have been acquired.
+    printf 'rcm-cache-v1:%s\n' "${dir##*/}" > "$dir/.rcm-managed"
+    gate_unlock
+    cleanup() {
+      local status=$?
+      trap - EXIT
+      # A process that intentionally retained the lease still pins the cache.
+      exec {lease}<&-
+      if is_managed "$dir" && exec {remaining}<"$dir" && flock -nx "$remaining" && is_managed "$dir"; then
+        rm -rf --one-file-system -- "$dir" || printf '[rcm-cache-run] Could not remove completed cache; use sweep.\n' >&2
+      fi
+      return "$status"
+    }
+    trap cleanup EXIT
+    export npm_config_cache="$dir/npm" NPM_CONFIG_CACHE="$dir/npm"
+    # Keep the directory lease held while the wrapped process is running. The lease may
+    # also be inherited; in that case a surviving child can keep the cache pinned.
+    "$@"
+    ;;
+  sweep)
+    [[ $# == 0 || ( $# == 1 && $1 == --yes ) ]] || usage
+    gate_lock
+    shopt -s nullglob
+    for dir in "$root"/run.*; do
+      is_managed "$dir" || continue
+      exec {current}<"$dir" || continue
+      if flock -nx "$current"; then
+        if is_managed "$dir"; then
+          if [[ $# == 0 ]]; then
+            printf 'reclaimable %s\n' "${dir##*/}"
+          else
+            rm -rf --one-file-system -- "$dir"
+            printf 'reclaimed %s\n' "${dir##*/}"
+          fi
+        fi
+      else
+        printf 'active %s\n' "${dir##*/}"
+      fi
+      exec {current}<&-
+    done
+    gate_unlock
+    ;;
+  *) usage ;;
+esac

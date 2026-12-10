@@ -364,6 +364,11 @@ test('purge refuses dirty, unpublished, busy or invalid workspaces and only dele
     (err: unknown) => err instanceof LifecycleRefusal && err.code === 'not_found',
   )
 
+  const activeJob = await addJob(f, {workspaceId:dirty.id, status:'running',startedAt:now,logBytes:0})
+  await assert.rejects(purgeWorkspace(dirty.id,{config:f.config,store:f.store,workspaces:f.workspaces,force:true}),
+    (err: unknown) => err instanceof LifecycleRefusal && err.code === 'busy')
+  await f.store.deleteJobs([activeJob.id])
+
   const busyLease = await f.workspaces.acquireWorkspaceLease(dirty.id, 'write')
   await assert.rejects(
     purgeWorkspace(dirty.id, { config: f.config, store: f.store, workspaces: f.workspaces, force: true }),

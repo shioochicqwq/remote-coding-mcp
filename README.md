@@ -157,6 +157,8 @@ Native 提供 `open_workspace`、`list_workspaces`、`read`、`grep`、`write`�
 
 ## 进阶文档
 
+- [工作区和宿主机磁盘预检、运行时复用及满盘恢复](docs/DISK-PRESSURE.md)
+
 - [部署与升级](docs/DEPLOYMENT.md) · [运行时工具](docs/RUNTIMES.md) · [安全模型](docs/SECURITY.md)
 - [架构](docs/ARCHITECTURE.md) · [故障排查](docs/TROUBLESHOOTING.md)
 - [Harness 复用决策](docs/REUSE-DECISION.md) · [参与贡献](CONTRIBUTING.md) · [安全报告](SECURITY.md) · [MIT License](LICENSE)

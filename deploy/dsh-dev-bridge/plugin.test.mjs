@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { connect } from 'node:net'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
-import { apply, sessionBusy, turnFailure } from './plugin.mjs'
+import { apply, parseSessionState, sessionBusy, turnFailure } from './plugin.mjs'
 
 const root = await mkdtemp(path.join(process.cwd(), '.rcm-dev-bridge-plugin-'))
 const socketRoot = await mkdtemp('/tmp/rcm-bridge-')
@@ -11,6 +11,8 @@ const visibleRoot = path.join(root, 'views')
 const workspaceA = 'ws_' + 'a'.repeat(24)
 const workspaceB = 'ws_' + 'b'.repeat(24)
 const taskId = 'agent_task_' + 'b'.repeat(24)
+const catalogTaskId = 'agent_task_' + 'c'.repeat(24)
+const ambiguousTaskId = 'agent_task_' + 'd'.repeat(24)
 const nativeBare = 'f3ef4b7e-862b-4b39-a35f-af348578209f'
 const nativePrefixed = 'session-12345678-abcd-abcd-abcd-000000000001'
 const createdSessionId = 'session-12345678-abcd-abcd-abcd-000000000002'
@@ -21,7 +23,7 @@ const alreadyRestoredId = 'session-12345678-abcd-abcd-abcd-000000000008'
 const failureId = 'session-12345678-abcd-abcd-abcd-000000000009'
 const targetA = path.join(visibleRoot, workspaceA, 'checkout')
 const targetB = path.join(visibleRoot, workspaceB, 'checkout')
-const nativeRoot = path.join(root, 'ops-schoolfree-migration')
+const nativeRoot = path.join(root, 'native-project')
 await import('node:fs/promises').then(fs => Promise.all([
   fs.mkdir(targetA, { recursive: true }), fs.mkdir(targetB, { recursive: true }),
   fs.mkdir(nativeRoot, { recursive: true }),
@@ -31,7 +33,13 @@ await writeFile(path.join(nativeRoot, 'AGENTS.md'), '# Native ops instructions\n
 const handlers = new Map()
 const disposers = []
 const prompts = []
+const selectedModels = []
+const createdRequests = []
+const archivedSessions = []
 let listFails = false
+let catalogFails = false
+let selectModelError = null
+let createdCounter = 0
 let bindCalls = 0
 let permissionWrites = 0
 let approvalWrites = 0
@@ -63,9 +71,9 @@ makeAgent(failureId, nativeRoot)
 const listed = () => ({
   items: [
     { sessionId: nativeBare, cwd: nativeRoot, updatedAt: 500, running: false, agentAvailable: true, blank: false,
-      projections: { values: { title: 'SchoolFree ops', workingDirectory: cwdById.get(nativeBare),
+      projections: { values: { title: 'Native ops', workingDirectory: cwdById.get(nativeBare),
         permissions: { preset: 'danger-full-access', sandbox: 'danger-full-access', approval: 'never' },
-        modelSelection: { lastUsed: { provider: 'deepseek-official', model: 'deepseek-flash' } } } } },
+        modelSelection: { lastUsed: { provider: 'fixture-provider', model: 'fixture-model' } } } } },
     { sessionId: nativePrefixed, cwd: targetA, updatedAt: 600, running: false, agentAvailable: false, blank: false,
       projections: { values: { title: 'Workspace conversation', workingDirectory: targetA } } },
     { sessionId: subagentId, cwd: nativeRoot, updatedAt: 700, running: false, agentAvailable: true, blank: false,
@@ -85,6 +93,26 @@ const ctx = {
     if (name === 'permissionPresets') return { set() { permissionWrites++ } }
     if (name === 'approval') return { setPolicy() { approvalWrites++ } }
     if (name === 'sessionQuery') return { getListMetadata: () => ({ blank: false }) }
+    if (name === 'workspaceController') {
+      return {
+        async archiveSession({ sessionId }) { archivedSessions.push(sessionId) },
+      }
+    }
+    if (name === 'agentPresets') {
+      return {
+        defaultId: 'standard',
+        async list() {
+          return [
+            { id: 'standard', name: 'Standard', description: 'Default DSH preset' },
+            { id: 'agy-native', name: 'AGY Native', description: 'AGY native loop' },
+            { id: 'agy-dsh-standard', name: 'AGY DSH Standard', description: 'AGY with DSH tools' },
+            { id: 'agy-optimized-e2', name: 'AGY Optimized E2' },
+            { id: 'unlisted-preset', name: 'Unlisted Preset' },
+            { id: 'broken-preset', name: 'Broken Preset', broken: 'missing plugin' },
+          ]
+        },
+      }
+    }
     if (name === 'workingDirectory') {
       return {
         get(session) { return cwdById.get(session?.id) ?? session?.header?.cwd },
@@ -94,15 +122,42 @@ const ctx = {
     return undefined
   },
   sessionController: {
-    async create() {
-      makeAgent(createdSessionId, targetA)
-      return { sessionId: createdSessionId }
+    async create(request) {
+      createdRequests.push(request)
+      const id = createdCounter++ === 0 ? createdSessionId : `session-12345678-abcd-abcd-abcd-${String(100 + createdCounter).padStart(12, '0')}`
+      makeAgent(id, targetA)
+      return { sessionId: id, ...(request?.agentPreset === undefined ? {} : { agentPreset: request.agentPreset }) }
     },
     async resolveAgent(sessionId) {
       const found = agents.get(sessionId)
       return found ? { agent: found } : { error: { message: `session ${sessionId} not found` } }
     },
-    async selectModel(request) { void request },
+    async selectModel(request) {
+      if (selectModelError) throw selectModelError
+      const selected = {
+        provider: request.provider,
+        model: request.model,
+        ...(request.reasoningEffort === undefined ? {} : { reasoningEffort: request.reasoningEffort }),
+      }
+      selectedModels.push(selected)
+      return { selected }
+    },
+    async modelCatalog() {
+      if (catalogFails) throw new Error('catalog offline')
+      return { groups: [
+        { id: 'fixture', models: [{ id: 'fixture' }] },
+        { id: 'agy2dsh', models: [
+          { id: 'agy2dsh-model', reasoning: { efforts: [{ id: 'low', name: 'Low' }, { id: 'high', name: 'High' }], defaultEffort: 'high' } },
+          { id: 'ambiguous-model' },
+          { id: 'shared-model' },
+          { id: 'unlisted-live-model' },
+        ] },
+        { id: 'other-provider', models: [
+          { id: 'ambiguous-model' },
+          { id: 'shared-model' },
+        ] },
+      ] }
+    },
     async rename() {},
     async state({ sessionId }) {
       const state = runState.get(sessionId) ?? {}
@@ -111,11 +166,12 @@ const ctx = {
     },
     async projections({ sessionId }) {
       return { kind: 'sequenced', values: { workingDirectory: cwdById.get(sessionId),
+        agentPreset: 'standard',
         permissions: { preset: 'danger-full-access', sandbox: 'danger-full-access', approval: 'never' },
-        modelSelection: { lastUsed: { provider: 'deepseek-official', model: 'deepseek-flash' } } } }
+        modelSelection: { lastUsed: { provider: 'fixture-provider', model: 'fixture-model' } } } }
     },
     async list() {
-      if (listFails) throw Object.assign(new Error("EACCES: permission denied, scandir '/home/dev/.dsh/sessions/--home-dev-dsh--/private'"), { code: 'EACCES' })
+      if (listFails) throw Object.assign(new Error("EACCES: permission denied, scandir '/srv/dsh-home/.dsh/sessions/--srv-dsh-home--/private'"), { code: 'EACCES' })
       return listed()
     },
     async prompt(request) {
@@ -130,8 +186,28 @@ const ctx = {
 }
 
 apply(ctx, { socketPath, visibleRoot, statePath: path.join(socketRoot, 'sessions.json'),
-  models: [{ id: 'fixture', provider: 'fixture' }], defaultModel: 'fixture', approvalPolicy: 'ask' })
+  models: [
+    { id: 'fixture', provider: 'fixture' },
+    { id: 'agy2dsh-model' },
+    { id: 'ambiguous-model' },
+    { id: 'shared-model', provider: 'agy2dsh' },
+    { id: 'shared-model', provider: 'other-provider' },
+    { id: 'gone-model', provider: 'removed-provider' },
+  ],
+  presets: ['standard', 'agy-native', 'agy-dsh-standard', 'agy-optimized-e2', 'broken-preset'],
+  defaultModel: 'fixture', approvalPolicy: 'ask' })
 await new Promise(resolve => setTimeout(resolve, 80))
+
+const restoredState = parseSessionState([
+  { sessionId: nativeBare, binding: 'native', cwd: nativeRoot, originalCwd: nativeRoot },
+  { sessionId: nativePrefixed, workspaceId: workspaceA, cwd: targetA, originalCwd: nativeRoot },
+  { sessionId: 'x', binding: 'native', cwd: nativeRoot },
+  { sessionId: nativeBare, binding: 'workspace', cwd: nativeRoot },
+])
+assert.deepEqual(restoredState, [
+  { sessionId: nativeBare, binding: 'native', cwd: nativeRoot, originalCwd: nativeRoot },
+  { sessionId: nativePrefixed, binding: 'workspace', workspaceId: workspaceA, cwd: targetA, originalCwd: nativeRoot },
+])
 
 async function request(payload, done, timeout = 3000) {
   const socket = connect(socketPath)
@@ -160,12 +236,14 @@ async function runTurn(payload, outcome) {
   socket.write(JSON.stringify(payload) + '\n')
   for (let i = 0; i < 100 && !lines.some(line => line.includes('"type":"session"')); i++) await new Promise(r => setTimeout(r, 10))
   assert.ok(lines.some(line => line.includes('"type":"session"')), `turn did not start: ${lines.join(' | ')}`)
+  const announced = lines.map(line => JSON.parse(line)).find(line => line.type === 'session')
+  const sessionId = announced.sessionId
   if (outcome.kind === 'completed') {
-    handlers.get('session/event')?.({ id: payload.sessionId }, { type: 'assistant/message', data: { turn: 1,
+    handlers.get('session/event')?.({ id: sessionId }, { type: 'assistant/message', data: { turn: 1,
       message: { content: [{ type: 'text', text: outcome.text }] } } })
-    handlers.get('session/event')?.({ id: payload.sessionId }, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+    handlers.get('session/event')?.({ id: sessionId }, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
   } else {
-    handlers.get('session/event')?.({ id: payload.sessionId }, { type: 'turn/end', data: { turn: 1, reason: outcome.reason } })
+    handlers.get('session/event')?.({ id: sessionId }, { type: 'turn/end', data: { turn: 1, reason: outcome.reason } })
   }
   for (let i = 0; i < 100 && !lines.some(line => line.includes('"type":"result"')); i++) await new Promise(r => setTimeout(r, 10))
   socket.destroy()
@@ -283,8 +361,83 @@ const nativeUnbound = await request({ type: 'release', sessionId: nativeBare, re
 assert.equal(nativeUnbound[0].restored, false)
 assert.equal(nativeUnbound[0].cwd, nativeRoot)
 
+const catalogTurn = await runTurn({ type: 'start', taskId: catalogTaskId, workspaceId: workspaceA,
+  prompt: 'catalog provider turn', model: 'agy2dsh-model', agentPreset: 'agy-dsh-standard', reasoningEffort: 'high' },
+  { kind: 'completed', text: 'catalog provider ok' })
+assert.equal(catalogTurn.find(line => line.type === 'result').exitCode, 0)
+assert.equal(catalogTurn.find(line => line.type === 'session').agentPreset, 'agy-dsh-standard')
+assert.equal(createdRequests.at(-1).agentPreset, 'agy-dsh-standard')
+assert.deepEqual(selectedModels.at(-1), { provider: 'agy2dsh', model: 'agy2dsh-model', reasoningEffort: 'high' })
+
+const bridgeCatalog = (await request({ type: 'catalog' }, lines => lines.some(line => line.includes('"type":"catalog"')))).find(line => line.type === 'catalog')
+assert.deepEqual(bridgeCatalog.models.map(m => m.id), ['fixture', 'agy2dsh-model', 'agy2dsh/shared-model', 'other-provider/shared-model'])
+assert.ok(!bridgeCatalog.models.some(m => m.id === 'unlisted-live-model' || m.model === 'unlisted-live-model'))
+assert.ok(!bridgeCatalog.models.some(m => m.model === 'gone-model' || m.model === 'ambiguous-model'))
+assert.deepEqual(bridgeCatalog.models.find(m => m.id === 'agy2dsh-model').reasoning_efforts, ['low', 'high'])
+assert.equal(bridgeCatalog.models.find(m => m.id === 'agy2dsh-model').default_reasoning_effort, 'high')
+assert.equal(bridgeCatalog.default_model, 'fixture')
+assert.equal(bridgeCatalog.default_canonical, 'fixture/fixture')
+assert.deepEqual(bridgeCatalog.presets.map(p => p.id), ['standard', 'agy-native', 'agy-dsh-standard', 'agy-optimized-e2'])
+assert.equal(bridgeCatalog.host_default_preset, 'standard')
+
+const beforeRejectCreates = createdRequests.length
+const unlistedModel = await request({ type: 'start', taskId: ambiguousTaskId, workspaceId: workspaceA,
+  prompt: 'unlisted model turn', model: 'unlisted-live-model' }, lines => lines.some(line => line.includes('"type":"error"')))
+assert.equal(unlistedModel[0].code, 'MODEL_NOT_ALLOWED')
+const missingProvider = await request({ type: 'start', taskId: ambiguousTaskId, workspaceId: workspaceA,
+  prompt: 'gone provider turn', model: 'gone-model' }, lines => lines.some(line => line.includes('"type":"error"')))
+assert.equal(missingProvider[0].code, 'MODEL_UNAVAILABLE')
+const ambiguousModel = await request({ type: 'start', taskId: ambiguousTaskId, workspaceId: workspaceA,
+  prompt: 'ambiguous provider turn', model: 'ambiguous-model' }, lines => lines.some(line => line.includes('"type":"error"')))
+assert.equal(ambiguousModel[0].code, 'MODEL_AMBIGUOUS')
+assert.match(ambiguousModel[0].error, /multiple DSH providers/)
+const ambiguousAllowlist = await request({ type: 'start', taskId: ambiguousTaskId, workspaceId: workspaceA,
+  prompt: 'ambiguous allowlist turn', model: 'shared-model' }, lines => lines.some(line => line.includes('"type":"error"')))
+assert.equal(ambiguousAllowlist[0].code, 'MODEL_AMBIGUOUS')
+const badEffort = await request({ type: 'start', taskId: ambiguousTaskId, workspaceId: workspaceA,
+  prompt: 'fake effort turn', model: 'agy2dsh-model', reasoningEffort: 'ultra' }, lines => lines.some(line => line.includes('"type":"error"')))
+assert.equal(badEffort[0].code, 'REASONING_EFFORT_UNAVAILABLE')
+const unsupportedEffort = await request({ type: 'start', taskId: ambiguousTaskId, workspaceId: workspaceA,
+  prompt: 'effort on non-reasoning model', model: 'fixture', reasoningEffort: 'low' }, lines => lines.some(line => line.includes('"type":"error"')))
+assert.equal(unsupportedEffort[0].code, 'REASONING_EFFORT_UNAVAILABLE')
+const unlistedPreset = await request({ type: 'start', taskId: ambiguousTaskId, workspaceId: workspaceA,
+  prompt: 'unlisted preset', model: 'fixture', agentPreset: 'unlisted-preset' }, lines => lines.some(line => line.includes('"type":"error"')))
+assert.equal(unlistedPreset[0].code, 'PRESET_NOT_ALLOWED')
+const brokenPreset = await request({ type: 'start', taskId: ambiguousTaskId, workspaceId: workspaceA,
+  prompt: 'broken preset', model: 'fixture', agentPreset: 'broken-preset' }, lines => lines.some(line => line.includes('"type":"error"')))
+assert.equal(brokenPreset[0].code, 'PRESET_UNAVAILABLE')
+catalogFails = true
+const catalogOffline = await request({ type: 'start', taskId: ambiguousTaskId, workspaceId: workspaceA,
+  prompt: 'catalog offline', model: 'fixture' }, lines => lines.some(line => line.includes('"type":"error"')))
+assert.equal(catalogOffline[0].code, 'MODEL_CATALOG_UNAVAILABLE')
+catalogFails = false
+assert.equal(createdRequests.length, beforeRejectCreates, 'preflight rejections must never create orphan DSH sessions')
+
+const canonicalTurn = await runTurn({ type: 'start', taskId: ambiguousTaskId, workspaceId: workspaceA,
+  prompt: 'canonical provider/model turn', model: 'other-provider/shared-model', agentPreset: 'agy-optimized-e2' },
+  { kind: 'completed', text: 'canonical ok' })
+assert.equal(canonicalTurn.find(line => line.type === 'result').exitCode, 0)
+assert.deepEqual(selectedModels.at(-1), { provider: 'other-provider', model: 'shared-model' })
+assert.equal(createdRequests.at(-1).agentPreset, 'agy-optimized-e2')
+
+const sessionsBeforeOrphan = await readFile(path.join(socketRoot, 'sessions.json'), 'utf8')
+selectModelError = Object.assign(new Error('Select an available model before sending a message.'), { code: 'session/model-unavailable' })
+const selectModelRejected = await request({ type: 'start', taskId: ambiguousTaskId, workspaceId: workspaceA,
+  prompt: 'selectModel rejection cleanup', model: 'fixture' }, lines => lines.some(line => line.includes('"type":"error"')))
+selectModelError = null
+assert.equal(selectModelRejected[0].code, 'MODEL_UNAVAILABLE')
+assert.equal(archivedSessions.length, 1, 'failed selectModel must archive the orphan blank session')
+assert.equal(await readFile(path.join(socketRoot, 'sessions.json'), 'utf8'), sessionsBeforeOrphan, 'failed selectModel must not persist an orphan session binding')
+
 const failureAdopted = await request({ type: 'adopt', sessionId: failureId }, lines => lines.some(line => line.includes('"type":"session"')))
 assert.equal(failureAdopted[0].binding, 'native')
+assert.equal(failureAdopted[0].agentPreset, 'standard')
+const resumeRejectPreset = await request({ type: 'start', taskId, prompt: 'reject preset switch on resume',
+  sessionId: failureId, model: 'fixture', agentPreset: 'agy-native' }, lines => lines.some(line => line.includes('"type":"error"')))
+assert.equal(resumeRejectPreset[0].code, 'INVALID_REQUEST')
+const resumeRejectEffort = await request({ type: 'start', taskId, prompt: 'reject effort switch on resume',
+  sessionId: failureId, model: 'fixture', reasoningEffort: 'low' }, lines => lines.some(line => line.includes('"type":"error"')))
+assert.equal(resumeRejectEffort[0].code, 'INVALID_REQUEST')
 const failureMessages = await runTurn({ type: 'start', taskId, prompt: 'quota fixture', sessionId: failureId, model: 'fixture' },
   { kind: 'error', reason: { kind: 'error', error: { code: 'QUOTA', status: 402,
     message: 'Insufficient Balance; Authorization: Bearer super-secret-token sk-live-secret' } } })

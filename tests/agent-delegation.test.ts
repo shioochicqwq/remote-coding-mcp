@@ -134,8 +134,8 @@ test('existing native sessions are explicitly bound, persisted and resumed witho
       assert.ok(workspaceId?.startsWith('ws_'))
       adopted.push(nativeSessionId)
       return { nativeSessionId, binding: 'workspace' as const, cwd: '/fixture/checkout',
-        originalCwd: '/home/dev/ops/schoolfree-migration',
-        model: { provider: 'deepseek-official', model: 'deepseek-chat' } }
+        originalCwd: '/srv/native-project',
+        model: { provider: 'fixture-provider', model: 'fixture-chat' } }
     },
     async run({ prompt, nativeSessionId, emit }) {
       assert.equal(nativeSessionId, bareNativeId)
@@ -155,9 +155,9 @@ test('existing native sessions are explicitly bound, persisted and resumed witho
   assert.equal(first.adopted_existing_session, true)
   assert.equal(first.binding, 'workspace')
   assert.equal(first.migrated, true)
-  assert.equal(first.original_cwd, '/home/dev/ops/schoolfree-migration')
+  assert.equal(first.original_cwd, '/srv/native-project')
   assert.equal(first.model_label, 'fixture')
-  assert.deepEqual(first.native_model, { provider: 'deepseek-official', model: 'deepseek-chat' })
+  assert.deepEqual(first.native_model, { provider: 'fixture-provider', model: 'fixture-chat' })
   assert.equal(first.model_changed, false)
   const repeat = await manager.adopt(owner, { workspaceId: workspace, nativeSessionId: bareNativeId, migrateCwd: true })
   assert.equal(repeat.session_id, first.session_id)
@@ -165,7 +165,7 @@ test('existing native sessions are explicitly bound, persisted and resumed witho
   await assert.rejects(manager.adopt('other', { workspaceId: workspace, nativeSessionId: bareNativeId }), /not authorized/)
   const turn = await manager.message(owner, first.session_id, 'after restart survives')
   const firstStatus = await eventually(() => manager.status(owner, turn.task_id), item => item.status === 'completed')
-  assert.deepEqual(firstStatus.native_model, { provider: 'deepseek-official', model: 'deepseek-chat' })
+  assert.deepEqual(firstStatus.native_model, { provider: 'fixture-provider', model: 'fixture-chat' })
   assert.deepEqual(resumed, ['after restart survives'])
   await manager.close()
   manager = await setup.start()
@@ -177,7 +177,7 @@ test('existing native sessions are explicitly bound, persisted and resumed witho
 
 test('native sessions bind without a Git workspace, preserve cwd, and can be unbound without deleting history or tasks', async t => {
   const bareNativeId = 'f3ef4b7e-862b-4b39-a35f-af348578209f'
-  const originalCwd = '/home/dev/ops/schoolfree-migration'
+  const originalCwd = '/srv/native-project'
   let released = 0
   const setup = await fixture(t, {
     id: 'dsh', isolation: 'existing_dev_harness', models: ['fixture'], defaultModel: 'fixture',
@@ -186,7 +186,7 @@ test('native sessions bind without a Git workspace, preserve cwd, and can be unb
       assert.equal(workspaceId, undefined)
       assert.equal(migrateCwd, false)
       return { nativeSessionId, binding: 'native' as const, cwd: originalCwd, originalCwd,
-        model: { provider: 'deepseek-official', model: 'deepseek-chat' },
+        model: { provider: 'fixture-provider', model: 'fixture-chat' },
         permissions: { preset: 'danger-full-access', sandbox: 'danger-full-access', approval: 'never' } }
     },
     async releaseSession({ nativeSessionId, restoreCwd }) {
@@ -235,7 +235,7 @@ test('native sessions bind without a Git workspace, preserve cwd, and can be unb
 
 test('legacy workspace-bound session records can be unbound and safely restored', async t => {
   const legacySessionId = `agent_session_${'d'.repeat(24)}`
-  const legacyNativeId = 'session-32697791-58ea-468a-b039-f15c337013c8'
+  const legacyNativeId = 'session-12345678-abcd-abcd-abcd-000000000010'
   let released = 0
   const setup = await fixture(t, {
     id: 'dsh', isolation: 'existing_dev_harness', models: ['fixture'], defaultModel: 'fixture',
@@ -243,8 +243,8 @@ test('legacy workspace-bound session records can be unbound and safely restored'
       assert.equal(nativeSessionId, legacyNativeId)
       assert.equal(restoreCwd, true)
       released++
-      return { nativeSessionId, restored: true, cwd: '/home/dev/ops/schoolfree-migration',
-        originalCwd: '/home/dev/ops/schoolfree-migration', externalChange: false }
+      return { nativeSessionId, restored: true, cwd: '/srv/native-project',
+        originalCwd: '/srv/native-project', externalChange: false }
     },
     async run() { throw new Error('not used') },
   })
@@ -376,4 +376,176 @@ test('agent startup refuses ordinary full-access unless independently configured
   await assert.rejects(createDshAgentAdapter(config, {} as WorkspaceManager), /non-root isolated Linux|separate worker identity/)
   const invalidUid = { workspaceDir: config.workspaceDir, socketPath: '/run/test/worker.sock', scratchDir: '/var/rcm-fixture/scratch', uid: process.getuid?.() ?? 0 }
   assert.throws(() => assertSafeStartup({ ...config, workerIdentity: invalidUid }), /distinct identities/)
+})
+
+test('agent manager passes agent_preset and reasoning_effort only on new sessions and preserves existing sessions', async t => {
+  const seenRuns: Array<{ nativeSessionId?: string; model: string; agentPreset?: string; reasoningEffort?: string }> = []
+  const setup = await fixture(t, {
+    id: 'dsh', isolation: 'existing_dev_harness', models: ['antigravity-acp/gemini-4-hydrogen', 'deepseek-flash'],
+    defaultModel: 'deepseek-flash', presets: ['standard', 'agy-dsh-standard'],
+    async liveCapabilities() {
+      return {
+        models: ['antigravity-acp/gemini-4-hydrogen', 'deepseek-flash'],
+        defaultModel: 'deepseek-flash',
+        presets: ['standard', 'agy-dsh-standard'],
+        liveCatalog: true,
+      }
+    },
+    async resolveNewSession({ model, agentPreset, reasoningEffort }) {
+      const selected = model ?? 'deepseek-flash'
+      if (selected !== 'antigravity-acp/gemini-4-hydrogen' && selected !== 'deepseek-flash') throw new Error('Agent model is unavailable.')
+      if (agentPreset && !['standard', 'agy-dsh-standard'].includes(agentPreset)) throw new Error('Agent preset is unavailable.')
+      if (reasoningEffort && (selected !== 'antigravity-acp/gemini-4-hydrogen' || !['low', 'high'].includes(reasoningEffort))) {
+        throw new Error('Unsupported reasoning_effort.')
+      }
+      return { model: selected, ...(agentPreset ? { agentPreset } : {}), ...(reasoningEffort ? { reasoningEffort } : {}) }
+    },
+    async run({ nativeSessionId, model, agentPreset, reasoningEffort, emit }) {
+      seenRuns.push({ nativeSessionId, model, agentPreset, reasoningEffort })
+      await emit({ kind: 'session', nativeSessionId: nativeId })
+      return { exitCode: 0, finalReport: 'ok' }
+    },
+  })
+  const ws = await setup.setupWorkspace('a')
+  const manager = await setup.start()
+  t.after(async () => { await manager.close() })
+
+  const liveCaps = await manager.getCapabilities(owner)
+  assert.equal(liveCaps.harnesses[0]?.id, 'dsh')
+  assert.deepEqual((liveCaps.harnesses[0] as any)?.presets, ['standard', 'agy-dsh-standard'])
+
+  await assert.rejects(manager.submit(owner, { workspaceId: ws, prompt: 'bad effort', model: 'deepseek-flash', reasoningEffort: 'high' }), /reasoning_effort/)
+  await assert.rejects(manager.submit(owner, { workspaceId: ws, prompt: 'bad preset', model: 'deepseek-flash', agentPreset: 'unlisted' }), /preset is unavailable/i)
+
+  const first = await manager.submit(owner, {
+    workspaceId: ws, prompt: 'start with preset and effort', model: 'antigravity-acp/gemini-4-hydrogen',
+    agentPreset: 'agy-dsh-standard', reasoningEffort: 'high', requestId: 'preset-req-1',
+  })
+  assert.equal(first.agent_preset, 'agy-dsh-standard')
+  assert.equal(first.reasoning_effort, 'high')
+  // Idempotent retry with same request_id + preset/effort succeeds; different preset conflicts.
+  const retry = await manager.submit(owner, {
+    workspaceId: ws, prompt: 'start with preset and effort', model: 'antigravity-acp/gemini-4-hydrogen',
+    agentPreset: 'agy-dsh-standard', reasoningEffort: 'high', requestId: 'preset-req-1',
+  })
+  assert.equal(retry.task_id, first.task_id)
+  await assert.rejects(manager.submit(owner, {
+    workspaceId: ws, prompt: 'start with preset and effort', model: 'antigravity-acp/gemini-4-hydrogen',
+    agentPreset: 'standard', reasoningEffort: 'high', requestId: 'preset-req-1',
+  }), /different agent request/)
+
+  const completed = await eventually(() => manager.status(owner, first.task_id), item => item.status === 'completed')
+  assert.equal(completed.agent_preset, 'agy-dsh-standard')
+  assert.equal(completed.reasoning_effort, 'high')
+  assert.deepEqual(seenRuns[0], {
+    nativeSessionId: undefined,
+    model: 'antigravity-acp/gemini-4-hydrogen',
+    agentPreset: 'agy-dsh-standard',
+    reasoningEffort: 'high',
+  })
+
+  // Continuing the existing session rejects preset/effort overrides and does not re-send them.
+  await assert.rejects(manager.submit(owner, {
+    workspaceId: ws, sessionId: first.session_id, prompt: 'override preset', agentPreset: 'standard',
+  }), /Cannot change agent_preset or reasoning_effort/)
+  await assert.rejects(manager.submit(owner, {
+    workspaceId: ws, sessionId: first.session_id, prompt: 'override effort', reasoningEffort: 'low',
+  }), /Cannot change agent_preset or reasoning_effort/)
+  const second = await manager.message(owner, first.session_id, 'follow-up turn')
+  await eventually(() => manager.status(owner, second.task_id), item => item.status === 'completed')
+  assert.deepEqual(seenRuns[1], {
+    nativeSessionId: nativeId,
+    model: 'antigravity-acp/gemini-4-hydrogen',
+    agentPreset: undefined,
+    reasoningEffort: undefined,
+  })
+})
+
+test('legacy persisted antigravity tasks and sessions remain readable, non-resumable and never advertised', async t => {
+  const legacyWorkspaceSessionId = `agent_session_${'1'.repeat(24)}`
+  const legacyWorkspaceTaskId = `agent_task_${'1'.repeat(24)}`
+  const legacyNativeSessionId = `agent_session_${'2'.repeat(24)}`
+  const legacyNativeTaskId = `agent_task_${'2'.repeat(24)}`
+  const legacyNativeIdA = 'agy-legacy-session-0001'
+  const legacyNativeIdB = 'agy-legacy-session-0002'
+  let dshRunCalls = 0
+  const setup = await fixture(t, {
+    id: 'dsh', isolation: 'existing_dev_harness', models: ['fixture'], defaultModel: 'fixture',
+    async run() { dshRunCalls++; return { exitCode: 0, finalReport: 'should not run' } },
+  })
+  const ws = await setup.setupWorkspace('a')
+  const store = new DelegationStore(setup.config.dataDir)
+  await store.init(1024)
+  await store.saveAgentSessions([
+    {
+      id: legacyWorkspaceSessionId, principal: owner, binding: 'workspace', workspaceId: ws,
+      cwd: path.join(setup.config.workspaceDir, ws, 'checkout'), originalCwd: path.join(setup.config.workspaceDir, ws, 'checkout'),
+      harness: 'antigravity', model: 'native-default', isolation: 'existing_dev_harness',
+      nativeId: legacyNativeIdA, createdAt: 1000, updatedAt: 1001,
+    },
+    {
+      id: legacyNativeSessionId, principal: owner, binding: 'native',
+      cwd: '/srv/legacy-native-project', originalCwd: '/srv/legacy-native-project',
+      harness: 'antigravity', model: 'native-default', isolation: 'existing_dev_harness',
+      nativeId: legacyNativeIdB, createdAt: 2000, updatedAt: 2001,
+    },
+  ])
+  await store.save({
+    id: legacyWorkspaceTaskId, sessionId: legacyWorkspaceSessionId, binding: 'workspace', workspaceId: ws,
+    cwd: path.join(setup.config.workspaceDir, ws, 'checkout'), principal: owner, harness: 'antigravity',
+    model: 'native-default', isolation: 'existing_dev_harness', status: 'completed',
+    createdAt: 1000, startedAt: 1001, endedAt: 1002, timeoutMs: 0, exitCode: 0, signal: null,
+    finalReport: 'legacy workspace summary', fingerprint: 'a'.repeat(64), events: [], outputCapped: false,
+    nativeSessionId: legacyNativeIdA,
+  }, true)
+  await store.save({
+    id: legacyNativeTaskId, sessionId: legacyNativeSessionId, binding: 'native',
+    cwd: '/srv/legacy-native-project', principal: owner, harness: 'antigravity',
+    model: 'native-default', isolation: 'existing_dev_harness', status: 'running',
+    createdAt: 2000, startedAt: 2001, endedAt: null, timeoutMs: 0, exitCode: null, signal: null,
+    fingerprint: 'b'.repeat(64), events: [], outputCapped: false, nativeSessionId: legacyNativeIdB,
+  }, true)
+
+  const manager = await setup.start()
+  t.after(async () => { await manager.close() })
+
+  const caps = await manager.getCapabilities(owner)
+  assert.deepEqual(caps.harnesses.map(h => h.id), ['dsh'])
+
+  // Owner can still inspect both workspace-bound and native-bound legacy records.
+  const wsStatus = await manager.status(owner, legacyWorkspaceTaskId)
+  assert.equal(wsStatus.harness, 'antigravity')
+  assert.equal(wsStatus.status, 'completed')
+  assert.equal(wsStatus.final_report, 'legacy workspace summary')
+  assert.equal((wsStatus as any).legacy_harness, true)
+  assert.equal((wsStatus as any).resumable, false)
+
+  const nativeStatus = await manager.status(owner, legacyNativeTaskId)
+  assert.equal(nativeStatus.harness, 'antigravity')
+  assert.equal(nativeStatus.status, 'interrupted')
+  assert.equal((nativeStatus as any).legacy_harness, true)
+  assert.equal((nativeStatus as any).resumable, false)
+
+  // Other principals cannot access legacy records.
+  await assert.rejects(manager.status('other', legacyWorkspaceTaskId), /not found/)
+  await assert.rejects(manager.status('other', legacyNativeTaskId), /not found/)
+  assert.equal((await manager.list('other')).tasks.length, 0)
+
+  const listed = await manager.list(owner)
+  assert.equal(listed.tasks.length, 2)
+  const listedSessions = listed.sessions
+  assert.equal(listedSessions.length, 2)
+  for (const row of listedSessions) {
+    assert.equal(row.harness, 'antigravity')
+    assert.equal(row.resumable, false)
+    assert.equal((row as any).legacy_harness, true)
+    assert.match((row as any).non_resumable_reason ?? '', /removed|read-only/)
+  }
+
+  // Submitting, resuming, or unbinding legacy antigravity sessions is rejected without falling back to DSH.
+  await assert.rejects(manager.submit(owner, { workspaceId: ws, harness: 'antigravity', prompt: 'new legacy' }), /unavailable/)
+  await assert.rejects(manager.message(owner, legacyWorkspaceSessionId, 'resume ws'), /read-only|cannot be resumed/)
+  await assert.rejects(manager.message(owner, legacyNativeSessionId, 'resume native'), /read-only|cannot be resumed/)
+  await assert.rejects(manager.unbind(owner, legacyNativeSessionId), /read-only|preserved/)
+  assert.equal(dshRunCalls, 0, 'legacy antigravity requests must never be routed onto DSH')
 })
