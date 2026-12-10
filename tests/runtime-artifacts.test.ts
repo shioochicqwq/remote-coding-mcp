@@ -23,7 +23,10 @@ test('artifact configuration stays opt-in, rejects mutable aliases and protected
   const alias = path.join(base, 'dsh', 'current')
   symlinkSync(shared, alias, 'dir')
   assert.equal(sharedArtifactsFromEnv({}), undefined)
-  const node = realpathSync(process.execPath)
+  // Distribution installations can legitimately be group-writable (e.g. hosted CI toolcache).
+  // The validator requires the explicitly pinned artifact to be controlled by its operator.
+  const node = path.join(dir('fixture-bin'), 'node')
+  writeFileSync(node, '#! /bin/sh\nexit 0\n', {mode:0o700})
   const artifacts = resolveSharedArtifacts(sharedArtifactsFromEnv({ RCM_SHARED_NODE: node, RCM_SHARED_DSH_DIR: shared })!, [state])
   assert.equal(artifacts.node, node)
   assert.equal(artifacts.dsh, shared)

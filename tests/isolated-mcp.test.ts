@@ -19,6 +19,9 @@ test('isolated MCP keeps all 18 tools and confines a coding workflow to its auth
   const origin = 'https://mcp.example.test'
   const owner = crypto.randomBytes(32).toString('base64url')
   const protectedMarker = path.join(root, 'control-only.txt')
+  const sharedRuntime = path.join(root, 'fixture-dsh-v1')
+  await fs.mkdir(sharedRuntime,{mode:0o755})
+  await fs.writeFile(path.join(sharedRuntime,'version.txt'),'fixture-v1',{mode:0o644})
   await fs.writeFile(protectedMarker, 'private test marker')
   await fs.mkdir(seed)
   const git = (cwd: string, ...args: string[]) => execFileSync('/usr/bin/git', args, {
@@ -40,6 +43,7 @@ test('isolated MCP keeps all 18 tools and confines a coding workflow to its auth
       deploymentProfile: 'isolated', execBackend: 'sandbox', githubToken: 'fixture-unused-token',
       githubApiBaseUrl: 'https://api.github.com', allowedRepos: ['*'], allowProtectedBranchPush: false,
       oauthRedirectUri: 'https://gemini.google.com/oauth-redirect',
+      sharedRuntimeArtifacts: {dsh:sharedRuntime},
       dataDir: path.join(root, 'control'), workspaceDir: path.join(root, 'workspaces'),
     })
     const options = { testLocalRemotes: new Map([[repo, bare]]) }
@@ -99,6 +103,12 @@ test('isolated MCP keeps all 18 tools and confines a coding workflow to its auth
     assert.match(conflict.content[0].text, /error_code: EDIT_OP_NOT_FOUND\nedit_number: 1/)
     assert.equal((await call('batch_edit', { ...args, edits: [{ old_string: 'start', new_string: 'changed' }] })).isError, undefined)
     assert.match((await call('grep', { workspace_id, pattern: 'changed', literal: true })).content[0].text, /changed/)
+    const runtimeJob = await call('exec', {workspace_id, command:
+      'test "$(cat "$RCM_DSH_ARTIFACTS/version.txt")" = fixture-v1 && ' +
+      'node -e \'const fs=require("node:fs");try {fs.writeFileSync(process.env.RCM_DSH_ARTIFACTS+"/version.txt","changed");process.exitCode=1}catch(e){if(e.code!=="EROFS")throw e; console.log("artifact is read-only")}\''})
+    assert.match(runtimeJob.content[0].text,/status: succeeded/)
+    assert.match(runtimeJob.content[0].text,/artifact is read-only/)
+    assert.equal(await fs.readFile(path.join(sharedRuntime,'version.txt'),'utf8'),'fixture-v1')
     const command = `test ! -e '${protectedMarker}' && test -z "\${GITHUB_TOKEN:-}" && git -c user.name='MCP Test' -c user.email=mcp@example.test commit -am done`
     const job = await call('exec', { workspace_id, command, max_output_bytes: 512 })
     assert.match(job.content[0].text, /status: succeeded\nexit_code: 0\nnext_cursor: \d+\nhas_more: false\noutput_capped: false/)
