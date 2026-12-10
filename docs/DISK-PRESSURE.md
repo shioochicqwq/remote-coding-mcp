@@ -1,5 +1,8 @@
 # Disk pressure: what this branch changes
 
+**Dec 10 follow-up:** [Native Linux validation and deployment gates](DISK-ROLLOUT-DEC10.md).
+The standalone disk branch must not replace the deployed dev-sg release directly.
+
 ## Daily operations
 
 Use the existing `workspace_status` with `{workspace_id, storage:"capacity"}` first.
