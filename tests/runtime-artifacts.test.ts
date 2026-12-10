@@ -6,7 +6,7 @@ import path from 'node:path'
 import test from 'node:test'
 import { promisify } from 'node:util'
 import { buildSandboxLaunch } from '../src/runtime/sandbox.js'
-import { sharedArtifactsFromEnv, resolveSharedArtifacts } from '../src/runtime/runtime-artifacts.js'
+import { hasNestedLinuxMount, sharedArtifactsFromEnv, resolveSharedArtifacts } from '../src/runtime/runtime-artifacts.js'
 import { sandboxRuntime } from '../src/runtime/sandbox-runner.js'
 
 function fixture(t: { after: (fn: () => void) => void }) {
@@ -33,6 +33,34 @@ test('artifact configuration stays opt-in, rejects mutable aliases and protected
   assert.throws(() => resolveSharedArtifacts({ node: shared }, [state]), /executable regular file/)
   chmodSync(shared, 0o777)
   assert.throws(() => resolveSharedArtifacts({dsh:shared},[state]),/world-writable/)
+})
+
+test('nested mount detection checks decoded mountpoints including same-device binds', () => {
+  const lines = [
+    '1 0 8:1 / / rw - ext4 /dev/sda1 rw',
+    '2 1 8:1 /other /opt/dsh\\040artifacts-extra/overlay rw - ext4 /dev/sda1 rw',
+    '3 1 8:1 /copy /opt/dsh\\040artifacts rw - ext4 /dev/sda1 rw',
+  ]
+  const root = '/opt/dsh artifacts'
+  assert.equal(hasNestedLinuxMount(root, lines.join('\n')), false)
+  lines.push('4 3 8:1 /state /opt/dsh\\040artifacts/app/inside rw - ext4 /dev/sda1 rw')
+  assert.equal(hasNestedLinuxMount(root, lines.join('\n')), true)
+})
+
+test('explicit npm pins require both entries inside the selected package', { skip: process.platform !== 'linux' }, (t) => {
+  const { base, dir } = fixture(t)
+  const npm = dir('npm/v1')
+  const bin = dir('npm/v1/bin')
+  writeFileSync(path.join(bin, 'npm-cli.js'), 'void 0')
+  assert.throws(() => resolveSharedArtifacts({ npm }, []), /Invalid RCM_SHARED_NPM_DIR/)
+  const external = path.join(base, 'npx.js')
+  writeFileSync(external, 'void 0')
+  const npx = path.join(bin, 'npx-cli.js')
+  symlinkSync(external, npx)
+  assert.throws(() => resolveSharedArtifacts({ npm }, []), /entry points must be inside/)
+  rmSync(npx)
+  symlinkSync('npm-cli.js', npx)
+  assert.equal(resolveSharedArtifacts({ npm }, []).npm, npm)
 })
 
 test('ordinary sandbox launches share identical read-only artifacts without a shared writable cache', { skip: process.platform !== 'linux' }, (t) => {
