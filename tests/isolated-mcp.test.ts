@@ -35,14 +35,16 @@ test('isolated MCP keeps all 18 tools and confines a coding workflow to its auth
     git(seed, 'add', 'sample.txt')
     git(seed, 'commit', '-m', 'seed')
     git(seed, 'push', bare, 'HEAD:refs/heads/main')
-    app = await startRemoteCodingServer(loadConfig({
+    const config = loadConfig({
       host: '127.0.0.1', port: 0, publicBaseUrl: origin, authMode: 'oauth21', oauthAdminPassword: owner,
       deploymentProfile: 'isolated', execBackend: 'sandbox', githubToken: 'fixture-unused-token',
       githubApiBaseUrl: 'https://api.github.com', allowedRepos: ['*'], allowProtectedBranchPush: false,
       oauthRedirectUri: 'https://gemini.google.com/oauth-redirect',
       dataDir: path.join(root, 'control'), workspaceDir: path.join(root, 'workspaces'),
-    }), { testLocalRemotes: new Map([[repo, bare]]) })
-    const base = app.baseUrl
+    })
+    const options = { testLocalRemotes: new Map([[repo, bare]]) }
+    app = await startRemoteCodingServer(config, options)
+    let base = app.baseUrl
     async function post(route: string, body: string | URLSearchParams, expected: number, headers: Record<string, string> = {}) {
       const response = await fetch(base + route, { method: 'POST', headers, body, redirect: 'manual' })
       assert.equal(response.status, expected)
@@ -107,6 +109,15 @@ test('isolated MCP keeps all 18 tools and confines a coding workflow to its auth
     assert.equal(push.isError, undefined, push.content[0].text)
     assert.equal(git(bare, 'show', `refs/heads/${branch}:sample.txt`), 'changed')
     assert.equal(git(bare, 'show', 'refs/heads/main:sample.txt'), 'start')
+
+    // Restart with existing state, already-issued OAuth clients, a completed job and a published checkout.
+    await app.close()
+    app = await startRemoteCodingServer(config, options)
+    base = app.baseUrl
+    assert.match((await call('read', { ...args, limit_lines:1 })).content[0].text,/changed/)
+    assert.match((await call('job_status', {job_id:jobId})).content[0].text,/status: succeeded/)
+    assert.equal((await call('job_status', {job_id:jobId},second)).isError,true)
+    assert.equal((await call('workspace_status', {workspace_id,storage:'capacity'})).isError,undefined)
   } finally {
     await app?.close()
     await fs.rm(root, { recursive: true, force: true })
