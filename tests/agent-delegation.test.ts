@@ -5,6 +5,8 @@ import path from 'node:path'
 import test, { type TestContext } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { assertSafeStartup, loadConfig } from '../src/config.js'
+import { createManualClient } from '../src/auth/client-registry.js'
+import { setWorkspaceGrant } from '../src/workspace/grants.js'
 import { createDshAgentAdapter } from '../src/delegation/dsh.js'
 import { DshEvents } from '../src/delegation/dsh.js'
 import { AgentManager, type AgentAdapter } from '../src/delegation/manager.js'
@@ -305,6 +307,7 @@ test('allowlisted dev-session clients can share an existing workspace-bound nati
   assert.equal(shared.workspace_association, workspace)
   assert.equal(shared.adopted_existing_session, true)
   assert.equal(shared.model_changed, false)
+  assert.ok((await manager.list('other', workspace)).bindings.some(item => item.session_id === shared.session_id && item.access === 'shared'))
   await assert.rejects(manager.adopt('other', { nativeSessionId: sharedNativeId, workspaceId: workspace }), /Owned workspace not found/)
   await assert.rejects(manager.adopt('third', { nativeSessionId: sharedNativeId }), /not authorized/)
 
@@ -376,6 +379,7 @@ test('native sessions bind without a Git workspace, preserve cwd, and can be unb
   assert.equal(adopted.migrated, false)
   assert.equal(adopted.workspace_id, null)
   assert.equal(adopted.cwd, originalCwd)
+  assert.ok((await manager.list(owner)).bindings.some(item => item.session_id === adopted.session_id))
   assert.deepEqual(adopted.native_permissions, { preset: 'danger-full-access', sandbox: 'danger-full-access', approval: 'never' })
   const turn = await manager.message(owner, adopted.session_id, 'non-git cwd')
   const status = await eventually(() => manager.status(owner, turn.task_id), item => item.status === 'completed')
@@ -712,4 +716,47 @@ test('legacy persisted antigravity tasks and sessions remain readable, non-resum
   await assert.rejects(manager.message(owner, legacyNativeSessionId, 'resume native'), /read-only|cannot be resumed/)
   await assert.rejects(manager.unbind(owner, legacyNativeSessionId), /read-only|preserved/)
   assert.equal(dshRunCalls, 0, 'legacy antigravity requests must never be routed onto DSH')
+})
+
+test('registered clients can delegate on an authorized shared checkout without taking ownership', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'rcm-shared-agent-'))
+  t.after(() => fs.rm(root, { recursive: true, force: true }))
+  const registry = path.join(root, 'clients')
+  await fs.mkdir(registry, { mode: 0o700 })
+  const first = await createManualClient(registry, 'First', 'https://example.test/first', path.join(root, 'first.json'))
+  const second = await createManualClient(registry, 'Second', 'https://example.test/second', path.join(root, 'second.json'))
+  const config = loadConfig({ dataDir: path.join(root, 'control'), workspaceDir: path.join(root, 'workspaces'),
+    oauthClientRegistry: registry, authMode: 'oauth21', deploymentProfile: 'isolated',
+    execBackend: 'local', allowUnsandboxedExec: true, workspaceSharing: 'explicit', allowedRepos: ['demo/repo'],
+    agentDevBridge: { socketPath: '/run/rcm-fixture/dev-bridge.sock', models: ['fixture'], defaultModel: 'fixture' } })
+  const store = new StateStore(config.dataDir)
+  await store.init()
+  const workspaces = new WorkspaceManager(config, store)
+  await workspaces.init()
+  const id = 'ws_' + 'a'.repeat(24)
+  const checkoutDir = path.join(config.workspaceDir, id, 'checkout')
+  await fs.mkdir(checkoutDir, { recursive: true })
+  const ws = { id, repository: 'demo/repo', baseRef: 'main', baseCommit: 'fixture', branch: 'task/fixture', task: 'fixture',
+    checkoutDir, createdAt: Date.now(), updatedAt: Date.now(), principal: first }
+  await store.saveWorkspace(ws)
+  const manager = new AgentManager(config, workspaces, {
+    id: 'dsh', models: ['fixture'], defaultModel: 'fixture',
+    async snapshot() { return { changes: [] } },
+    async run({ principal, workspace, emit }) {
+      assert.equal(principal, second)
+      assert.equal(workspace?.principal, first)
+      await emit({ kind: 'session', nativeSessionId: nativeId })
+      return { exitCode: 0 }
+    },
+  })
+  await manager.init()
+  t.after(() => manager.close())
+  await assert.rejects(manager.submit(second, { workspaceId: id, prompt: 'test' }), /not found/)
+  await setWorkspaceGrant(registry, ws, second, true)
+  const started = await manager.submit(second, { workspaceId: id, prompt: 'test' })
+  await eventually(() => manager.status(second, started.task_id), item => item.status === 'completed')
+  assert.ok((await manager.list(second, id)).sessions.some(item => item.session_id === started.session_id))
+  assert.equal((await manager.list(first, id)).tasks.length, 0)
+  await setWorkspaceGrant(registry, ws, second, false)
+  await assert.rejects(manager.message(second, started.session_id, 'revoked'), /not found/)
 })

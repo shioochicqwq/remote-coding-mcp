@@ -161,7 +161,7 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
     { name: 'remote-coding-mcp', version: SERVICE_VERSION },
     { instructions: deps.config.deploymentProfile === 'preview'
       ? 'Read-only deployment preview. Only workspace listing is available; command execution and GitHub operations are disabled.'
-      : SERVER_INSTRUCTIONS + (deps.agents ? ' Use agent_capabilities and agent_submit for delegated implementation on an owned workspace; poll agent_status and review independently.' : '') },
+      : SERVER_INSTRUCTIONS + (deps.agents ? ' Use agent_capabilities and agent_submit for delegated implementation on an accessible workspace; poll agent_status and review independently.' : '') },
   )
   const activeProvider: RuntimeProviderId = deps.activeProvider ?? deps.config.runtimeProvider
   const activeExternal = activeProvider === 'native' ? undefined : deps.runtimes?.get(activeProvider)

@@ -379,14 +379,16 @@ export class AgentManager {
     return next
   }
 
-  private async ownerWorkspace(principal: string, workspaceId: string): Promise<WorkspaceRecord> {
+  private async ownerWorkspace(principal: string, workspaceId: string, allowShared = false): Promise<WorkspaceRecord> {
     const unavailable = () => new Error('Owned workspace not found.')
     if (typeof principal !== 'string' || !principal || principal.length > 256 || !WORKSPACE_ID.test(workspaceId)) throw unavailable()
     try {
       if (this.config.oauthClientRegistry && !(await listManualClients(this.config.oauthClientRegistry))
         .some(client => client.clientId === principal)) throw unavailable()
       const ws = await this.workspaces.requireWorkspace(workspaceId, principal)
-      if (ws.id !== workspaceId || ws.principal !== principal ||
+      // In isolated mode requireWorkspace already checks registry membership and the current sharing policy.
+      const shared = allowShared && this.config.deploymentProfile === 'isolated' && Boolean(this.config.oauthClientRegistry) && ws.principal !== undefined
+      if (ws.id !== workspaceId || (!shared && ws.principal !== principal) ||
           path.resolve(ws.checkoutDir) !== path.resolve(this.config.workspaceDir, workspaceId, 'checkout')) throw unavailable()
       return ws
     } catch { throw unavailable() }
@@ -416,7 +418,7 @@ export class AgentManager {
 
   private async sessionWorkspace(principal: string, workspaceId: string, session: Session): Promise<WorkspaceRecord> {
     return session.principal === principal
-      ? this.ownerWorkspace(principal, workspaceId)
+      ? this.ownerWorkspace(principal, workspaceId, true)
       : this.sharedSessionWorkspace(principal, workspaceId, session)
   }
 
@@ -481,6 +483,7 @@ export class AgentManager {
       cwd = session.cwd
       if (binding === 'workspace') {
         if (!workspaceId) throw new Error('Workspace-bound Agent session is unavailable.')
+        if (input.workspaceId !== undefined && input.workspaceId !== workspaceId) throw new Error('Agent session belongs to a different workspace.')
         ws = await this.sessionWorkspace(principal, workspaceId, session)
       } else if (isLegacyPersistedHarness(session.harness)) {
         throw new Error(`Legacy ${session.harness} sessions are read-only and cannot be resumed because the transitional adapter has been removed. Start a new session with the dsh harness instead.`)
@@ -491,7 +494,7 @@ export class AgentManager {
       }
     } else {
       if (!input.workspaceId) throw new Error('workspace_id is required for a new Agent session.')
-      ws = await this.ownerWorkspace(principal, input.workspaceId)
+      ws = await this.ownerWorkspace(principal, input.workspaceId, true)
       binding = 'workspace'
       workspaceId = ws.id
       cwd = ws.checkoutDir
@@ -1035,7 +1038,7 @@ export class AgentManager {
         if (session && this.canAccessSession(principal, session)) {
           await this.sessionWorkspace(principal, task.workspaceId, session)
         } else {
-          await this.ownerWorkspace(principal, task.workspaceId)
+          await this.ownerWorkspace(principal, task.workspaceId, true)
         }
       } catch { throw new Error('Agent task not found.') }
     } else if (!isLegacyPersistedHarness(task.harness) && !this.canBind(task.harness, principal)) {
@@ -1134,7 +1137,7 @@ export class AgentManager {
     const max = boundedInteger(limit, 20, MAX_LIST, 1)
     if (workspaceId !== undefined) {
       let owned = true
-      try { await this.ownerWorkspace(principal, workspaceId) } catch { owned = false }
+      try { await this.ownerWorkspace(principal, workspaceId, true) } catch { owned = false }
       if (!owned) {
         const shared = [...this.sessions.values()].find(session => session.workspaceId === workspaceId &&
           session.principal !== principal && this.canAccessSession(principal, session))
@@ -1159,7 +1162,7 @@ export class AgentManager {
         if (binding === 'workspace') {
           allowed = sharedTask
             ? await this.sharedSessionWorkspace(principal, task.workspaceId!, session!).then(() => true, () => false)
-            : workspaceId !== undefined || await this.ownerWorkspace(principal, task.workspaceId!).then(() => true, () => false)
+            : workspaceId !== undefined || await this.ownerWorkspace(principal, task.workspaceId!, true).then(() => true, () => false)
         } else {
           allowed = legacy ? true : this.canBind(task.harness, principal)
         }
@@ -1195,7 +1198,24 @@ export class AgentManager {
           ![...this.pending.values()].some(item => item.sessionId === task.session_id),
       }
     })
-    return { tasks: compact, sessions }
+    // Bindings are independent of recent task history. An adopted conversation is discoverable
+    // immediately, including after reconnect, without exposing another client's task records.
+    const bindings: Session[] = []
+    for (const session of [...this.sessions.values()].sort((a, b) => b.updatedAt - a.updatedAt)) {
+      if (!session.nativeId || (workspaceId !== undefined && session.workspaceId !== workspaceId) ||
+          !this.canAccessSession(principal, session) || isLegacyPersistedHarness(session.harness) ||
+          !this.canUse(session.harness, principal)) continue
+      if (session.binding === 'workspace') {
+        if (!session.workspaceId || !await this.sessionWorkspace(principal, session.workspaceId, session).then(() => true, () => false)) continue
+      } else if (!this.canBind(session.harness, principal)) continue
+      bindings.push(session)
+      if (bindings.length >= max) break
+    }
+    await this.refreshNativeSessions(bindings.filter(session => !uniqueSessions.has(session.id)))
+    return { tasks: compact, sessions, bindings: bindings.map(session => ({
+      ...this.adoptionSummary(session, principal),
+      busy: [...this.pending.values()].some(item => item.sessionId === session.id),
+    })) }
 
   }
 
