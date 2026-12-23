@@ -290,6 +290,15 @@ export function mountApp(root: HTMLElement): void {
       }
     },
 
+    async setClientAccess(clientId, access) {
+      store.setState({ actionError: null })
+      try {
+        await api.setClientAccess(clientId, access)
+      } catch (err) {
+        store.setState({ actionError: handleApiError(err, 'Failed to change client access.') })
+      } finally { await actions.loadClients() }
+    },
+
     async loadLogs(lines?: number) {
       const targetLines = lines ?? store.getState().logLines
       store.setState({ refreshingLogs: true, logLines: targetLines, actionError: null })

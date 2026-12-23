@@ -1,5 +1,7 @@
 # Agent delegation / 远程 Agent 委派
 
+Normal delegation uses the current workspace sharing policy: a registered development client can start its own Agent session on a checkout it can access. The session owner and task initiator remain separate from workspace ownership. `agent_list.bindings` discovers already bound conversations even before their first RCM task; native adoption and explicit cwd migration retain their existing authorization requirements.
+
 `agent_submit` runs a **complete local DSH coding agent** in a persistent RCM workspace. DSH chooses and runs its own tools and owns its conversation. RCM dispatches turns, holds an exclusive workspace write lease, and reports bounded progress and observed results back over MCP. This is separate from `runtime_provider` (the working tools exposed by an MCP route).
 
 ## Operator setup

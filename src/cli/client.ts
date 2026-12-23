@@ -731,6 +731,13 @@ function parseClientAccess(value: string): ClientAccess {
   return value
 }
 
+export async function setRegisteredClientAccess(layout: Layout, id: string, access: ClientAccess): Promise<void> {
+  if (!isRoot() && (isSystemPath(layout.etc) || isSystemPath(registryDir(layout)))) {
+    throw new CliError('Changing a system client requires root.', 'Re-run with sudo.')
+  }
+  await setManualClientAccess(registryDir(layout), id, access)
+}
+
 async function runClientAccess(argv: readonly string[]): Promise<number> {
   const parsed = parseFlags(argv, { ...LAYOUT_FLAGS, json: 'boolean', help: 'boolean' })
   if (booleanFlag(parsed.flags, 'help')) { console.log(clientHelp()); return 0 }
@@ -738,10 +745,7 @@ async function runClientAccess(argv: readonly string[]): Promise<number> {
   const [id, value] = parsed.positional
   const access = parseClientAccess(value)
   const layout = layoutFromFlags(parsed.flags)
-  if (!isRoot() && (isSystemPath(layout.etc) || isSystemPath(registryDir(layout)))) {
-    throw new CliError('Changing a system client requires root.', 'Re-run with sudo.')
-  }
-  await setManualClientAccess(registryDir(layout), id, access)
+  await setRegisteredClientAccess(layout, id, access)
   const output = createOutput(booleanFlag(parsed.flags, 'json'))
   if (parsed.flags.json) output.jsonOut({ client_id: id, access })
   else output.line(`OAuth client ${id}: ${access}. No service restart is required.`)

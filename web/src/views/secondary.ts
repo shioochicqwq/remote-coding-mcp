@@ -13,7 +13,7 @@ export function renderWorkspacesView(state: AppState, actions: AppActions): HTML
         'div',
         null,
         el('h1', { className: 'page-title' }, 'Workspaces'),
-        el('p', { className: 'page-subtitle' }, 'Read-only view of persistent coding workspaces on this host.'),
+        el('p', { className: 'page-subtitle' }, 'Persistent coding workspaces, including archived checkouts.'),
       ),
       el(
         'button',
@@ -59,11 +59,13 @@ export function renderWorkspacesView(state: AppState, actions: AppActions): HTML
               el(
                 'div',
                 { className: 'item-title' },
-                el('span', { className: 'mono' }, ws.repo),
+                el('span', null, ws.task || ws.repo),
+                ws.group ? badge(ws.group, 'neutral') : null,
+                ws.archivedAt ? badge('Archived', 'neutral') : null,
                 badge(ws.status, ws.status === 'running' ? 'info' : 'neutral'),
                 badge(ws.runtime, 'neutral'),
               ),
-              el('div', { className: 'item-detail mono' }, `${ws.id} · ${ws.branch}`),
+              el('div', { className: 'item-detail mono' }, `${ws.repo} · ${ws.id} · ${ws.branch}`),
               ws.updatedAt ? el('div', { className: 'form-hint' }, `Updated ${formatTimestamp(ws.updatedAt)}`) : null,
             ),
           ),
@@ -227,6 +229,15 @@ export function renderClientsView(state: AppState, actions: AppActions): HTMLEle
                 el('dd', null, formatTimestamp(client.createdAt)),
                 el('dt', null, 'Last Seen'),
                 el('dd', null, formatTimestamp(client.lastSeenAt)),
+                client.access ? el('dt', null, 'Access') : null,
+                client.access ? el('dd', null,
+                  badge(client.access === 'read-only' ? 'Read only' : 'Development', 'neutral'),
+                  client.accessEditable ? el('button', { type: 'button', className: 'btn btn-sm',
+                    onClick: e => {
+                      (e.currentTarget as HTMLButtonElement).disabled = true
+                      void actions.setClientAccess(client.clientId, client.access === 'read-only' ? 'development' : 'read-only')
+                    } }, client.access === 'read-only' ? 'Allow development' : 'Make read only') : null,
+                ) : null,
                 el('dt', null, 'Client Secret'),
                 el(
                   'dd',

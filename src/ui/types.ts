@@ -166,6 +166,9 @@ export interface WorkspaceItemDto {
   branch: string
   runtime: string
   status: 'running' | 'idle' | 'unknown'
+  task?: string
+  group?: string
+  archivedAt?: string
   updatedAt?: string
 }
 
@@ -197,6 +200,8 @@ export interface RuntimesDto {
 export interface ClientItemDto {
   clientId: string
   clientName: string
+  access?: 'read-only' | 'development'
+  accessEditable?: boolean
   redirectUri: string
   createdAt: string
   hasRevealableSecret: boolean

@@ -10,7 +10,15 @@ Remote Coding MCP (RCM) is a self-hosted remote coding MCP server. You don't nee
 - **Execute:** Persistent workspaces, file tools, shell jobs, GitHub collaboration, and Native / Pi / Codex / DSH tool layers.
 - **Deploy:** Linux sandbox and long-running service; experimental native foreground connections on macOS, Windows, and Termux.
 
-> The current main branch includes the new WebUI and Quick Connect. The latest published GitHub Release (v0.3.0) does not include them yet. Build from source below to try the new features.
+> See [GitHub Releases](https://github.com/shioochicqwq/remote-coding-mcp/releases) for prebuilt artifacts, platform support and release notes, or build from source below.
+
+## Access and workspaces
+
+Choose **Development** (default) or **Read only** per OAuth connection in Clients or with `rcm client access <client-id> read-only|development`. This controls MCP writes, independently of the execution sandbox or Full Access setting. Downgrading affects existing tokens immediately; a read-only grant must authorize again to gain write access.
+
+Registered clients share workspaces by default. Set `WORKSPACE_SHARING=explicit` for individual grants. Use `workspace_manage` to rename, group, archive, restore or fast-forward a checkout. Archiving retains files and sessions; use `list_workspaces(include_archived=true)` to find archived entries. `workspace_status(compare_published=true)` distinguishes known remote status from unavailable counts.
+
+Agents can start turns in accessible workspaces. `agent_list` also exposes accessible native bindings independently of recent task history. Native host session access and individual task control remain separately authorized.
 
 ## Getting Started
 

@@ -29,6 +29,8 @@ interface WorkspaceRecord {
   repository?: unknown
   branch?: unknown
   task?: unknown
+  group?: unknown
+  archivedAt?: unknown
   runtimeProvider?: unknown
   checkoutDir?: unknown
   updatedAt?: unknown
@@ -40,6 +42,9 @@ export interface SanitizedWorkspaceSummary {
   branch: string
   runtime: string
   status: 'running' | 'idle' | 'unknown'
+  task?: string
+  group?: string
+  archivedAt?: string
   updatedAt?: string
 }
 
@@ -153,6 +158,9 @@ export async function listWorkspaceSummaries(layout: Layout, explicitDataDir?: s
         branch,
         runtime,
         status,
+        ...(typeof record.task === 'string' && record.task ? { task: record.task } : {}),
+        ...(typeof record.group === 'string' && record.group ? { group: record.group } : {}),
+        ...(typeof record.archivedAt === 'number' && Number.isFinite(record.archivedAt) ? { archivedAt: new Date(record.archivedAt).toISOString() } : {}),
         ...(updatedMs !== null ? { updatedAt: new Date(updatedMs).toISOString() } : {}),
       }
       return { item, sortKey: updatedMs ?? 0 }
