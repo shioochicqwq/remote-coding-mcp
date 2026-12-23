@@ -10,7 +10,7 @@ import { startRemoteCodingServer } from '../src/server.js'
 
 const repo = 'demo/isolated-fixture'
 
-test('isolated MCP keeps all 18 tools and confines a coding workflow to its authorized workspace', {
+test('isolated MCP keeps all 19 tools and confines a coding workflow to its authorized workspace', {
   skip: process.env.RCM_TEST_BWRAP !== '1', timeout: 30_000,
 }, async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'rcm-isolated-'))
@@ -82,7 +82,7 @@ test('isolated MCP keeps all 18 tools and confines a coding workflow to its auth
       })).json() as { result: { tools?: { name: string }[]; isError?: boolean; content: { text: string }[] } }
     }
     const allTools = (await rpc('tools/list', {})).result.tools!.map(t => t.name)
-    assert.equal(allTools.length, 18)
+    assert.equal(allTools.length, 19)
     for (const name of ['exec', 'push_branch', 'github_create_pr', 'batch_edit']) assert.ok(allTools.includes(name))
     const readTools = (await rpc('tools/list', {}, readOnly)).result.tools!.map(t => t.name)
     assert.ok(readTools.includes('read') && !readTools.includes('exec') && !readTools.includes('push_branch'))

@@ -12,6 +12,9 @@ export interface WorkspaceRecord {
   baseRef: string
   branch: string
   task: string
+  /** Organization only: archived checkouts retain all data. */
+  group?: string
+  archivedAt?: number
   /** Bound coding harness provider captured at creation time; legacy records default to 'native'. */
   runtimeProvider?: RuntimeProviderId
   checkoutDir: string

@@ -161,7 +161,7 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
     { name: 'remote-coding-mcp', version: SERVICE_VERSION },
     { instructions: deps.config.deploymentProfile === 'preview'
       ? 'Read-only deployment preview. Only workspace listing is available; command execution and GitHub operations are disabled.'
-      : SERVER_INSTRUCTIONS + (deps.agents ? ' Use agent_capabilities and agent_submit for delegated implementation on an owned workspace; poll agent_status and review independently.' : '') },
+      : SERVER_INSTRUCTIONS + (deps.agents ? ' Use agent_capabilities and agent_submit for delegated implementation on an accessible workspace; poll agent_status and review independently.' : '') },
   )
   const activeProvider: RuntimeProviderId = deps.activeProvider ?? deps.config.runtimeProvider
   const activeExternal = activeProvider === 'native' ? undefined : deps.runtimes?.get(activeProvider)
@@ -315,7 +315,8 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
     {
       title: 'List Workspaces',
       description:
-        'List all persistent workspaces with their workspace_id, repository, task branch, base commit, and timestamps so previous tasks can be resumed across sessions.',
+        'List active persistent workspaces. Set include_archived to find archived workspaces; their files and sessions are retained.',
+      inputSchema: { include_archived: z.boolean().optional() },
       annotations: {
         readOnlyHint: true,
         destructiveHint: false,
@@ -323,15 +324,17 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
         openWorldHint: false,
       },
     },
-    async () => {
+    async (args) => {
       try {
-        const list = await deps.workspaces.listWorkspaces(access.principal)
+        const list = await deps.workspaces.listWorkspaces(access.principal, args.include_archived ?? false)
         const summary = list.map((ws) => ({
           workspace_id: ws.id,
           repository: ws.repository,
           branch: ws.branch,
           base_commit: ws.baseCommit.slice(0, 10),
           task: ws.task,
+          group: ws.group,
+          archived_at: ws.archivedAt === undefined ? null : new Date(ws.archivedAt).toISOString(),
           runtime_provider: ws.runtimeProvider ?? 'native',
           updated_at: new Date(ws.updatedAt).toISOString(),
         }))
@@ -350,6 +353,7 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
         'Return Git status or, with storage set, a no-write disk capacity/breakdown report (no Git or job required).',
       inputSchema: {
         workspace_id: z.string().min(1).describe('Workspace ID from open_workspace or list_workspaces.'),
+        compare_published: z.boolean().optional().describe('Compare HEAD against the assigned published branch; counts are unknown if its tip is not in the checkout.'),
         storage: z.enum(['capacity','breakdown']).optional().describe('Skip Git; inspect volume capacity or add a bounded allocated-byte inventory (not a deletion list).'),
       },
       annotations: {
@@ -373,7 +377,7 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
             return textOk(JSON.stringify({ volumes, usage:null, breakdownUnavailable:true }))
           }
         }
-        const st = await deps.workspaces.getWorkspaceStatus(args.workspace_id, access.principal)
+        const st = await deps.workspaces.getWorkspaceStatus(args.workspace_id, access.principal, args.compare_published)
         return textOk(
           [
             `workspace_id: ${st.workspace.id}`,
@@ -383,6 +387,8 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
             `branch: ${st.currentBranch} (assigned: ${st.workspace.branch})`,
             `head: ${st.headCommit} | base: ${st.workspace.baseCommit.slice(0, 10)} (${st.aheadBehind})`,
             `dirty: ${st.dirty}`,
+            `archived: ${st.workspace.archivedAt !== undefined}`,
+            ...(st.published ? [`published: ${JSON.stringify(st.published)}`] : []),
             '--- git status --porcelain ---',
             st.shortStatus || '(clean)',
             '--- recent commits ---',
@@ -392,6 +398,32 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
       } catch (err) {
         return textErr(err)
       }
+    },
+  )
+
+  addTool(
+    'workspace_manage',
+    {
+      title: 'Manage Workspace',
+      description: 'Rename, group, archive, restore, or fast-forward an accessible workspace. Archive only hides it from default lists; it never deletes files. Sync only fast-forwards a clean checkout.',
+      inputSchema: {
+        workspace_id: z.string().min(1),
+        action: z.enum(['rename', 'group', 'archive', 'restore', 'sync']),
+        value: z.string().max(160).optional().describe('Display name or group; empty group clears its label.'),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+    },
+    async args => {
+      try {
+        if (args.action === 'sync') {
+          const result = await deps.workspaces.withAuthorizedWorkspace(args.workspace_id, access.principal,
+            ws => deps.workspaces.syncAssignedBranch(ws))
+          return textOk(JSON.stringify(result, null, 2))
+        }
+        const ws = await deps.workspaces.manageWorkspace(args.workspace_id, access.principal, args)
+        return textOk(JSON.stringify({ workspace_id: ws.id, task: ws.task, group: ws.group ?? null,
+          archived_at: ws.archivedAt === undefined ? null : new Date(ws.archivedAt).toISOString() }, null, 2))
+      } catch (err) { return textErr(err) }
     },
   )
 

@@ -198,6 +198,7 @@ export interface AppActions {
   loadWorkspaces: () => Promise<void>
   loadRuntimes: () => Promise<void>
   loadClients: () => Promise<void>
+  setClientAccess: (clientId: string, access: 'read-only' | 'development') => Promise<void>
   loadLogs: (lines?: number) => Promise<void>
   requestStopToggle: (open: boolean) => void
   confirmStopConnection: () => Promise<void>

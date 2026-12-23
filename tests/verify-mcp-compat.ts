@@ -65,9 +65,11 @@ async function main() {
 
     const toolsRes = await rpc(srv.baseUrl, 'tools/list', {})
     const tools = toolsRes.result.tools as Array<any>
-    assert.equal(tools.length, 18)
+    assert.equal(tools.length, 19)
     for (const [name, fields] of Object.entries({
       open_workspace: ['runtime_provider'],
+      list_workspaces: ['include_archived'],
+      workspace_status: ['compare_published'],
       read: ['offset_line', 'offset_byte', 'encoding', 'max_bytes'],
       grep: ['literal', 'offset_matches'],
       exec: ['sync_wait_ms', 'max_output_bytes', 'stdin_open'],

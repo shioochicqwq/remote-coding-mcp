@@ -10,7 +10,23 @@ Remote Coding MCP（RCM）是一个自托管的远程编码 MCP 服务。无需�
 - **执行**：持久化工作区、文件工具、Shell、GitHub 协作，以及 Native / Pi / Codex / DSH 工具层。
 - **部署**：Linux 沙箱与长期服务，macOS、Windows、Termux 原生前台连接（实验性）。
 
-> 当前 main 已包含新版 WebUI 和 Quick Connect；GitHub 最新正式 Release（v0.3.0）尚未包含这些功能。体验新版请按下面的源码构建步骤操作。
+> 预构建安装包、版本变更及平台支持见 [GitHub Releases](https://github.com/shioochicqwq/remote-coding-mcp/releases)。下面的源码构建方式同样适用。
+
+## 权限与工作区
+
+每个 OAuth 连接只有两种访问等级：**Development**（默认）或 **Read only**。它们决定 MCP 能否执行写操作，与 Linux 沙箱 / Full Access 的执行环境独立。可在本地 Clients 页面或通过 CLI 管理：
+
+```bash
+rcm client list
+rcm client access <client-id> read-only
+rcm client access <client-id> development
+```
+
+降级立即限制现有 token，升级不扩大已签发的只读授权，需要重新授权才能获得写权限。原生 DSH 历史与宿主目录仍由原生会话授权控制。
+
+工作区默认在已注册连接之间共享；需要隔离时设 `WORKSPACE_SHARING=explicit` 并按需授予工作区。MCP 的 `workspace_manage` 提供改名、分组、归档、恢复和 fast-forward 同步，归档不删除文件，`list_workspaces(include_archived=true)` 可以找回。使用 `workspace_status(compare_published=true)` 查询远端分支与本地 HEAD 的差异；如果缺少对象，明确返回未知，而不是把未知当作同步完成。
+
+Agent 可以在有权访问的工作区启动任务；原生会话绑定与工作区任务是不同概念，`agent_list` 的 bindings 可找回已绑定但尚未派发任务的会话。任务日志与控制权仍独立于工作区共享。
 
 ## 快速开始
 

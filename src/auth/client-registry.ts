@@ -9,6 +9,27 @@ const CLIENT_GENERATION = /^[a-f0-9]{24}$/
 const CLIENT_LIMIT = 128
 const CALLBACK_FIELDS = new Set(['code', 'state', 'error', 'error_description', 'error_uri', 'iss'])
 
+export type ClientAccess = 'read-only' | 'development'
+export type ClientScope = 'mcp:read' | 'mcp:write'
+
+export function scopesForAccess(access: ClientAccess): ClientScope[] {
+  if (access === 'read-only') return ['mcp:read']
+  if (access === 'development') return ['mcp:read', 'mcp:write']
+  throw new Error('Access must be read-only or development.')
+}
+
+/** Legacy registrations keep their original scope ceiling. The OAuth grant may be narrower. */
+export function clientAccess(client: ManualClient): ClientAccess {
+  return client.allowedScopes === undefined || client.allowedScopes.includes('mcp:write')
+    ? 'development' : 'read-only'
+}
+
+export function intersectClientScope(client: ManualClient, requested: string): string | null {
+  const allowed = new Set<ClientScope>(client.allowedScopes ?? scopesForAccess('development'))
+  const effective = [...new Set(requested.split(' '))].filter(scope => allowed.has(scope as ClientScope))
+  return effective.length ? effective.join(' ') : null
+}
+
 export interface ManualClient {
   clientId: string
   clientSecretHash: string
@@ -17,6 +38,8 @@ export interface ManualClient {
   createdAt: number
   // Missing on legacy registrations; rotated clients have a new generation.
   credentialGeneration?: string
+  /** Owner-configured ceiling; omitted in old registrations. */
+  allowedScopes?: ClientScope[]
 }
 
 export function validManualRedirect(uri: string): boolean {
@@ -63,7 +86,11 @@ export async function listManualClients(dir: string): Promise<ManualClient[]> {
           typeof data.clientName !== 'string' || !validName(data.clientName) || !Array.isArray(data.redirectUris) ||
           data.redirectUris.length !== 1 || typeof data.redirectUris[0] !== 'string' || !validManualRedirect(data.redirectUris[0]) ||
           !Number.isSafeInteger(data.createdAt) || (data.credentialGeneration !== undefined &&
-            (typeof data.credentialGeneration !== 'string' || !CLIENT_GENERATION.test(data.credentialGeneration)))) {
+            (typeof data.credentialGeneration !== 'string' || !CLIENT_GENERATION.test(data.credentialGeneration))) ||
+          (data.allowedScopes !== undefined && (!Array.isArray(data.allowedScopes) ||
+            !data.allowedScopes.includes('mcp:read') || data.allowedScopes.length > 2 ||
+            new Set(data.allowedScopes).size !== data.allowedScopes.length ||
+            data.allowedScopes.some(scope => scope !== 'mcp:read' && scope !== 'mcp:write')))) {
         throw new Error('Invalid OAuth client registry record')
       }
       results.push(data)
@@ -74,7 +101,8 @@ export async function listManualClients(dir: string): Promise<ManualClient[]> {
   return results
 }
 
-export async function createManualClient(dir: string, name: string, uri: string, output: string): Promise<string> {
+export async function createManualClient(dir: string, name: string, uri: string, output: string, access: ClientAccess = 'development'): Promise<string> {
+  const allowedScopes = scopesForAccess(access)
   const clientName = name.trim()
   if (!validName(clientName)) throw new Error('Client name must contain 1–128 visible characters')
   if (!validManualRedirect(uri)) throw new Error('Use an exact HTTPS callback or an explicit-port HTTP loopback callback, without user info or fragment')
@@ -92,7 +120,7 @@ export async function createManualClient(dir: string, name: string, uri: string,
   const secret = crypto.randomBytes(24).toString('base64url')
   const record: ManualClient = {
     clientId, clientSecretHash: crypto.createHash('sha256').update(secret).digest('base64url'),
-    clientName, redirectUris: [uri], createdAt: Date.now(),
+    clientName, redirectUris: [uri], createdAt: Date.now(), allowedScopes,
   }
   await fs.writeFile(output, JSON.stringify({ name: clientName, redirect_uri: uri, client_id: clientId, client_secret: secret }, null, 2) + '\n',
     { mode: 0o600, flag: 'wx' })
@@ -188,6 +216,36 @@ export async function rotateManualClient(dir: string, id: string, uri: string, o
       throw err
     } finally {
       if (ownsStage) await fs.unlink(temp).catch(() => {})
+    }
+  })
+}
+
+export async function setManualClientAccess(dir: string, id: string, access: ClientAccess): Promise<void> {
+  const allowedScopes = scopesForAccess(access)
+  await withClientLock(dir, id, async () => {
+    const prior = (await listManualClients(dir)).find(client => client.clientId === id)
+    if (!prior) throw new Error('OAuth client is no longer registered')
+    const destination = fileFor(dir, id)
+    const previous = await fs.lstat(destination)
+    const stagePath = path.join(dir, `.${id}.${crypto.randomBytes(12).toString('hex')}.tmp`)
+    let created = false
+    try {
+      const stage = await fs.open(stagePath, 'wx', 0o640)
+      created = true
+      try {
+        if (process.platform !== 'win32') {
+          const stat = await stage.stat()
+          if (stat.uid !== previous.uid || stat.gid !== previous.gid) await stage.chown(previous.uid, previous.gid)
+          await stage.chmod(previous.mode & 0o777)
+        }
+        await stage.writeFile(JSON.stringify({ ...prior, allowedScopes }) + '\n')
+        await stage.sync()
+      } finally { await stage.close() }
+      if (process.platform === 'win32') assertWindowsPrivatePaths([stagePath])
+      await fs.rename(stagePath, destination)
+      created = false
+    } finally {
+      if (created) await fs.unlink(stagePath).catch(() => {})
     }
   })
 }

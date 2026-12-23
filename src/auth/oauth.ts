@@ -15,7 +15,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import path from 'node:path'
 import type { ServerConfig } from '../config.js'
 import { withFileMutationQueue } from '../runtime/pareto-edit.js'
-import { CLIENT_ID, listManualClients, type ManualClient } from './client-registry.js'
+import { CLIENT_ID, intersectClientScope, listManualClients, type ManualClient } from './client-registry.js'
 
 type RegisteredClient = ManualClient
 
@@ -282,7 +282,7 @@ async function readOAuthParams(req: IncomingMessage): Promise<URLSearchParams | 
 }
 
 type TokenResponse =
-  | { error: 'invalid_client' | 'invalid_grant' | 'temporarily_unavailable' }
+  | { error: 'invalid_client' | 'invalid_grant' | 'invalid_scope' | 'temporarily_unavailable' }
   | { access_token: string; token_type: 'Bearer'; expires_in: number; refresh_token: string; scope: string }
 
 export interface OAuthServiceOptions {
@@ -382,7 +382,9 @@ export class OAuthService {
     const now = Date.now()
     // A revoked client must invalidate its tokens immediately, not only at the next prune.
     if (!rec || !state.clients[rec.clientId] || now >= rec.accessExpiresAt || now >= rec.refreshExpiresAt) return null
-    return { principal: rec.clientId, canWrite: this.config.deploymentProfile !== 'preview' && rec.scope.split(' ').includes('mcp:write') }
+    const scope = intersectClientScope(state.clients[rec.clientId], rec.scope)
+    if (!scope) return null
+    return { principal: rec.clientId, canWrite: this.config.deploymentProfile !== 'preview' && scope.split(' ').includes('mcp:write') }
   }
 
   private async issueCode(res: ServerResponse, input: {
@@ -393,12 +395,14 @@ export class OAuthService {
     const error = await this.mutateState((state) => {
       const client = state.clients[clientId]
       if (!client?.redirectUris.includes(redirectUri) || !this.allowsRedirect(redirectUri)) return { result: 'invalid_client' }
+      const effectiveScope = intersectClientScope(client, scope)
+      if (!effectiveScope) return { result: 'invalid_scope' }
       const codes = Object.values(state.codes)
       if (codes.length >= CODE_LIMIT || (this.config.oauthClientRegistry && codes.filter(entry => entry.clientId === clientId).length >= 32)) {
         return { result: 'temporarily_unavailable' }
       }
       state.codes[sha256Base64Url(code)] = {
-        clientId, credentialGeneration: client.credentialGeneration, redirectUri, codeChallenge, scope,
+        clientId, credentialGeneration: client.credentialGeneration, redirectUri, codeChallenge, scope: effectiveScope,
         expiresAt: Date.now() + CONSENT_TTL_MS,
       }
       return { result: null, changed: true }
@@ -526,7 +530,7 @@ export class OAuthService {
       const stateParam = url.searchParams.get('state') ?? ''
       const codeChallenge = url.searchParams.get('code_challenge') ?? ''
       const codeChallengeMethod = url.searchParams.get('code_challenge_method') ?? ''
-      const scope = oauthScope(url.searchParams.get('scope') ?? DEFAULT_SCOPE)
+      let scope = oauthScope(url.searchParams.get('scope') ?? DEFAULT_SCOPE)
       if (scope === null) {
         sendJson(res, 400, { error: 'invalid_scope' })
         return true
@@ -537,6 +541,11 @@ export class OAuthService {
       const client = state.clients[clientId]
       if (!client || !client.redirectUris.includes(redirectUri) || !this.allowsRedirect(redirectUri)) {
         sendJson(res, 400, { error: 'invalid_client', error_description: 'Unknown client_id or redirect_uri.' })
+        return true
+      }
+      scope = intersectClientScope(client, scope)
+      if (!scope) {
+        sendJson(res, 400, { error: 'invalid_scope' })
         return true
       }
       if (responseType !== 'code' || !S256_CHALLENGE.test(codeChallenge) || codeChallengeMethod !== 'S256' || stateParam.length > 1024) {
@@ -651,6 +660,8 @@ export class OAuthService {
               !PKCE_VERIFIER.test(codeVerifier) || !timingSafeStrEqual(sha256Base64Url(codeVerifier), rec.codeChallenge)) {
             return { result: { error: 'invalid_grant' } }
           }
+          const effectiveScope = intersectClientScope(client, rec.scope)
+          if (!effectiveScope) return { result: { error: 'invalid_scope' } }
           if (Object.keys(s.tokens).length >= GRANT_LIMIT) {
             return { result: { error: 'temporarily_unavailable' } }
           }
@@ -665,7 +676,7 @@ export class OAuthService {
             refreshHash,
             clientId: rec.clientId,
             credentialGeneration: client.credentialGeneration,
-            scope: rec.scope,
+            scope: effectiveScope,
             accessExpiresAt: now + this.config.oauthAccessTtlSec * 1000,
             refreshExpiresAt: now + this.config.oauthRefreshTtlSec * 1000,
           }
@@ -678,7 +689,7 @@ export class OAuthService {
               token_type: 'Bearer',
               expires_in: this.config.oauthAccessTtlSec,
               refresh_token: refreshToken,
-              scope: rec.scope,
+              scope: effectiveScope,
             },
           }
         })
@@ -705,6 +716,8 @@ export class OAuthService {
           if (!oldRec || oldRec.clientId !== client.clientId || Date.now() >= oldRec.refreshExpiresAt) {
             return { result: { error: 'invalid_grant' } }
           }
+          const effectiveScope = intersectClientScope(client, oldRec.scope)
+          if (!effectiveScope) return { result: { error: 'invalid_scope' } }
           delete s.tokens[oldAccessHash]
           const newAccess = crypto.randomBytes(32).toString('base64url')
           const newAccessHash = sha256Base64Url(newAccess)
@@ -712,6 +725,7 @@ export class OAuthService {
           // Google Persistent Linking: the identical refresh token can be echoed from this authenticated request.
           s.tokens[newAccessHash] = {
             ...oldRec,
+            scope: effectiveScope,
             accessExpiresAt: now + this.config.oauthAccessTtlSec * 1000,
             refreshExpiresAt: now + this.config.oauthRefreshTtlSec * 1000,
           }
@@ -723,7 +737,7 @@ export class OAuthService {
               token_type: 'Bearer',
               expires_in: this.config.oauthAccessTtlSec,
               refresh_token: refreshToken,
-              scope: oldRec.scope,
+              scope: effectiveScope,
             },
           }
         })

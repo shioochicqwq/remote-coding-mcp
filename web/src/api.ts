@@ -166,6 +166,9 @@ export interface WorkspaceItemDto {
   branch: string
   runtime: string
   status: 'running' | 'idle' | 'unknown'
+  task?: string
+  group?: string
+  archivedAt?: string
   updatedAt?: string
 }
 
@@ -197,6 +200,8 @@ export interface RuntimesDto {
 export interface ClientItemDto {
   clientId: string
   clientName: string
+  access?: 'read-only' | 'development'
+  accessEditable?: boolean
   redirectUri: string
   createdAt: string
   hasRevealableSecret: boolean
@@ -445,6 +450,10 @@ export class ApiClient {
 
   cancelOperation(opId: string): Promise<OperationDto> {
     return this.post<OperationDto>(`/api/v1/operations/${encodeURIComponent(opId)}/cancel`, {})
+  }
+
+  setClientAccess(clientId: string, access: 'read-only' | 'development'): Promise<unknown> {
+    return this.post(`/api/v1/clients/${encodeURIComponent(clientId)}/access`, { access })
   }
 
   revealClientSecret(clientId: string): Promise<RevealSecretResponse> {

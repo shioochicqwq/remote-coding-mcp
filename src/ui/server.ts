@@ -290,7 +290,7 @@ export async function startUiServer(options: StartUiServerOptions): Promise<Runn
       pathname === '/api/v1/connections/start' ||
       pathname === '/api/v1/connections/stop' ||
       /^\/api\/v1\/operations\/[^/]+\/cancel$/.test(pathname) ||
-      /^\/api\/v1\/clients\/[^/]+\/reveal$/.test(pathname)
+      /^\/api\/v1\/clients\/[^/]+\/(reveal|access)$/.test(pathname)
 
     if (isMutatingRoute && method !== 'POST') {
       sendJson(res, 405, { error: 'This endpoint requires POST.' })
@@ -420,6 +420,22 @@ export async function startUiServer(options: StartUiServerOptions): Promise<Runn
           return
         }
         sendJson(res, 200, { mode, operation: cancelled })
+        return
+      }
+
+      const accessMatch = /^\/api\/v1\/clients\/([^/]+)\/access$/.exec(pathname)
+      if (accessMatch) {
+        const access = body.access
+        if (access !== 'read-only' && access !== 'development') {
+          sendJson(res, 400, { error: 'Choose read-only or development.' })
+          return
+        }
+        if (!adapter.setClientAccess) {
+          sendJson(res, 409, { error: 'Client access management is unavailable.' })
+          return
+        }
+        const result = await adapter.setClientAccess(decodeURIComponent(accessMatch[1]!), access)
+        sendJson(res, result.status, result.body)
         return
       }
 

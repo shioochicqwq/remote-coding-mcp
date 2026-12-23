@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises'
 import path from 'node:path'
-import { validManualRedirect } from '../auth/client-registry.js'
+import { validManualRedirect, type ClientAccess } from '../auth/client-registry.js'
 import {
   isHandshakeComplete,
   readConnectionTelemetryFile,
@@ -8,9 +8,9 @@ import {
   type ConnectionTelemetrySnapshot,
 } from '../auth/connection-telemetry.js'
 import { evaluateRuntimeMatrix, type RuntimeProviderId, type RuntimeToolMode } from '../runtime/provider.js'
-import { CLIENT_PRESETS, listRegisteredClients, type RegisteredClientInfo } from '../cli/client.js'
+import { CLIENT_PRESETS, clientRegistryDir, listRegisteredClients, setRegisteredClientAccess, type RegisteredClientInfo } from '../cli/client.js'
 import { detectDistro, detectPackageManager, formatInstallHint } from '../cli/deps.js'
-import { installedVersion, type Layout } from '../cli/layout.js'
+import { installedVersion, isSystemPath, type Layout } from '../cli/layout.js'
 import { nodeVersionOk } from '../cli/probe.js'
 import { resolveEnabledRuntimeProviders, resolveProviderInstallPath } from '../cli/runtime.js'
 import { fetchHealth, isFullAccess, isLoopbackHostname, loadServerEnv, probeGhCliAuth, validateAllowedRepos, validatePublicUrl, type HealthProbe } from '../cli/serverenv.js'
@@ -69,6 +69,7 @@ export interface UiBackendAdapter {
   getWorkspaces(): Promise<WorkspacesDto>
   getRuntimes(): Promise<RuntimesDto>
   getClients(): Promise<ClientsDto>
+  setClientAccess?(clientId: string, access: ClientAccess): Promise<AdapterActionResult>
   getDiagnostics(options?: { refresh?: boolean }): Promise<DiagnosticsDto>
   getLogs(lines?: number): Promise<LogsDto>
   planConnection(req: ConnectionPlanRequest): Promise<ConnectionPlanResponse>
@@ -799,6 +800,9 @@ export function createRealUiAdapter(layout: Layout, options: RealAdapterOptions 
       const localService: LocalServiceState =
         health.status === 200 && health.health?.service === 'remote-coding-mcp' ? 'running' : 'stopped'
 
+      const registry = clientRegistryDir(layout)
+      const accessEditable = (isRootFn() || (!isSystemPath(layout.etc) && !isSystemPath(registry))) &&
+        await fs.access(registry, fs.constants.W_OK).then(() => true, () => false)
       const clients: ClientItemDto[] = []
       for (const client of registered) {
         const rec = telemetry.clients[client.clientId]
@@ -806,6 +810,7 @@ export function createRealUiAdapter(layout: Layout, options: RealAdapterOptions 
         clients.push({
           clientId: client.clientId,
           clientName: client.clientName,
+          access: client.access, accessEditable,
           redirectUri: client.redirectUri,
           createdAt: new Date(client.createdAt).toISOString(),
           hasRevealableSecret: false,
@@ -818,6 +823,16 @@ export function createRealUiAdapter(layout: Layout, options: RealAdapterOptions 
         mode: 'real',
         clients,
         ...(notice ? { notice } : {}),
+      }
+    },
+
+    async setClientAccess(clientId, access) {
+      if (controller.getState().operationId) return { status: 409, body: { error: 'Quick Connect owns this connection. Manage its access after stopping Quick Connect.' } }
+      try {
+        await setRegisteredClientAccess(layout, clientId, access)
+        return { status: 200, body: { clientId, access } }
+      } catch {
+        return { status: 403, body: { error: 'Unable to change client access. Use rcm client access on the host with the registry owner permissions.' } }
       }
     },
 

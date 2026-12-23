@@ -6,7 +6,7 @@ const prompt = z.string().min(1).max(32768).describe('Complete coding instructio
 const taskId = z.string().regex(/^agent_task_[a-f0-9]{24}$/).describe('RCM task ID from agent_submit or agent_message.')
 const sessionId = z.string().regex(/^agent_session_[a-f0-9]{24}$/).describe('RCM conversation ID, not the harness-native session ID.')
 const nativeSessionId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{7,127}$/).describe('Native DSH session ID from agent_dev_sessions. Both bare UUIDs and session-<uuid> IDs are accepted.')
-const workspaceId = z.string().regex(/^ws_[a-f0-9]{24}$/).describe('RCM workspace ID owned by this OAuth client.')
+const workspaceId = z.string().regex(/^ws_[a-f0-9]{24}$/).describe('RCM workspace ID accessible to this OAuth client.')
 const timeout = z.number().int().positive().optional().describe('Execution time budget in milliseconds, excluding queue and workspace lease waits. Omit for no task deadline.')
 const requestId = z.string().min(1).max(128).optional().describe('Reuse this request ID for retries of the same submission and arguments.')
 export const AGENT_TOOL_NAMES = new Set(['agent_submit', 'agent_status', 'agent_message', 'agent_cancel', 'agent_list', 'agent_capabilities', 'agent_adopt', 'agent_unbind', 'agent_history', 'agent_session_read'])
@@ -37,8 +37,8 @@ export function registerAgentTools(server: McpServer, manager: AgentManager, pri
         unavailable_harnesses: ['codex', 'pi'].filter(id => !live.harnesses.some(a => a.id === id)),
       }
     })
-  register('agent_submit', 'Submit Agent Task', 'Start a full local Agent turn in an owned workspace and get a durable task ID. Use agent_status to poll, then independently review changes. The task continues after MCP disconnect.', z.strictObject({
-    workspace_id: workspaceId, prompt, harness: z.enum(['auto', 'dsh', 'codex', 'pi']).optional(), model: z.string().min(1).max(96).optional(),
+  register('agent_submit', 'Submit Agent Task', 'Start a full local Agent turn in an accessible workspace and get a durable task ID. Use agent_status to poll, then independently review changes. The task continues after MCP disconnect.', z.strictObject({
+    workspace_id: workspaceId.optional().describe('Required for a new session; optional when resuming by session_id.'), prompt, harness: z.enum(['auto', 'dsh', 'codex', 'pi']).optional(), model: z.string().min(1).max(96).optional(),
     agent_preset: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/).optional().describe('Optional allowlisted DSH agent preset for a new session (rejected when continuing an existing session).'),
     reasoning_effort: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/).optional().describe('Optional native reasoning effort supported by the selected model for a new session (rejected when unsupported or continuing an existing session).'),
     session_id: sessionId.optional(),
@@ -65,7 +65,7 @@ export function registerAgentTools(server: McpServer, manager: AgentManager, pri
   }), false, args => manager.message(principal, args.session_id, args.prompt, { timeoutMs: args.timeout_ms, requestId: args.client_request_id }))
   register('agent_cancel', 'Cancel Agent Task', 'Stop an owned task and its worker without reverting file changes. Poll agent_status until teardown is confirmed.', z.strictObject({ task_id: taskId }), false,
     args => manager.cancel(principal, args.task_id))
-  register('agent_list', 'List Agent Tasks and Sessions', 'List recent tasks and their session IDs for this OAuth principal, optionally limited to an owned or shared session workspace. Native session entries include access "owner" or "shared" and keep the task/model label separate from current/last-used native model state and its source/freshness.', z.strictObject({
+  register('agent_list', 'List Agent Tasks and Sessions', 'List recent tasks and their session IDs for this OAuth principal, optionally limited to an accessible workspace. Bindings include accessible native sessions even before a new turn. Native session entries include access "owner" or "shared" and keep the task/model label separate from current/last-used native model state and its source/freshness.', z.strictObject({
     workspace_id: workspaceId.optional(), limit: z.number().int().min(1).max(50).optional(),
   }), true, args => manager.list(principal, args.workspace_id, args.limit))
 }

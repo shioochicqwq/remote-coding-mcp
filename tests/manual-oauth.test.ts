@@ -4,7 +4,7 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
-import { createManualClient, listManualClients, revokeManualClient, rotateManualClient, validManualRedirect } from '../src/auth/client-registry.js'
+import { createManualClient, listManualClients, revokeManualClient, rotateManualClient, setManualClientAccess, clientAccess, validManualRedirect } from '../src/auth/client-registry.js'
 import { loadConfig } from '../src/config.js'
 import { startRemoteCodingServer } from '../src/server.js'
 
@@ -46,10 +46,14 @@ test('manual registry authorizes a non-Gemini client without a password and supp
     const token = await post('/oauth/token', grant, { Authorization: `Basic ${Buffer.from(`${id}:${secret}`).toString('base64')}` })
     assert.equal(token.status, 200)
     assert.equal((await post('/oauth/token', { ...grant, client_id: id, client_secret: secret })).status, 400)
-    const { refresh_token } = await token.json() as { refresh_token: string }
+    const { refresh_token, scope: issuedScope } = await token.json() as { refresh_token: string; scope: string }
+    assert.equal(issuedScope, 'mcp:read mcp:write')
+    await setManualClientAccess(registry, id, 'read-only')
+    assert.equal(clientAccess((await listManualClients(registry))[0]), 'read-only')
     const refresh = await post('/oauth/token', { grant_type: 'refresh_token', client_id: id, client_secret: secret, refresh_token })
     assert.equal(refresh.status, 200)
-    const { access_token } = await refresh.json() as { access_token: string }
+    const { access_token, scope: refreshedScope } = await refresh.json() as { access_token: string; scope: string }
+    assert.equal(refreshedScope, 'mcp:read')
     const mcp = (bearer: string) => fetch(base + '/mcp', { headers: { Authorization: `Bearer ${bearer}` } })
     assert.equal((await mcp(access_token)).status, 405)
 
@@ -68,6 +72,7 @@ test('manual registry authorizes a non-Gemini client without a password and supp
     assert.equal((await post('/oauth/token', { ...refreshGrant, client_secret: secret })).status, 401)
     assert.equal((await post('/oauth/token', { ...grant, code: pendingCode, client_id: id, client_secret: newSecret })).status, 400)
 
+    await setManualClientAccess(registry, id, 'development')
     const newAuth = await fetch(base + '/oauth/authorize?' + request, { redirect: 'manual' })
     assert.equal(newAuth.status, 302)
     const newCode = new URL(newAuth.headers.get('location')!).searchParams.get('code')!

@@ -12,6 +12,8 @@ import { resolveLayout } from '../src/cli/layout.js'
 import { planUiStartup, validateUiPort } from '../src/cli/ui.js'
 import { listWorkspaceSummaries } from '../src/cli/workspace.js'
 import { createRealUiAdapter } from '../src/ui/adapters.js'
+import { createManualClient, listManualClients } from '../src/auth/client-registry.js'
+import { assertWindowsPrivatePaths } from '../src/platform/windows-acl.js'
 import { createFixtureUiAdapter, FIXTURE_EXISTING_ORIGIN } from '../src/ui/fixtures.js'
 import { OperationTracker } from '../src/ui/operations.js'
 import { startUiServer, type RunningUiServer } from '../src/ui/server.js'
@@ -71,8 +73,8 @@ async function authenticate(ui: RunningUiServer): Promise<{ sessionToken: string
   return { sessionToken, csrfToken }
 }
 
-async function makeTempLayout(prefix: string) {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), prefix))
+async function makeTempLayout(prefix: string, tmpDir = os.tmpdir()) {
+  const root = await fs.mkdtemp(path.join(tmpDir, prefix))
   const layout = resolveLayout({
     prefix: path.join(root, 'app'),
     etc: path.join(root, 'etc'),
@@ -561,4 +563,43 @@ test('CLI rcm ui startup plan respects root / --no-open / non-root interactive r
   assert.equal(noOpenPlan.shouldOpenBrowser, false)
   assert.ok(noOpenPlan.lines.includes('URL: http://127.0.0.1:4321/'))
   assert.ok(noOpenPlan.lines.some((l) => l.includes('FIXTURE DEMO MODE')))
+})
+
+test('operator can change access without rotating credentials, via authenticated CSRF-protected POST only', async t => {
+  const { root, layout } = await makeTempLayout('rcm-client-access-ui-', process.platform === 'win32' ? os.tmpdir() : '/tmp')
+  let ui: RunningUiServer | undefined
+  try {
+    if (process.platform === 'win32') {
+      // The temporary root is empty: establish the same private ACL as native setup.
+      // Hosted administrator runners cannot exercise the non-elevated Windows OAuth path.
+      try { assertWindowsPrivatePaths([root], true) }
+      catch (error) {
+        if (!(error instanceof Error) || error.message !== 'Run as a non-elevated Windows user.') throw error
+        t.diagnostic('Elevated Windows runner: ACL rejection tested; access mutation round trip requires a non-elevated runner.')
+        return
+      }
+    }
+    await fs.mkdir(layout.clientsDir, { recursive: true, mode: 0o700 })
+    const id = await createManualClient(layout.clientsDir, 'Test', 'https://example.test/oauth', path.join(root, 'client.json'))
+    const before = (await listManualClients(layout.clientsDir))[0]
+    const adapter = createRealUiAdapter(layout)
+    ui = await startUiServer({ layout, adapter })
+    const { sessionToken, csrfToken } = await authenticate(ui)
+    const auth = { 'X-RCM-Session': sessionToken }
+    const route = '/api/v1/clients/' + id + '/access'
+    const headers = { ...auth, Origin: ui.baseUrl, 'X-RCM-CSRF': csrfToken }
+    assert.equal((await apiRequest(ui.port, { path: route, headers: auth })).status, 405)
+    assert.equal((await apiRequest(ui.port, { method: 'POST', path: route, headers: { ...auth, Origin: ui.baseUrl }, body: { access: 'read-only' } })).status, 403)
+    assert.equal((await apiRequest(ui.port, { method: 'POST', path: route, headers, body: { access: 'invalid' } })).status, 400)
+    assert.equal((await apiRequest(ui.port, { method: 'POST', path: route, headers, body: { access: 'read-only' } })).status, 200)
+    const after = (await listManualClients(layout.clientsDir))[0]
+    assert.deepEqual(after.allowedScopes, ['mcp:read'])
+    assert.equal(after.clientSecretHash, before.clientSecretHash)
+    assert.equal(after.credentialGeneration, before.credentialGeneration)
+    const list = JSON.parse((await apiRequest(ui.port, { path: '/api/v1/clients', headers: auth })).body)
+    assert.equal(list.clients[0].access, 'read-only')
+  } finally {
+    await ui?.close()
+    await fs.rm(root, { recursive: true, force: true })
+  }
 })
