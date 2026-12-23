@@ -7,7 +7,7 @@ import path from 'node:path'
 import { performance } from 'node:perf_hooks'
 import test, { type TestContext } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
-import { createManualClient } from '../src/auth/client-registry.js'
+import { createManualClient, setManualClientAccess } from '../src/auth/client-registry.js'
 import { loadConfig } from '../src/config.js'
 import { startRemoteCodingServer, type RunningServer } from '../src/server.js'
 import { hasWorkspaceGrant, setWorkspaceGrant } from '../src/workspace/grants.js'
@@ -293,4 +293,18 @@ test('OAuth collaborators share the workspace write lease, but only the job init
   await grant(workspace_id, owner, collaborator, false)
   denied(await collaborator.call('job_status', collaboratorStatus), /job .* not found/i)
   assert.match(ok(await owner.call('job_status', job)), /^owner input$/m)
+})
+
+test('owner can restrict an existing connection to read-only without rotating its credentials', { timeout: 30_000 }, async (t) => {
+  const { authorize, registry } = await fixture(t, 'all')
+  const owner = await authorize('owner')
+  const observer = await authorize('observer')
+  const ws = await open(owner, 'scope ceiling')
+  ok(await observer.call('write', writeNote(ws, 'before restriction')))
+  await setManualClientAccess(registry, observer.id, 'read-only')
+  assert.match(ok(await observer.call('read', note(ws))), /before restriction/)
+  denied(await observer.call('write', writeNote(ws, 'blocked')), /tool|not found|unavailable/i)
+  assert.match(ok(await owner.call('read', note(ws))), /before restriction/)
+  await setManualClientAccess(registry, observer.id, 'development')
+  ok(await observer.call('write', writeNote(ws, 'owner restored access')))
 })

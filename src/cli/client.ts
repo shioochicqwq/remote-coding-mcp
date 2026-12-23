@@ -4,10 +4,13 @@ import path from 'node:path'
 import { assertWindowsPrivatePaths, ensureWindowsPrivateDirectory } from '../platform/windows-acl.js'
 import {
   CLIENT_ID,
+  clientAccess,
+  type ClientAccess,
   createManualClient,
   listManualClients,
   revokeManualClient,
   rotateManualClient,
+  setManualClientAccess,
   validManualRedirect,
 } from '../auth/client-registry.js'
 import { loadServerEnv } from './serverenv.js'
@@ -109,6 +112,7 @@ export interface RegisteredClientInfo {
   clientName: string
   redirectUri: string
   createdAt: number
+  access: ClientAccess
 }
 
 export function clientRegistryDir(layout: Layout): string {
@@ -128,6 +132,7 @@ export async function listRegisteredClients(layout: Layout): Promise<RegisteredC
       clientName: client.clientName,
       redirectUri: client.redirectUris[0] ?? '',
       createdAt: client.createdAt,
+      access: clientAccess(client),
     }))
   } catch (error) {
     throw new CliError(
@@ -256,6 +261,7 @@ export async function createClient(options: {
   name: string
   redirectUri: string
   outFile?: string
+  access?: ClientAccess
   output: Output
 }): Promise<CreateClientResult> {
   const { layout } = options
@@ -283,7 +289,7 @@ export async function createClient(options: {
   }
   privateOutputDirectory(layout, outputFile)
   try {
-    await createManualClient(registryDir(layout), name, options.redirectUri, outputFile)
+    await createManualClient(registryDir(layout), name, options.redirectUri, outputFile, options.access)
   } catch (error) {
     throw new CliError(
       `Creating the OAuth client failed: ${error instanceof Error ? error.message : String(error)}`,
@@ -365,9 +371,10 @@ export function clientHelp(): string {
   const presetList = Object.keys(CLIENT_PRESETS).join('|')
   return [
     'Usage:',
-    `  rcm client create <name> [redirect-uri] [--preset ${presetList}] [--out FILE] [--json]`,
+    `  rcm client create <name> [redirect-uri] [--preset ${presetList}] [--access read-only|development] [--out FILE] [--json]`,
     `  rcm client export <id-or-name> [--format ${VALID_EXPORT_FORMATS.join('|')}] [--harness ${VALID_HARNESSES.join('|')}] [--secret-file FILE]`,
     '  rcm client list [--json]',
+    '  rcm client access <client-id> <read-only|development> [--json]',
     '  rcm client revoke <client-id> [--yes] [--json]',
     '',
     'Presets (supply default redirect URI; an explicit redirect-uri overrides it):',
@@ -390,13 +397,15 @@ export async function runClient(argv: readonly string[]): Promise<number> {
   if (subcommand === 'export') return runClientExport(rest)
   if (subcommand === 'list') return runClientList(rest)
   if (subcommand === 'revoke') return runClientRevoke(rest)
-  throw new CliError(`Unknown client subcommand "${subcommand}".`, 'Use: rcm client create|export|list|revoke')
+  if (subcommand === 'access') return runClientAccess(rest)
+  throw new CliError(`Unknown client subcommand "${subcommand}".`, 'Use: rcm client create|export|list|access|revoke')
 }
 
 async function runClientCreate(argv: readonly string[]): Promise<number> {
   const parsed = parseFlags(argv, {
     ...LAYOUT_FLAGS,
     preset: 'string',
+    access: 'string',
     out: 'string',
     json: 'boolean',
     help: 'boolean',
@@ -428,6 +437,7 @@ async function runClientCreate(argv: readonly string[]): Promise<number> {
     layout,
     name,
     redirectUri,
+    access: parseClientAccess(stringFlag(parsed.flags, 'access') ?? 'development'),
     outFile: stringFlag(parsed.flags, 'out'),
     output,
   })
@@ -694,6 +704,7 @@ async function runClientList(argv: readonly string[]): Promise<number> {
     client_id: client.clientId,
     name: client.clientName,
     redirect_uri: client.redirectUri,
+    access: client.access,
   }))
   if (parsed.flags.json) {
     output.jsonOut(rows)
@@ -706,12 +717,34 @@ async function runClientList(argv: readonly string[]): Promise<number> {
   }
   const idWidth = Math.max(4, ...rows.map((row) => row.client_id.length))
   const nameWidth = Math.max(4, ...rows.map((row) => row.name.length))
-  output.line(`${'ID'.padEnd(idWidth)}  ${'NAME'.padEnd(nameWidth)}  REDIRECT URI`)
+  output.line(`${'ID'.padEnd(idWidth)}  ${'NAME'.padEnd(nameWidth)}  ${'ACCESS'.padEnd(12)}  REDIRECT URI`)
   for (const row of rows) {
-    output.line(`${row.client_id.padEnd(idWidth)}  ${row.name.padEnd(nameWidth)}  ${row.redirect_uri}`)
+    output.line(`${row.client_id.padEnd(idWidth)}  ${row.name.padEnd(nameWidth)}  ${row.access.padEnd(12)}  ${row.redirect_uri}`)
   }
   output.line('')
   output.line('Secrets are stored only as hashes and are never printed by list.')
+  return 0
+}
+
+function parseClientAccess(value: string): ClientAccess {
+  if (value !== 'read-only' && value !== 'development') throw new CliError('Access must be read-only or development.')
+  return value
+}
+
+async function runClientAccess(argv: readonly string[]): Promise<number> {
+  const parsed = parseFlags(argv, { ...LAYOUT_FLAGS, json: 'boolean', help: 'boolean' })
+  if (booleanFlag(parsed.flags, 'help')) { console.log(clientHelp()); return 0 }
+  if (parsed.positional.length !== 2) throw new CliError('Usage: rcm client access <client-id> <read-only|development>')
+  const [id, value] = parsed.positional
+  const access = parseClientAccess(value)
+  const layout = layoutFromFlags(parsed.flags)
+  if (!isRoot() && (isSystemPath(layout.etc) || isSystemPath(registryDir(layout)))) {
+    throw new CliError('Changing a system client requires root.', 'Re-run with sudo.')
+  }
+  await setManualClientAccess(registryDir(layout), id, access)
+  const output = createOutput(booleanFlag(parsed.flags, 'json'))
+  if (parsed.flags.json) output.jsonOut({ client_id: id, access })
+  else output.line(`OAuth client ${id}: ${access}. No service restart is required.`)
   return 0
 }
 
