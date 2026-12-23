@@ -277,10 +277,10 @@ rl.on('line', (line) => {
     assert.equal(dshTool.inputSchema.properties.sandbox_permissions, undefined)
     assert.equal(dshTool.inputSchema.properties.justification, undefined)
 
-    // /mcp/native exposes ONLY the 18 native tools (no echo or dsh_echo)
+    // /mcp/native exposes ONLY the 19 native tools (no echo or dsh_echo)
     const nativeListed = await rpc('/mcp/native', 'tools/list', {})
     const nativeNames = (nativeListed.result.tools as Array<any>).map((t) => t.name)
-    assert.equal(nativeNames.length, 18)
+    assert.equal(nativeNames.length, 19)
     assert.ok(!nativeNames.includes('echo'))
     assert.ok(!nativeNames.includes('dsh_echo'))
 
@@ -352,7 +352,7 @@ test(
       // 1. Each endpoint exposes ONLY its own single-harness unprefixed catalog
       const nativeListed = await rpc(srv.baseUrl, '/mcp/native', 'tools/list', {})
       const nativeNames = (nativeListed.result.tools as Array<{ name: string }>).map((t) => t.name)
-      assert.equal(nativeNames.length, 18)
+      assert.equal(nativeNames.length, 19)
       assert.ok(nativeNames.includes('batch_edit'))
       assert.ok(nativeNames.includes('exec'))
       assert.ok(nativeNames.includes('job_status'))
@@ -586,7 +586,7 @@ test(
       const n1 = (l1.body.result.tools as Array<{ name: string }>).map((t) => t.name)
       const n2 = (l2.body.result.tools as Array<{ name: string }>).map((t) => t.name)
       const n3 = (l3.body.result.tools as Array<{ name: string }>).map((t) => t.name)
-      assert.equal(n1.length, 18)
+      assert.equal(n1.length, 19)
       assert.ok(n2.includes('bash') && n2.includes('edit') && !n2.includes('batch_edit'))
       assert.ok(n3.includes('exec_command') && n3.includes('write_stdin') && !n3.includes('exec'))
 
@@ -698,7 +698,7 @@ rl.on('line', (line) => {
     assert.equal(l2.activeHarness, 'dsh')
     const n1 = (l1.body.result.tools as Array<{ name: string }>).map((t) => t.name)
     const n2 = (l2.body.result.tools as Array<{ name: string }>).map((t) => t.name)
-    assert.equal(n1.length, 18)
+    assert.equal(n1.length, 19)
     assert.ok(n2.includes('echo') && !n2.includes('batch_edit') && !n2.includes('exec'))
 
     const callDsh = await rpcSession(s2, 'tools/call', { name: 'echo', arguments: { workspace_id: w2.workspace_id, message: 'subagent-ok' } })

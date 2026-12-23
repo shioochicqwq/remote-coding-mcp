@@ -663,8 +663,8 @@ export class WorkspaceManager {
     }
   }
 
-  async listWorkspaces(principal?: string): Promise<WorkspaceRecord[]> {
-    const workspaces = await this.store.listWorkspaces()
+  async listWorkspaces(principal?: string, includeArchived = false): Promise<WorkspaceRecord[]> {
+    const workspaces = (await this.store.listWorkspaces()).filter(ws => includeArchived || ws.archivedAt === undefined)
     if (!this.broker) return workspaces
     const visible: WorkspaceRecord[] = []
     for (const ws of workspaces) {
@@ -691,6 +691,33 @@ export class WorkspaceManager {
     if (!this.broker) return this.withWorkspaceLock(id, async () => fn(await this.requireWorkspace(id, principal)))
     await this.requireWorkspace(id, principal)
     return this.withWorkspaceLock(id, async () => fn(await this.requireWorkspace(id, principal)))
+  }
+
+  /** Archive only hides a checkout from default lists. All files and sessions remain accessible by ID. */
+  async manageWorkspace(workspaceId: string, principal: string | undefined, input: {
+    action: 'rename' | 'group' | 'archive' | 'restore'
+    value?: string
+  }): Promise<WorkspaceRecord> {
+    return this.withAuthorizedWorkspace(workspaceId, principal, async ws => {
+      const record = { ...ws }
+      if (input.action === 'rename' || input.action === 'group') {
+        const value = input.value?.trim()
+        if (value === undefined || value.length > 160 || /[\x00-\x1f\x7f]/.test(value) ||
+            (input.action === 'rename' && !value)) throw new Error('Provide a name (or empty group) up to 160 characters.')
+        if (input.action === 'rename') record.task = value
+        else if (value) record.group = value
+        else delete record.group
+      } else if (input.action === 'archive') {
+        record.archivedAt ??= Date.now()
+      } else if (input.action === 'restore') {
+        delete record.archivedAt
+      } else {
+        throw new Error('Unknown workspace action.')
+      }
+      record.updatedAt = Date.now()
+      await this.store.saveWorkspace(record)
+      return record
+    })
   }
 
   /** Job data and control stay private to the initiating client. Old jobs belong to the workspace owner. */
@@ -900,11 +927,12 @@ export class WorkspaceManager {
     return { updated: true, upToDate: false, branch, headCommit: after, remoteTip }
   }
 
-  async getWorkspaceStatus(workspaceId: string, principal?: string): Promise<{
+  async getWorkspaceStatus(workspaceId: string, principal?: string, comparePublished = false): Promise<{
     workspace: WorkspaceRecord
     currentBranch: string
     headCommit: string
     aheadBehind: string
+    published?: { tip: string | null; behind: number | null; ahead: number | null; state: string }
     dirty: boolean
     shortStatus: string
     recentCommits: string
@@ -924,8 +952,27 @@ export class WorkspaceManager {
       const aheadRes = await git(['rev-list', '--left-right', '--count', `${ws.baseCommit}...HEAD`])
       const aheadBehind = aheadRes.code === 0 ? aheadRes.stdout.trim().replace(/\s+/, ' behind / ') + ' ahead (vs baseCommit)' : 'unknown'
 
+      let published: { tip: string | null; behind: number | null; ahead: number | null; state: string } | undefined
+      if (comparePublished) {
+        published = { tip: null, behind: null, ahead: null, state: 'unavailable' }
+        try {
+          const tip = await this.publishedTip(ws)
+          published.tip = tip
+          published.state = tip ? 'tip-known' : 'unpublished'
+          if (tip) {
+            const counts = await git(['rev-list', '--left-right', '--count', tip + '...HEAD'])
+            const match = counts.stdout.trim().match(/^(\d+)\s+(\d+)$/)
+            if (counts.code === 0 && match) {
+              published.behind = Number(match[1])
+              published.ahead = Number(match[2])
+              published.state = this.broker ? 'compared-remote' : 'compared-last-seen'
+            }
+          }
+        } catch { /* Unavailable is not synchronized. */ }
+      }
       return {
         workspace: ws,
+        ...(published ? { published } : {}),
         currentBranch,
         headCommit: headRes.stdout.trim(),
         aheadBehind,
