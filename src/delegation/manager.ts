@@ -1213,7 +1213,12 @@ export class AgentManager {
     }
     await this.refreshNativeSessions(bindings.filter(session => !uniqueSessions.has(session.id)))
     return { tasks: compact, sessions, bindings: bindings.map(session => ({
-      ...this.adoptionSummary(session, principal),
+      session_id: session.id, binding: session.binding, workspace_id: session.workspaceId ?? null,
+      cwd: session.cwd, original_cwd: session.originalCwd,
+      access: session.principal === principal ? 'owner' : 'shared',
+      model_label: session.model, model_label_source: session.modelLabelSource ?? 'legacy_default',
+      native_model_state: session.nativeModelState ?? legacyNativeModelState(session.nativeModel),
+      harness: session.harness, isolation: session.isolation,
       busy: [...this.pending.values()].some(item => item.sessionId === session.id),
     })) }
 

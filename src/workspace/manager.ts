@@ -958,7 +958,7 @@ export class WorkspaceManager {
         try {
           const tip = await this.publishedTip(ws)
           published.tip = tip
-          published.state = tip ? 'tip-known' : 'unpublished'
+          published.state = tip ? 'tip-known' : this.broker ? 'unpublished' : 'no-last-seen-tip'
           if (tip) {
             const counts = await git(['rev-list', '--left-right', '--count', tip + '...HEAD'])
             const match = counts.stdout.trim().match(/^(\d+)\s+(\d+)$/)
