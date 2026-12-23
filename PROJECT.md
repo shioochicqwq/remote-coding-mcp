@@ -251,3 +251,13 @@
 - bridge 与控制端模型/预设授权加固：`plugin.mjs` 严格执行 `config.models` / `config.presets` 白名单并与宿主实时 `sessionController.modelCatalog()` / `agentPresets` 求交集，暴露只读 `catalog` RPC；放宽控制端 `AGENT_DSH_BRIDGE_MODELS` 上限至 64，支持规范 `<provider>/<model>` 消歧、新建 Session 的 `agent_preset` 与模型原生 `reasoning_effort` 选择，并在 `create` 前预检及失败时回收孤儿空会话。续接旧会话保持原模型/预设/权限/cwd。
 - 移除过渡性 `src/delegation/agy-remote.ts`、`AGENT_AGY_REMOTE_*` 配置、运行时适配器注册与专属工具/文档/测试；分离 `LEGACY_PERSISTED_AGENT_HARNESS_IDS`，保持既有 `antigravity` 历史任务/会话只读可查且明确标为不可续跑，不对外宣告支持。
 - 清理公开文档与测试夹具中的宿主专有标识，原始运维记录保留在私有目录。
+
+## 0.5.15-agent.1 — public source reconciliation
+
+- Imported the verified deployed application source from manifest commit
+  `1e8318712dbad6c8bc3854b6ee6c47c7e48d012b`, which is eight commits ahead of
+  public main at `80b9e8a`.
+- Includes native DSH title reuse, passive history and session file reads,
+  corrected idle/busy state, live model projection, and shared native bindings.
+- Kept the existing public release workflow; private deployment records and
+  source ancestry were not published. See `docs/releases/0.5.15-agent.1.md`.

@@ -6,7 +6,7 @@
 // readable only by the RCM service group.
 import { createServer } from 'node:net'
 import { existsSync, readFileSync, unlinkSync } from 'node:fs'
-import { mkdir, realpath, rename, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, realpath, rename, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 
 const NAME = 'rcm-dev-agent-bridge'
@@ -17,13 +17,25 @@ const WORKSPACE_ID = /^ws_[a-f0-9]{24}$/
 const NATIVE_SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{7,127}$/
 const MAX_TOOL_NAME = 128
 const MAX_SESSION_PAGE = 50
+const MAX_SESSION_META = 50
 const MAX_SESSION_OFFSET = 100_000
+const MAX_HISTORY_PAGE = 20
+const MAX_HISTORY_MESSAGE_CHARS = 8192
+const MAX_HISTORY_OFFSET = 100_000_000
+const MESSAGE_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/
+const MAX_SESSION_READ_FILE_BYTES = 4 * 1024 * 1024
+const MAX_SESSION_READ_BYTES = 64 * 1024
+const MAX_SESSION_READ_LINES = 500
 
 export const name = NAME
 export const inject = ['sessionController']
 
-/** Strip control/bidi characters and common credential shapes from provider text. */
-export function redactFailureText(value, max = 1000) {
+/**
+ * Strip control/bidi characters and common credential shapes without truncating.
+ * Keep the patterns in sync with RCM's `sanitizeDevText` so its second pass is
+ * length-preserving and continuation offsets stay stable.
+ */
+export function sanitizeHistoryText(value) {
   return String(value ?? '')
     .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, '')
     .replace(/\b(authorization)\s*[:=]\s*(?:Bearer\s+)?[^\s,;]+/gi, '$1=[redacted]')
@@ -31,11 +43,56 @@ export function redactFailureText(value, max = 1000) {
     .replace(/\bsk-[A-Za-z0-9_-]{6,}\b/g, '[redacted]')
     .replace(/\b(api[_-]?key|access[_-]?token|refresh[_-]?token|token|password|secret)\s*[:=]\s*[^\s,;]+/gi, '$1=[redacted]')
     .replace(/https?:\/\/[^/\s:@]+:[^/\s@]+@/g, 'https://[redacted]@')
-    .slice(0, max)
+}
+
+/** Strip control/bidi characters and common credential shapes from provider text. */
+export function redactFailureText(value, max = 1000) {
+  return sanitizeHistoryText(value).slice(0, max)
 }
 
 function cleanText(value, max = 1000) {
   return redactFailureText(value, max)
+}
+
+const RCM_TITLE_PREFIX = 'rcm_'
+const RCM_TITLE_MAX_BYTES = 80
+const RCM_TITLE_BODY_BYTES = RCM_TITLE_MAX_BYTES - Buffer.byteLength(RCM_TITLE_PREFIX, 'utf8')
+
+/** Keep a title within DSH's configured title byte budget without splitting a code point. */
+function truncateTitleBytes(value, maxBytes) {
+  let result = ''
+  for (const character of String(value ?? '')) {
+    if (Buffer.byteLength(result + character, 'utf8') > maxBytes) break
+    result += character
+  }
+  return result.trimEnd()
+}
+
+/**
+ * Turn a model/task sentence into one readable RCM title body. Native DSH
+ * title providers still own the wording; this only removes host identifiers
+ * and enforces the title budget shared with the prefix.
+ */
+export function readableRcmTitle(value) {
+  const cleaned = cleanText(value, 240)
+    .replace(/\b(?:ws|agent_task|agent_session|session)_[A-Za-z0-9_-]+\b/gi, ' ')
+    .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, ' ')
+    .replace(/[`*_#>]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(new RegExp(`^${RCM_TITLE_PREFIX}`, 'i'), '')
+    .replace(/^RCM(?:\s+|$)/i, '')
+  const bytes = Buffer.from(cleaned, 'utf8')
+  const body = bytes.length <= RCM_TITLE_BODY_BYTES
+    ? cleaned
+    : truncateTitleBytes(cleaned, RCM_TITLE_BODY_BYTES)
+  return body.replace(/[。.;；,，:：!?！？]+$/u, '').trim()
+}
+
+/** A readable pre-title derived from the RCM workspace task, never an internal ID. */
+function readableTitleHint(value) {
+  const firstClause = cleanText(value, 240).split(/[。.;；]\s*/u)[0] ?? ''
+  return readableRcmTitle(firstClause)
 }
 
 /** Turn a DSH `turn/end` reason into bounded, redacted failure facts. */
@@ -434,6 +491,11 @@ function temporaryCwd(cwd) {
     normalized.startsWith('/var/tmp/') || normalized === '/dev/shm' || normalized.startsWith('/dev/shm/')
 }
 
+function effectiveSessionCwd(item) {
+  const values = item?.projections?.values ?? {}
+  return typeof values.workingDirectory === 'string' ? values.workingDirectory : item?.cwd
+}
+
 function boundedInteger(value, fallback, max, min = 0) {
   return Number.isSafeInteger(value) && value >= min && value <= max ? value : fallback
 }
@@ -463,13 +525,179 @@ export function parseSessionState(value) {
   return result
 }
 
-/** Only a running turn, a queued user prompt, or pending owner input makes a Session busy. */
+/**
+ * Only a running turn or a queued user prompt makes a Session busy. DSH keeps
+ * an answered or timed-out owner-input request in its remote-event gateway
+ * until that request settles, so `pendingInput` alone is not a blocking fact:
+ * an `idle` Agent has no turn that could be waiting on it. Report pending input
+ * only while the turn is running; otherwise a stale gateway entry makes an idle
+ * Session look busy forever.
+ */
 export function sessionBusy(state) {
   const queuedUserMessages = Array.isArray(state?.queue)
     ? state.queue.filter(item => item?.placement === 'queued').length : 0
-  const pendingInput = Array.isArray(state?.pendingInput) ? state.pendingInput : []
-  return { busy: state?.running === true || queuedUserMessages > 0 || pendingInput.length > 0,
-    running: state?.running === true, queuedUserMessages, pendingInput }
+  const running = state?.running === true
+  const pendingInput = running && Array.isArray(state?.pendingInput) ? state.pendingInput : []
+  return { busy: running || queuedUserMessages > 0, running, queuedUserMessages, pendingInput }
+}
+
+function modelRoute(value) {
+  if (!value || typeof value !== 'object') return undefined
+  if (typeof value.provider !== 'string' || !value.provider || typeof value.model !== 'string' || !value.model) return undefined
+  return {
+    provider: cleanText(value.provider, 80),
+    model: cleanText(value.model, 120),
+    ...(typeof value.reasoningEffort === 'string' && value.reasoningEffort
+      ? { reasoning_effort: cleanText(value.reasoningEffort, 32) } : {}),
+  }
+}
+
+function sameModelRoute(left, right) {
+  return Boolean(left && right && left.provider === right.provider && left.model === right.model)
+}
+
+function unknownModelState(extra = {}) {
+  return {
+    current: null,
+    current_source: 'unknown',
+    last_used: null,
+    source: 'unknown',
+    freshness: 'unknown',
+    as_of_seq: null,
+    ...extra,
+  }
+}
+
+/**
+ * DSH's wire projection exposes `next = pending ?? lastUsed`. `next` is the
+ * current selection; `lastUsed` is the route recorded by the last
+ * `request/header` and therefore a historical fact. Never use `lastUsed` as a
+ * fallback for `next` on a provider that supports the pending selection.
+ */
+function projectionModelState(projections, source, freshness) {
+  if (!projections || typeof projections !== 'object') return unknownModelState()
+  const values = projections.values && typeof projections.values === 'object' ? projections.values : {}
+  const selection = values.modelSelection && typeof values.modelSelection === 'object' ? values.modelSelection : undefined
+  const current = modelRoute(selection?.next)
+  const lastUsed = modelRoute(selection?.lastUsed)
+  const currentSource = current === undefined
+    ? 'unknown'
+    : lastUsed !== undefined && sameModelRoute(current, lastUsed)
+      ? 'last_used_request'
+      : 'pending_selection'
+  return {
+    current: current ?? null,
+    current_source: currentSource,
+    last_used: lastUsed ?? null,
+    source,
+    freshness,
+    as_of_seq: Number.isSafeInteger(projections.asOfSeq) ? projections.asOfSeq : null,
+  }
+}
+
+function exactModelState(projections) {
+  const kind = projections?.kind
+  return projectionModelState(
+    projections,
+    kind === 'sequenced' ? 'dsh_projection' : kind === 'migration-required' ? 'dsh_projection_cache' : 'unknown',
+    kind === 'sequenced' ? 'live' : kind === 'migration-required' ? 'cached' : 'unknown',
+  )
+}
+
+function listedModelState(item) {
+  const hints = item?.projections
+  const kind = hints?.kind
+  const values = hints?.values && typeof hints.values === 'object' ? hints.values : {}
+  const selection = values.modelSelection && typeof values.modelSelection === 'object' ? values.modelSelection : undefined
+  if (selection === undefined) return unknownModelState()
+  // Older cached rows may only carry lastUsed. Mark that as a legacy snapshot
+  // rather than pretending it is the current selection.
+  if (selection.next === undefined) {
+    return {
+      ...unknownModelState({ last_used: modelRoute(selection.lastUsed) ?? null }),
+      current_source: 'legacy_last_used',
+      source: kind === 'cached' ? 'dsh_session_list_cache' : 'dsh_session_list_legacy',
+      freshness: kind === 'cached' ? 'cached' : 'unknown',
+      as_of_seq: Number.isSafeInteger(hints?.asOfSeq) ? hints.asOfSeq : null,
+    }
+  }
+  return projectionModelState(
+    { values: hints.values, asOfSeq: hints.asOfSeq },
+    kind === 'cached' ? 'dsh_session_list_cache' : kind === 'sequenced' ? 'dsh_session_list' : 'dsh_session_list_legacy',
+    kind === 'cached' ? 'cached' : kind === 'sequenced' ? 'live' : 'unknown',
+  )
+}
+
+function visibleText(content) {
+  if (!Array.isArray(content)) return ''
+  return content
+    .filter(part => part?.type === 'text' && typeof part.text === 'string')
+    .map(part => part.text)
+    .join('\n')
+}
+
+/**
+ * Convert one append-origin user/assistant surface event to bounded plain text.
+ * Hidden reasoning, tool calls, tool results, developer/system prompts and
+ * replacement copies are never returned. Offsets are UTF-16 code units into the
+ * sanitized text so a continuation can resume the same message deterministically.
+ */
+export function historyRecordMessage(record, textSeq, textOffset) {
+  const event = record?.event
+  if (!event || typeof event !== 'object' || event.surfaceOp !== 'append') return undefined
+  if (event.type !== 'user/message' && event.type !== 'assistant/message') return undefined
+  if (!Number.isSafeInteger(event.seq) || event.seq < 0) return undefined
+  let role
+  let messageId
+  let raw
+  let interrupted = false
+  if (event.type === 'user/message') {
+    const data = event.data
+    if (data?.source?.kind !== 'user') return undefined
+    role = 'user'
+    messageId = data?.id
+    raw = visibleText(data?.content)
+  } else {
+    const data = event.data
+    role = 'assistant'
+    messageId = data?.message?.id
+    raw = visibleText(data?.message?.content)
+    interrupted = data?.interrupted === true
+  }
+  const text = sanitizeHistoryText(raw)
+  if (!text) return undefined
+  const offset = event.seq === textSeq && Number.isSafeInteger(textOffset) && textOffset >= 0
+    ? Math.min(textOffset, text.length) : 0
+  const chunk = text.slice(offset, offset + MAX_HISTORY_MESSAGE_CHARS)
+  const truncated = offset + chunk.length < text.length
+  return {
+    seq: event.seq,
+    ...(Number.isSafeInteger(event.time) && event.time >= 0 ? { time: event.time } : {}),
+    role,
+    ...(typeof messageId === 'string' && MESSAGE_ID.test(messageId) ? { message_id: messageId } : {}),
+    text: chunk,
+    offset,
+    ...(truncated ? { truncated: true, next_offset: offset + chunk.length } : {}),
+    ...(interrupted ? { interrupted: true } : {}),
+  }
+}
+
+function historyErrorCode(error) {
+  const raw = typeof error?.code === 'string' ? error.code : ''
+  const message = String(error?.message ?? '')
+  if (error?.name === 'TimeoutError') return 'HISTORY_TIMEOUT'
+  if (raw === 'SESSION_QUERY_SESSION_NOT_FOUND' || raw === 'session/not-found') return 'SESSION_NOT_FOUND'
+  if (raw === 'SESSION_QUERY_SOURCE_CONFLICT' || /revision.*(?:changed|conflict)|source conflict/i.test(message)) {
+    return 'HISTORY_CONCURRENT_UPDATE'
+  }
+  if (raw === 'HISTORY_FORMAT_UNSUPPORTED' || /migration-required|format.*unsupported|unsupported.*format/i.test(`${raw} ${message}`)) {
+    return 'HISTORY_FORMAT_UNSUPPORTED'
+  }
+  if (raw === 'SESSION_QUERY_CORRUPT_SESSION' || raw === 'SESSION_QUERY_PERSISTENCE_FAILED' || /corrupt/i.test(`${raw} ${message}`)) {
+    return 'HISTORY_UNAVAILABLE'
+  }
+  if (/history cut|cut .*exceeds/i.test(message)) return 'HISTORY_CURSOR_STALE'
+  return normalizeErrorCode(error, 'HISTORY_FAILED')
 }
 
 export function apply(ctx, config = {}) {
@@ -638,14 +866,13 @@ export function apply(ctx, config = {}) {
     try {
       const projections = await ctx.sessionController.projections({ sessionId }, AbortSignal.timeout(5000))
       const values = projections?.values ?? {}
-      const selection = values.modelSelection?.lastUsed ?? values.modelSelection?.next
-      const model = selection && typeof selection.provider === 'string' && typeof selection.model === 'string'
-        ? {
-          provider: cleanText(selection.provider, 80),
-          model: cleanText(selection.model, 120),
-          ...(typeof selection.reasoningEffort === 'string' && selection.reasoningEffort
-            ? { reasoningEffort: cleanText(selection.reasoningEffort, 32) } : {}),
-        } : undefined
+      const modelState = exactModelState(projections)
+      const model = modelState.current === null ? undefined : {
+        provider: modelState.current.provider,
+        model: modelState.current.model,
+        ...(modelState.current.reasoning_effort === undefined
+          ? {} : { reasoningEffort: modelState.current.reasoning_effort }),
+      }
       const raw = values.permissions && typeof values.permissions === 'object' ? values.permissions : undefined
       const preset = raw && typeof raw.currentValue === 'string' ? raw.currentValue
         : raw && typeof raw.preset === 'string' ? raw.preset : undefined
@@ -654,10 +881,11 @@ export function apply(ctx, config = {}) {
         ? cleanText(values.agentPreset, 64) : undefined
       return {
         ...(model === undefined ? {} : { model }),
+        modelState,
         ...(permissions === undefined ? {} : { permissions }),
         ...(agentPreset === undefined ? {} : { agentPreset }),
       }
-    } catch { return {} }
+    } catch { return { modelState: unknownModelState() } }
   }
 
   const cleanupOrphanSession = async (sessionId, hadBinding) => {
@@ -669,6 +897,57 @@ export function apply(ctx, config = {}) {
     if (workspaceController && typeof workspaceController.archiveSession === 'function') {
       try { await workspaceController.archiveSession({ sessionId }) } catch {}
     }
+  }
+
+  /**
+   * Let DSH's registered title provider (or its built-in fallback) name a
+   * newly created RCM Session, then add the stable lowercase RCM namespace.
+   * The final rename pins the title, so a later continuation never rewrites it.
+   */
+  const scheduleAutomaticTitle = (sessionId, agent) => {
+    const titles = ctx.get('sessionTitle')
+    if (!titles || typeof titles.get !== 'function' || typeof titles.refresh !== 'function') return
+    void (async () => {
+      try {
+        const before = titles.get(agent.session)
+        if (before?.source?.kind === 'user') return
+        const generated = await titles.refresh(agent.session, AbortSignal.timeout(120_000))
+        if (!generated || typeof generated.title !== 'string') {
+          const fallback = titles.get(agent.session)
+          if (fallback?.title && fallback.source?.kind !== 'user') {
+            const body = readableRcmTitle(fallback.title)
+            if (body) await ctx.sessionController.rename({ sessionId, title: `${RCM_TITLE_PREFIX}${body}` })
+          }
+          return
+        }
+        const latest = titles.get(agent.session)
+        if (latest?.source?.kind === 'user' && latest.eventSeq !== generated.eventSeq) return
+        const body = readableRcmTitle(generated.title)
+        if (!body) return
+        await ctx.sessionController.rename({ sessionId, title: `${RCM_TITLE_PREFIX}${body}` })
+      } catch (error) {
+        ctx.logger?.warn?.(`${NAME}: automatic session title failed: ${cleanText(error?.message ?? error, 300)}`)
+        try {
+          const fallback = titles.get(agent.session)
+          if (fallback?.title && fallback.source?.kind !== 'user') {
+            const body = readableRcmTitle(fallback.title)
+            if (body) await ctx.sessionController.rename({ sessionId, title: `${RCM_TITLE_PREFIX}${body}` })
+          }
+        } catch {}
+      }
+    })()
+  }
+
+  /**
+   * When this Harness has no title service, still give a new Session a
+   * readable, ID-free title instead of the old hard-coded UUID placeholder.
+   */
+  const seedReadableTitle = async (sessionId, hint) => {
+    const titles = ctx.get('sessionTitle')
+    if (titles && typeof titles.refresh === 'function') return
+    const body = readableTitleHint(hint)
+    if (!body) return
+    await ctx.sessionController.rename({ sessionId, title: `${RCM_TITLE_PREFIX}${body}` })
   }
 
   const sendCatalog = async socket => {
@@ -692,7 +971,13 @@ export function apply(ctx, config = {}) {
         .filter(item => item && typeof item.sessionId === 'string' && NATIVE_SESSION_ID.test(item.sessionId))
         .map(item => {
           const values = item.projections?.values ?? {}
-          const model = values.modelSelection?.lastUsed ?? values.modelSelection?.next
+          const modelState = listedModelState(item)
+          const model = modelState.current === null ? undefined : {
+            provider: modelState.current.provider,
+            model: modelState.current.model,
+            ...(modelState.current.reasoning_effort === undefined
+              ? {} : { reasoning_effort: modelState.current.reasoning_effort }),
+          }
           const originalCwd = typeof item.cwd === 'string' ? cleanText(item.cwd, 512) : undefined
           const cwd = typeof values.workingDirectory === 'string' ? cleanText(values.workingDirectory, 512) : originalCwd
           const permissions = values.permissions && typeof values.permissions === 'object' ? values.permissions : undefined
@@ -715,13 +1000,8 @@ export function apply(ctx, config = {}) {
             permission_preset: permissionPreset === undefined ? undefined : cleanText(permissionPreset, 80),
             ...(agentPreset === undefined ? {} : { agent_preset: agentPreset }),
             title: typeof values.title === 'string' ? cleanText(values.title, 240) : undefined,
-            model: model && typeof model.provider === 'string' && typeof model.model === 'string'
-              ? {
-                provider: cleanText(model.provider, 80),
-                model: cleanText(model.model, 120),
-                ...(typeof model.reasoningEffort === 'string' && model.reasoningEffort
-                  ? { reasoning_effort: cleanText(model.reasoningEffort, 32) } : {}),
-              } : undefined,
+            ...(model === undefined ? {} : { model }),
+            model_state: modelState,
           }
         })
         .filter(item => request.includeSubagent === true || item.origin !== 'subagent')
@@ -745,6 +1025,235 @@ export function apply(ctx, config = {}) {
       const code = error?.name === 'TimeoutError' ? 'LIST_TIMEOUT' : normalizeErrorCode(error, 'LIST_FAILED')
       send(socket, { type: 'error', code,
         error: `The dev DSH session list failed: ${cleanText(error?.message ?? error ?? 'unknown error', 700)}` })
+    }
+    socket.end()
+  }
+
+  /**
+   * Read exact model/permission projections for already-known native sessions.
+   * This is the non-activating path used by RCM task/session status reads; it
+   * never calls resolveAgent/create/prompt/selectModel or the state endpoint.
+   */
+  const sessionMeta = async (request, socket) => {
+    const ids = Array.isArray(request?.sessionIds)
+      ? [...new Set(request.sessionIds.filter(id => typeof id === 'string'))]
+      : []
+    if (ids.length === 0 || ids.length > MAX_SESSION_META || ids.some(id => !NATIVE_SESSION_ID.test(id))) {
+      send(socket, { type: 'error', code: 'INVALID_SESSION_META_REQUEST', error: 'Invalid session metadata request.' })
+      socket.end()
+      return
+    }
+    const sessions = await Promise.all(ids.map(async sessionId => {
+      try {
+        const projections = await ctx.sessionController.projections({ sessionId }, AbortSignal.timeout(5000))
+        const values = projections?.values && typeof projections.values === 'object' ? projections.values : {}
+        const modelState = exactModelState(projections)
+        const raw = values.permissions && typeof values.permissions === 'object' ? values.permissions : undefined
+        const preset = raw && typeof raw.currentValue === 'string' ? raw.currentValue
+          : raw && typeof raw.preset === 'string' ? raw.preset : undefined
+        const agentPreset = typeof values.agentPreset === 'string' && values.agentPreset
+          ? cleanText(values.agentPreset, 64) : undefined
+        return {
+          session_id: sessionId,
+          found: projections !== null,
+          model_state: modelState,
+          ...(preset === undefined ? {} : { permission_preset: cleanText(preset, 80) }),
+          ...(agentPreset === undefined ? {} : { agent_preset: agentPreset }),
+        }
+      } catch {
+        return {
+          session_id: sessionId,
+          found: false,
+          model_state: unknownModelState(),
+          error_code: 'MODEL_STATE_UNAVAILABLE',
+        }
+      }
+    }))
+    send(socket, { type: 'session_meta', sessions })
+    socket.end()
+  }
+
+  /**
+   * Read one passive page through DSH's supported history API. This never calls
+   * resolveAgent/create/prompt/state/selectModel and never waits for a turn: a
+   * running or approval-blocked Session is read at its persisted cut.
+   */
+  const historySession = async (request, socket) => {
+    const sessionId = request?.sessionId
+    const limit = boundedInteger(request?.limit, 10, MAX_HISTORY_PAGE, 1)
+    const beforeSeq = request?.beforeSeq === undefined
+      ? undefined : boundedInteger(request.beforeSeq, undefined, Number.MAX_SAFE_INTEGER, 0)
+    const throughSeq = request?.throughSeq === undefined
+      ? undefined : boundedInteger(request.throughSeq, undefined, Number.MAX_SAFE_INTEGER, -1)
+    const textSeq = request?.textSeq === undefined
+      ? undefined : boundedInteger(request.textSeq, undefined, Number.MAX_SAFE_INTEGER, 0)
+    const textOffset = request?.textOffset === undefined
+      ? undefined : boundedInteger(request.textOffset, undefined, MAX_HISTORY_OFFSET, 0)
+    if (!request || typeof sessionId !== 'string' || !NATIVE_SESSION_ID.test(sessionId) ||
+        (request.beforeSeq !== undefined && beforeSeq === undefined) ||
+        (request.throughSeq !== undefined && throughSeq === undefined) ||
+        (request.textSeq !== undefined && textSeq === undefined) ||
+        (request.textOffset !== undefined && textOffset === undefined)) {
+      send(socket, { type: 'error', code: 'INVALID_HISTORY_REQUEST', error: 'Invalid dev DSH history request.' })
+      socket.end()
+      return
+    }
+    try {
+      // Do not let a legacy-format cold read migrate a user's history as a side
+      // effect. A live Session is current by definition and skips the stat.
+      if (!ctx.get('sessions')?.get?.(sessionId)) {
+        const persistence = ctx.get('sessionPersistence')
+        if (!persistence || typeof persistence.stat !== 'function') {
+          throw Object.assign(new Error('The DSH session persistence format cannot be checked read-only.'), {
+            code: 'HISTORY_UNAVAILABLE',
+          })
+        }
+        let stored
+        try {
+          stored = await persistence.stat(sessionId, { signal: AbortSignal.timeout(5000) })
+        } catch (error) {
+          if (error?.name === 'SessionPersistenceNotFoundError' || /not.?found/i.test(String(error?.message ?? ''))) {
+            throw Object.assign(new Error('The native DSH session was not found.'), { code: 'SESSION_NOT_FOUND' })
+          }
+          throw Object.assign(new Error('The DSH session persistence format could not be checked read-only.'), {
+            code: 'HISTORY_UNAVAILABLE',
+          })
+        }
+        if (stored?.formatStatus === 'migration-required') {
+          throw Object.assign(new Error('The native DSH session history uses a migration-required format.'), {
+            code: 'HISTORY_FORMAT_UNSUPPORTED',
+          })
+        }
+      }
+      const controller = ctx.sessionController
+      const read = typeof controller.events === 'function'
+        ? controller.events.bind(controller)
+        : typeof controller.page === 'function' ? controller.page.bind(controller) : undefined
+      if (!read) {
+        throw Object.assign(new Error('The DSH session history API is unavailable on this host.'), { code: 'HISTORY_UNAVAILABLE' })
+      }
+      const page = await read({
+        address: { kind: 'session', sessionId },
+        maxMessages: limit,
+        ...(beforeSeq === undefined ? {} : { beforeSeq }),
+        ...(throughSeq === undefined ? {} : { throughSeq }),
+      }, AbortSignal.timeout(15_000))
+      const records = Array.isArray(page?.records) ? page.records : []
+      const messages = []
+      for (const record of records) {
+        const message = historyRecordMessage(record, textSeq, textOffset)
+        if (message) messages.push(message)
+      }
+      const firstSeq = records.length > 0 && Number.isSafeInteger(records[0]?.event?.seq) ? records[0].event.seq : null
+      send(socket, {
+        type: 'history',
+        session_id: sessionId,
+        through_seq: Number.isSafeInteger(page?.cursor) ? page.cursor : (throughSeq ?? -1),
+        before_seq: beforeSeq ?? null,
+        has_more: page?.hasMore === true,
+        next_before_seq: firstSeq,
+        messages,
+      })
+    } catch (error) {
+      const code = historyErrorCode(error)
+      send(socket, { type: 'error', code,
+        error: `The dev DSH session history could not be read: ${cleanText(error?.message ?? error ?? 'unknown error', 700)}` })
+    }
+    socket.end()
+  }
+
+  /**
+   * Read a bounded text file from the effective cwd of an ordinary Session.
+   * The bridge, not the MCP client, resolves the Session cwd and verifies the
+   * real target stays inside it. This never writes, adopts, or resumes an Agent.
+   */
+  const readSessionFile = async (request, socket) => {
+    const sessionId = request?.sessionId
+    const filePath = request?.filePath
+    const offset = boundedInteger(request?.offset, 1, 1_000_000, 1)
+    const limit = boundedInteger(request?.limit, 200, MAX_SESSION_READ_LINES, 1)
+    const maxBytes = boundedInteger(request?.maxBytes, 16 * 1024, MAX_SESSION_READ_BYTES, 1024)
+    if (!request || typeof sessionId !== 'string' || !NATIVE_SESSION_ID.test(sessionId) ||
+        typeof filePath !== 'string' || filePath.length === 0 || filePath.length > 1024 ||
+        filePath.includes('\u0000') || path.isAbsolute(filePath) ||
+        (request.offset !== undefined && request.offset !== offset) ||
+        (request.limit !== undefined && request.limit !== limit) ||
+        (request.maxBytes !== undefined && request.maxBytes !== maxBytes)) {
+      send(socket, { type: 'error', code: 'INVALID_READ_REQUEST', error: 'Invalid session file read request.' })
+      socket.end()
+      return
+    }
+    try {
+      const listed = await ctx.sessionController.list({}, AbortSignal.timeout(8000))
+      const items = Array.isArray(listed?.items) ? listed.items : []
+      const item = items.find(entry => entry?.sessionId === sessionId)
+      if (!item) throw Object.assign(new Error('The native DSH session was not found.'), { code: 'SESSION_NOT_FOUND' })
+      if (item.origin === 'subagent') throw Object.assign(new Error('Subagent sessions are not readable.'), { code: 'SESSION_NOT_READABLE' })
+      if (item.blank === true) throw Object.assign(new Error('Blank sessions are not readable.'), { code: 'SESSION_NOT_READABLE' })
+      const cwd = effectiveSessionCwd(item)
+      if (typeof cwd !== 'string' || !path.isAbsolute(cwd)) {
+        throw Object.assign(new Error('The session has no readable working directory.'), { code: 'CWD_UNAVAILABLE' })
+      }
+      let root
+      try { root = await realpath(cwd) } catch {
+        throw Object.assign(new Error('The session working directory is unavailable.'), { code: 'CWD_UNAVAILABLE' })
+      }
+      let target
+      try { target = await realpath(path.resolve(root, filePath)) } catch {
+        throw Object.assign(new Error('The requested file was not found.'), { code: 'FILE_NOT_FOUND' })
+      }
+      const relative = path.relative(root, target)
+      if (!relative || relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative)) {
+        throw Object.assign(new Error('The requested path is outside the session working directory.'), { code: 'PATH_OUTSIDE_SESSION' })
+      }
+      const info = await stat(target)
+      if (!info.isFile()) throw Object.assign(new Error('The requested path is not a regular file.'), { code: 'FILE_NOT_REGULAR' })
+      if (info.size > MAX_SESSION_READ_FILE_BYTES) {
+        throw Object.assign(new Error('The requested file is too large for read-only session access.'), { code: 'FILE_TOO_LARGE' })
+      }
+      const content = await readFile(target, 'utf8')
+      if (content.includes('\u0000')) throw Object.assign(new Error('Binary files are not readable as text.'), { code: 'FILE_BINARY' })
+      const lines = content.split(/\r?\n/)
+      const start = offset - 1
+      if (start >= lines.length) throw Object.assign(new Error('The requested line offset is beyond the file.'), { code: 'OFFSET_OUT_OF_RANGE' })
+      const end = Math.min(lines.length, start + limit)
+      let text = ''
+      let nextOffset
+      let truncated = false
+      for (let index = start; index < end; index++) {
+        const piece = (text ? '\n' : '') + lines[index]
+        if (Buffer.byteLength(text + piece, 'utf8') > maxBytes) {
+          nextOffset = index + 1
+          truncated = true
+          break
+        }
+        text += piece
+      }
+      if (!text && start < end && Buffer.byteLength(lines[start], 'utf8') > maxBytes) {
+        throw Object.assign(new Error('A single line is too large for the requested byte budget.'), { code: 'FILE_LINE_TOO_LARGE' })
+      }
+      if (!truncated && end < lines.length) {
+        nextOffset = end + 1
+        truncated = true
+      }
+      send(socket, {
+        type: 'session_read',
+        session_id: sessionId,
+        cwd: root,
+        file_path: relative,
+        offset,
+        limit,
+        max_bytes: maxBytes,
+        size: info.size,
+        total_lines: lines.length,
+        text,
+        truncated,
+        ...(nextOffset === undefined ? {} : { next_offset: nextOffset }),
+      })
+    } catch (error) {
+      const code = typeof error?.code === 'string' && /^[A-Za-z0-9_.:-]{1,80}$/.test(error.code)
+        ? error.code : 'READ_FAILED'
+      send(socket, { type: 'error', code, error: `The session file read failed: ${cleanText(error?.message ?? error, 700)}` })
     }
     socket.end()
   }
@@ -799,6 +1308,7 @@ export function apply(ctx, config = {}) {
       await saveSessions()
       send(socket, { type: 'session', sessionId: nativeSessionId, adopted: true, binding, cwd, originalCwd,
         migrated: migrateCwd, ...(metadata.model === undefined ? {} : { model: metadata.model }),
+        model_state: metadata.modelState,
         ...(metadata.permissions === undefined ? {} : { permissions: metadata.permissions }),
         ...(metadata.agentPreset === undefined ? {} : { agentPreset: metadata.agentPreset }) })
     } catch (error) {
@@ -866,6 +1376,21 @@ export function apply(ctx, config = {}) {
         if (request?.type === 'list') {
           headerSeen = true
           await listSessions(request, socket)
+          return
+        }
+        if (request?.type === 'session_meta') {
+          headerSeen = true
+          await sessionMeta(request, socket)
+          return
+        }
+        if (request?.type === 'history') {
+          headerSeen = true
+          await historySession(request, socket)
+          return
+        }
+        if (request?.type === 'session_read') {
+          headerSeen = true
+          await readSessionFile(request, socket)
           return
         }
         if (request?.type === 'adopt') {
@@ -963,7 +1488,7 @@ export function apply(ctx, config = {}) {
             if (presets && config.permissionPreset) presets.set(agent.session, config.permissionPreset)
             const approval = ctx.get('approval')
             if (approval) approval.setPolicy(agent, config.approvalPolicy ?? 'ask')
-            await ctx.sessionController.rename({ sessionId, title: `RCM ${request.workspaceId} ${request.taskId}` })
+            await seedReadableTitle(sessionId, request.titleHint ?? request.prompt)
           }
           const state = await ctx.sessionController.state({ sessionId }, AbortSignal.timeout(5000))
           const busy = sessionBusy(state)
@@ -992,6 +1517,7 @@ export function apply(ctx, config = {}) {
           send(socket, { type: 'progress', text: resumed ? 'Resumed the existing DSH session; submitting the RCM turn.' : 'Created a new DSH session; submitting the RCM turn.' })
           await ctx.sessionController.prompt({ requestId: request.taskId, sessionId, mode: 'queue', content: [{ type: 'text', text: request.prompt }] }, AbortSignal.timeout(10000))
           send(socket, { type: 'progress', text: 'DSH accepted the RCM prompt.' })
+          if (!resumed) scheduleAutomaticTitle(sessionId, agent)
           return
         } catch (error) {
           if (createdNewSessionId && (!consumer || consumer.turn === undefined)) {

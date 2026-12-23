@@ -4,6 +4,8 @@ import { diskVolumes, topWorkspaceUsage } from '../runtime/disk.js'
 import type { AgentManager } from '../delegation/manager.js'
 import { AGENT_TOOL_NAMES, registerAgentTools } from '../delegation/tools.js'
 import { listDevSessions } from '../delegation/dev-bridge.js'
+import { registerDevSessionHistoryTool } from '../delegation/history.js'
+import { registerDevSessionReadTool } from '../delegation/session-files.js'
 import { isDevSessionClient, SERVICE_VERSION, type ServerConfig } from '../config.js'
 import type { McpAuthorization } from '../auth/oauth.js'
 import type { WorkspaceFileOperation } from '../runtime/file-worker.js'
@@ -201,7 +203,7 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
         'agent_dev_sessions',
         {
           title: 'List Dev DSH Sessions',
-          description: 'Read-only metadata for sessions visible to the owner-authorized dev DSH Web harness. Returns native session IDs for agent_adopt. `cwd` is the effective DSH working directory and `original_cwd` is the immutable Session header path; neither authorizes an RCM workspace. Live sessions include real busy/queue/pending-input state from DSH. Never returns prompts, transcripts, tool output, or credentials.',
+          description: 'Read-only metadata for sessions visible to the owner-authorized dev DSH Web harness. Returns native session IDs for agent_adopt. `model` is the current DSH selection from `modelSelection.next`; `model_state` also reports the last-used route, whether the current route is a pending selection or last request, and explicit source/freshness/as-of-seq. `cwd` is the effective DSH working directory and `original_cwd` is the immutable Session header path; neither authorizes an RCM workspace. `busy` means a running turn or a queued user prompt; `pending_input` is reported only while a turn is running, because DSH may retain an answered or timed-out owner-input request in its remote-event gateway after the turn ends. Never returns prompts, transcripts, tool output, or credentials.',
           inputSchema: {
             limit: z.number().int().min(1).max(50).optional().describe('Maximum sessions to return (default 20).'),
             offset: z.number().int().min(0).max(100000).optional().describe('Zero-based session offset for pagination (default 0).'),
@@ -225,6 +227,11 @@ export function createMcpServer(deps: McpAppDeps, access: McpAuthorization): Mcp
         },
       )
     }
+    // Direct registration: `agent_history` is reserved in AGENT_TOOL_NAMES, so
+    // addTool would refuse it. The helper applies the same dev-session allowlist
+    // and only exposes read-only access, so mcp:read is sufficient.
+    registerDevSessionHistoryTool(server, deps.config, principal)
+    registerDevSessionReadTool(server, deps.config, principal)
   }
   // ── 1. Workspace Management ──────────────────────────────────────────────
 

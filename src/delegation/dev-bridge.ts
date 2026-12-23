@@ -3,7 +3,10 @@ import path from 'node:path'
 import type { ServerConfig } from '../config.js'
 import type { WorkspaceManager } from '../workspace/manager.js'
 import type { WorkspaceRecord } from '../workspace/store.js'
-import type { AgentAdapter, AgentRunResult, AgentEvent, AgentWorkspaceSnapshot } from './manager.js'
+import type {
+  AgentAdapter, AgentRunResult, AgentEvent, AgentWorkspaceSnapshot,
+  NativeModel, NativeModelState, NativeSessionInspection,
+} from './manager.js'
 
 export interface AgentDevBridgeConfig {
   socketPath: string
@@ -34,8 +37,17 @@ function redactSecrets(text: string): string {
     .replace(/https?:\/\/[^/\s:@]+:[^/\s@]+@/g, 'https://[redacted]@')
 }
 
+/**
+ * Strip control/bidi characters and redact common credential shapes without
+ * truncating. Keep the patterns in sync with the bridge plugin's
+ * `sanitizeHistoryText` so a second pass is length-preserving.
+ */
+export function sanitizeDevText(value: unknown): string {
+  return redactSecrets(String(value ?? '').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, ''))
+}
+
 function clean(value: unknown, max: number): string {
-  return redactSecrets(String(value ?? '').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, '')).slice(0, max)
+  return sanitizeDevText(value).slice(0, max)
 }
 
 function send(socket: Socket, value: unknown): boolean {
@@ -103,7 +115,35 @@ export interface DevHarnessSessionInfo {
   permission_preset?: string
   agent_preset?: string
   title?: string
-  model?: { provider: string; model: string; reasoning_effort?: string }
+  /** Current selected route from DSH `modelSelection.next`; absent means unknown. */
+  model?: DevModelRoute
+  /** Current/last-used routes with explicit source and freshness. */
+  model_state?: DevModelState
+}
+
+export interface DevModelRoute {
+  provider: string
+  model: string
+  reasoning_effort?: string
+}
+
+export interface DevModelState {
+  current: DevModelRoute | null
+  current_source: 'pending_selection' | 'last_used_request' | 'legacy_last_used' | 'unknown'
+  last_used: DevModelRoute | null
+  source: 'dsh_projection' | 'dsh_projection_cache' | 'dsh_session_list' | 'dsh_session_list_cache' |
+    'dsh_session_list_legacy' | 'legacy_bridge' | 'unknown'
+  freshness: 'live' | 'cached' | 'unknown'
+  as_of_seq: number | null
+}
+
+export interface DevSessionMeta {
+  session_id: string
+  found: boolean
+  model_state: DevModelState
+  permission_preset?: string
+  agent_preset?: string
+  error_code?: string
 }
 
 export interface DevSessionListOptions {
@@ -142,11 +182,67 @@ export function filterAndPageDevSessions(sessions: DevHarnessSessionInfo[], opti
     next_offset: offset + page.length < filtered.length ? offset + page.length : null, sessions: page }
 }
 
+function parseModelRoute(raw: unknown): DevModelRoute | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const item = raw as Record<string, unknown>
+  if (typeof item.provider !== 'string' || !item.provider || item.provider.length > 80 ||
+      typeof item.model !== 'string' || !item.model || item.model.length > 120) return undefined
+  return {
+    provider: clean(item.provider, 80),
+    model: clean(item.model, 120),
+    ...(typeof item.reasoning_effort === 'string' && REASONING_EFFORT_ID.test(item.reasoning_effort)
+      ? { reasoning_effort: clean(item.reasoning_effort, 32) } : {}),
+  }
+}
+
+const MODEL_STATE_SOURCES = new Set<DevModelState['source']>([
+  'dsh_projection', 'dsh_projection_cache', 'dsh_session_list', 'dsh_session_list_cache',
+  'dsh_session_list_legacy', 'legacy_bridge', 'unknown',
+])
+const MODEL_STATE_FRESHNESS = new Set<DevModelState['freshness']>(['live', 'cached', 'unknown'])
+const MODEL_CURRENT_SOURCES = new Set<DevModelState['current_source']>([
+  'pending_selection', 'last_used_request', 'legacy_last_used', 'unknown',
+])
+
+function legacyModelState(model: DevModelRoute | undefined): DevModelState {
+  return {
+    current: model ?? null,
+    current_source: 'unknown',
+    last_used: null,
+    source: model === undefined ? 'unknown' : 'legacy_bridge',
+    freshness: 'unknown',
+    as_of_seq: null,
+  }
+}
+
+function parseModelState(raw: unknown, fallback: DevModelRoute | undefined): DevModelState {
+  if (!raw || typeof raw !== 'object') return legacyModelState(fallback)
+  const item = raw as Record<string, unknown>
+  const current = parseModelRoute(item.current)
+  const lastUsed = parseModelRoute(item.last_used)
+  const source = typeof item.source === 'string' && MODEL_STATE_SOURCES.has(item.source as DevModelState['source'])
+    ? item.source as DevModelState['source'] : 'unknown'
+  const freshness = typeof item.freshness === 'string' && MODEL_STATE_FRESHNESS.has(item.freshness as DevModelState['freshness'])
+    ? item.freshness as DevModelState['freshness'] : 'unknown'
+  const currentSource = typeof item.current_source === 'string' &&
+    MODEL_CURRENT_SOURCES.has(item.current_source as DevModelState['current_source'])
+    ? item.current_source as DevModelState['current_source'] : 'unknown'
+  return {
+    current: current ?? null,
+    current_source: current === undefined ? 'unknown' : currentSource,
+    last_used: lastUsed ?? null,
+    source,
+    freshness,
+    as_of_seq: Number.isSafeInteger(item.as_of_seq) ? Number(item.as_of_seq) : null,
+  }
+}
+
 function parseDevSession(raw: unknown): DevHarnessSessionInfo | undefined {
   if (!raw || typeof raw !== 'object') return undefined
   const item = raw as Record<string, unknown>
   if (typeof item.session_id !== 'string' || !NATIVE_DSH_SESSION_ID.test(item.session_id)) return undefined
-  const model = item.model && typeof item.model === 'object' ? item.model as Record<string, unknown> : undefined
+  const model = parseModelRoute(item.model)
+  const modelState = parseModelState(item.model_state, model)
   const pendingInput = Array.isArray(item.pending_input)
     ? item.pending_input.filter((value): value is string => typeof value === 'string').slice(0, 8).map(value => clean(value, 32))
     : undefined
@@ -169,13 +265,8 @@ function parseDevSession(raw: unknown): DevHarnessSessionInfo | undefined {
     permission_preset: typeof item.permission_preset === 'string' ? clean(item.permission_preset, 80) : undefined,
     ...(typeof item.agent_preset === 'string' && PRESET_ID.test(item.agent_preset) ? { agent_preset: clean(item.agent_preset, 64) } : {}),
     title: typeof item.title === 'string' ? clean(item.title, 240) : undefined,
-    model: model && typeof model.provider === 'string' && typeof model.model === 'string'
-      ? {
-        provider: clean(model.provider, 80),
-        model: clean(model.model, 120),
-        ...(typeof model.reasoning_effort === 'string' && REASONING_EFFORT_ID.test(model.reasoning_effort)
-          ? { reasoning_effort: clean(model.reasoning_effort, 32) } : {}),
-      } : undefined,
+    ...(modelState.current === null ? {} : { model: modelState.current }),
+    model_state: modelState,
   }
 }
 
@@ -230,12 +321,72 @@ export async function listDevSessions(socketPath: string, options: DevSessionLis
   })
 }
 
+/** Exact model/permission projections for known native sessions; never activates a Session. */
+export async function inspectDevSessions(socketPath: string, nativeSessionIds: readonly string[],
+  timeoutMs = 8000): Promise<Map<string, DevSessionMeta>> {
+  const ids = [...new Set(nativeSessionIds)]
+  if (ids.length === 0) return new Map()
+  if (ids.length > 50 || ids.some(id => !NATIVE_DSH_SESSION_ID.test(id))) {
+    throw new Error('Invalid native DSH session metadata request.')
+  }
+  return new Promise((resolve, reject) => {
+    const socket = createConnection(socketPath)
+    let pending = Buffer.alloc(0)
+    let settled = false
+    const finish = (error?: Error, result?: Map<string, DevSessionMeta>) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      socket.destroy()
+      if (error) reject(error)
+      else resolve(result!)
+    }
+    const timer = setTimeout(() => finish(new Error('The dev DSH session metadata lookup timed out.')), timeoutMs)
+    socket.on('error', () => finish(new Error('The dev DSH session metadata lookup is unavailable.')))
+    socket.on('close', () => { if (!settled) finish(new Error('The dev DSH session metadata lookup closed unexpectedly.')) })
+    socket.on('connect', () => { send(socket, { type: 'session_meta', sessionIds: ids }) })
+    socket.on('data', chunk => {
+      pending = Buffer.concat([pending, chunk as Buffer])
+      if (pending.length > MAX_LINE) return finish(new Error('The dev DSH session metadata response exceeded its limit.'))
+      const newline = pending.indexOf(10)
+      if (newline < 0) return
+      let message: Record<string, unknown>
+      try { message = JSON.parse(pending.subarray(0, newline).toString('utf8')) } catch {
+        return finish(new Error('The dev DSH session metadata response was invalid.'))
+      }
+      if (message.type === 'error') return finish(bridgeError(message, 'The dev DSH session metadata lookup is unavailable.'))
+      if (message.type !== 'session_meta' || !Array.isArray(message.sessions)) {
+        return finish(new Error('The dev DSH session metadata response was invalid.'))
+      }
+      const result = new Map<string, DevSessionMeta>()
+      for (const raw of message.sessions.slice(0, 50)) {
+        if (!raw || typeof raw !== 'object') continue
+        const item = raw as Record<string, unknown>
+        if (typeof item.session_id !== 'string' || !NATIVE_DSH_SESSION_ID.test(item.session_id)) continue
+        result.set(item.session_id, {
+          session_id: item.session_id,
+          found: item.found === true,
+          model_state: parseModelState(item.model_state, undefined),
+          ...(typeof item.permission_preset === 'string'
+            ? { permission_preset: clean(item.permission_preset, 80) } : {}),
+          ...(typeof item.agent_preset === 'string' && PRESET_ID.test(item.agent_preset)
+            ? { agent_preset: clean(item.agent_preset, 64) } : {}),
+          ...(typeof item.error_code === 'string' && /^[A-Za-z0-9_.:-]{1,80}$/.test(item.error_code)
+            ? { error_code: clean(item.error_code, 80) } : {}),
+        })
+      }
+      finish(undefined, result)
+    })
+  })
+}
+
 export interface DevAdoptedSession {
   nativeSessionId: string
   binding: 'workspace' | 'native'
   cwd: string
   originalCwd: string
   model?: { provider: string; model: string; reasoningEffort?: string }
+  modelState?: DevModelState
   permissions?: { preset?: string; sandbox?: string; approval?: string }
   agentPreset?: string
 }
@@ -264,6 +415,26 @@ export interface DevBridgeCatalog {
   presets: DevBridgeCatalogPreset[]
   default_preset: string | null
   host_default_preset: string | null
+}
+
+function nativeModelFromDev(route: DevModelRoute | null | undefined): NativeModel | null {
+  if (!route) return null
+  return {
+    provider: route.provider,
+    model: route.model,
+    ...(route.reasoning_effort === undefined ? {} : { reasoningEffort: route.reasoning_effort }),
+  }
+}
+
+function nativeModelStateFromDev(state: DevModelState): NativeModelState {
+  return {
+    current: nativeModelFromDev(state.current),
+    current_source: state.current_source,
+    last_used: nativeModelFromDev(state.last_used),
+    source: state.source,
+    freshness: state.freshness,
+    as_of_seq: state.as_of_seq,
+  }
 }
 
 export type DevCatalogQueryResult =
@@ -486,6 +657,10 @@ export async function adoptDevSession(socketPath: string, workspaceId: string | 
               ...(typeof rawModel.reasoningEffort === 'string' && REASONING_EFFORT_ID.test(rawModel.reasoningEffort)
                 ? { reasoningEffort: clean(rawModel.reasoningEffort, 32) } : {}),
             } : undefined
+          const modelState = parseModelState(message.model_state, model === undefined ? undefined : {
+            provider: model.provider, model: model.model,
+            ...(model.reasoningEffort === undefined ? {} : { reasoning_effort: model.reasoningEffort }),
+          })
           const rawPermissions = message.permissions && typeof message.permissions === 'object'
             ? message.permissions as Record<string, unknown> : undefined
           const permissions = rawPermissions ? {
@@ -496,6 +671,7 @@ export async function adoptDevSession(socketPath: string, workspaceId: string | 
           const agentPreset = typeof message.agentPreset === 'string' && PRESET_ID.test(message.agentPreset)
             ? clean(message.agentPreset, 64) : undefined
           return finish(undefined, { nativeSessionId: message.sessionId, binding, cwd, originalCwd, model,
+            modelState,
             ...(permissions === undefined ? {} : { permissions }),
             ...(agentPreset === undefined ? {} : { agentPreset }) })
         }
@@ -592,7 +768,28 @@ export function createDevBridgeAgentAdapter(config: ServerConfig, workspaces: Wo
     id: 'dsh', isolation: 'existing_dev_harness', models, defaultModel: bridge.defaultModel,
     ...(presets.length > 0 ? { presets, ...(defaultPreset ? { defaultPreset } : {}) } : {}),
     snapshot: workspace => snapshot(workspaces, workspace),
-    adoptSession: input => adoptDevSession(bridge.socketPath, input.workspaceId, input.nativeSessionId, input.migrateCwd),
+    async adoptSession(input) {
+      const adopted = await adoptDevSession(bridge.socketPath, input.workspaceId, input.nativeSessionId, input.migrateCwd)
+      return {
+        ...adopted,
+        ...(adopted.modelState === undefined ? {} : { modelState: nativeModelStateFromDev(adopted.modelState) }),
+      }
+    },
+    async inspectSessions(ids) {
+      const inspected = await inspectDevSessions(bridge.socketPath, ids)
+      const result = new Map<string, NativeSessionInspection>()
+      for (const [nativeSessionId, meta] of inspected) {
+        result.set(nativeSessionId, {
+          nativeSessionId,
+          found: meta.found,
+          modelState: nativeModelStateFromDev(meta.model_state),
+          ...(meta.permission_preset === undefined ? {} : { permissions: { preset: meta.permission_preset } }),
+          ...(meta.agent_preset === undefined ? {} : { agentPreset: meta.agent_preset }),
+          ...(meta.error_code === undefined ? {} : { errorCode: meta.error_code }),
+        })
+      }
+      return result
+    },
     releaseSession: input => releaseDevSession(bridge.socketPath, input.nativeSessionId, input.restoreCwd),
     async liveCapabilities() {
       try {
@@ -716,6 +913,7 @@ export function createDevBridgeAgentAdapter(config: ServerConfig, workspaces: Wo
             workspaceId: input.workspace?.id,
             cwd: input.nativeCwd,
             prompt: input.prompt,
+            ...(input.workspace?.task ? { titleHint: input.workspace.task } : {}),
             sessionId: input.nativeSessionId,
             model: input.model,
             ...(!input.nativeSessionId && input.agentPreset !== undefined ? { agentPreset: input.agentPreset } : {}),

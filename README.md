@@ -105,7 +105,7 @@ macOS / Windows 原生 CI 与便携包构建已通过；实际公网隧道与 Wi
 
 ## 将任务委派给本地 Agent
 
-启用 Linux 沙箱中的 DSH 委派后，可在 ChatGPT / Gemini 的当前聊天通过 `agent_submit` 提交完整开发任务，用 `agent_status` 查看结果，再用 `agent_message` 在同一个 Agent 会话追加修正。它与 `exec` 及工作区的 `runtime_provider` 是不同的能力。默认关闭，不自动发布或部署；详见[配置、工具及例子](docs/AGENT-DELEGATION.md)。
+启用 Linux 沙箱中的 DSH 委派后，可在 ChatGPT / Gemini 的当前聊天通过 `agent_submit` 提交完整开发任务，用 `agent_status` 查看结果，再用 `agent_message` 在同一个 Agent 会话追加修正。需要先了解已有 DSH 对话的背景时，用只读的 `agent_history` 按原生 session ID 读取用户消息与可见助手正文；它不接管会话、不启动 turn，也不改变 cwd/model/权限/历史或忙碌状态。它与 `exec` 及工作区的 `runtime_provider` 是不同的能力。默认关闭，不自动发布或部署；详见[配置、工具及例子](docs/AGENT-DELEGATION.md)。
 
 ## 编码工具与运行时
 

@@ -9,7 +9,7 @@ const nativeSessionId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{7,127}$/).d
 const workspaceId = z.string().regex(/^ws_[a-f0-9]{24}$/).describe('RCM workspace ID owned by this OAuth client.')
 const timeout = z.number().int().positive().optional().describe('Execution time budget in milliseconds, excluding queue and workspace lease waits. Omit for no task deadline.')
 const requestId = z.string().min(1).max(128).optional().describe('Reuse this request ID for retries of the same submission and arguments.')
-export const AGENT_TOOL_NAMES = new Set(['agent_submit', 'agent_status', 'agent_message', 'agent_cancel', 'agent_list', 'agent_capabilities', 'agent_adopt', 'agent_unbind'])
+export const AGENT_TOOL_NAMES = new Set(['agent_submit', 'agent_status', 'agent_message', 'agent_cancel', 'agent_list', 'agent_capabilities', 'agent_adopt', 'agent_unbind', 'agent_history', 'agent_session_read'])
 
 export function registerAgentTools(server: McpServer, manager: AgentManager, principal: string, canWrite: boolean): void {
   const register = (name: string, title: string, description: string, schema: z.ZodObject, read: boolean, run: (args: any, signal: AbortSignal) => unknown) => {
@@ -45,11 +45,11 @@ export function registerAgentTools(server: McpServer, manager: AgentManager, pri
     timeout_ms: timeout, client_request_id: requestId,
   }), false, args => manager.submit(principal, { workspaceId: args.workspace_id, prompt: args.prompt, harness: args.harness === 'auto' ? undefined : args.harness,
     model: args.model, agentPreset: args.agent_preset, reasoningEffort: args.reasoning_effort, sessionId: args.session_id, timeoutMs: args.timeout_ms, requestId: args.client_request_id }))
-  register('agent_status', 'Agent Task Status', 'Read status, result, and one page of sanitized events. Continue from next_cursor; a wait limits only this poll, not the task.', z.strictObject({
+  register('agent_status', 'Agent Task Status', 'Read status, result, and one page of sanitized events. Native sessions report the stable RCM model_label, the model at task start, and cached/live DSH native model state with explicit source/freshness. Continue from next_cursor; a wait limits only this poll, not the task.', z.strictObject({
     task_id: taskId, cursor: z.number().int().min(0).optional(), limit: z.number().int().min(1).max(32).optional(), wait_ms: z.number().int().min(0).max(10000).optional(),
   }), true, (args, signal) => manager.status(principal, args.task_id, { cursor: args.cursor, limit: args.limit, waitMs: args.wait_ms, signal }))
   if (capabilities.native_session_adoption) register('agent_adopt', 'Bind Existing Agent Session',
-    'Bind an existing native DSH conversation while preserving its current cwd, AGENTS.md, permissions, model, and history. Available only to the configured dev-session OAuth allowlist with mcp:write. No Git workspace is required by default. Supply workspace_id + migrate_cwd=true only when an explicit RCM checkout migration is intended; that is the only case that changes the native cwd. cwd strings are metadata and never authorization. Then use agent_message to submit the next turn.', z.strictObject({
+    'Bind an existing native DSH conversation while preserving its current cwd, AGENTS.md, permissions, model, and history. If another allowlisted dev-session client already owns the binding, this shares the same RCM session with the caller without changing the owner, tasks, or workspace association; the response reports access "owner" or "shared". The response separates the stable RCM model_label, current/last-used native model state, source and freshness; it never changes the model. Available only to the configured dev-session OAuth allowlist with mcp:write. No Git workspace is required by default. Supply workspace_id + migrate_cwd=true only when an explicit RCM checkout migration is intended; that is the only case that changes the native cwd. cwd strings are metadata and never authorization. Then use agent_message to submit the next turn.', z.strictObject({
       native_session_id: nativeSessionId,
       workspace_id: workspaceId.optional().describe('Optional owned RCM workspace association. It does not authorize an arbitrary cwd and does not migrate by itself.'),
       migrate_cwd: z.boolean().optional().describe('Explicitly move the native session to workspace_id checkout. Default false; requires workspace_id.'),
@@ -65,7 +65,7 @@ export function registerAgentTools(server: McpServer, manager: AgentManager, pri
   }), false, args => manager.message(principal, args.session_id, args.prompt, { timeoutMs: args.timeout_ms, requestId: args.client_request_id }))
   register('agent_cancel', 'Cancel Agent Task', 'Stop an owned task and its worker without reverting file changes. Poll agent_status until teardown is confirmed.', z.strictObject({ task_id: taskId }), false,
     args => manager.cancel(principal, args.task_id))
-  register('agent_list', 'List Agent Tasks and Sessions', 'List recent tasks and their session IDs for this OAuth principal, optionally limited to an owned workspace.', z.strictObject({
+  register('agent_list', 'List Agent Tasks and Sessions', 'List recent tasks and their session IDs for this OAuth principal, optionally limited to an owned or shared session workspace. Native session entries include access "owner" or "shared" and keep the task/model label separate from current/last-used native model state and its source/freshness.', z.strictObject({
     workspace_id: workspaceId.optional(), limit: z.number().int().min(1).max(50).optional(),
   }), true, args => manager.list(principal, args.workspace_id, args.limit))
 }
