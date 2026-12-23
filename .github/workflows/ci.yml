@@ -197,5 +197,9 @@ jobs:
           fi
           tagged=$(git ls-remote origin "refs/tags/$tag" "refs/tags/$tag^{}" | tail -1 | cut -f1)
           [[ -z "$tagged" || "$tagged" == "$GITHUB_SHA" ]]
+          release_flags=(--latest)
+          if [[ "$VERSION" =~ -(rc|alpha|beta)([.-]|$) ]]; then
+            release_flags=(--prerelease --latest=false)
+          fi
           gh release create "$tag" --target "$GITHUB_SHA" --title "$tag" \
-            --notes-file "docs/releases/$VERSION.md" --latest publish/*
+            --notes-file "docs/releases/$VERSION.md" "${release_flags[@]}" publish/*
