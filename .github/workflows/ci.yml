@@ -28,11 +28,11 @@ jobs:
       - run: npm run verify:mcp
 
   desktop-native:
-    # Hosted native OS runners catch real filesystem, Git, process and plist differences.
+    # Windows verification gates Release; macOS is in macos-native.yml (manual).
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        os: [windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
@@ -180,7 +180,7 @@ jobs:
             grep -Fx "source_commit=$GITHUB_SHA" "$dir/$f.MANIFEST"
             cp "$dir/$f.tar.gz" "$dir/$f.MANIFEST" publish/
           done
-          for spec in 'macos-latest darwin tar.gz' 'windows-latest win32 zip'; do
+          for spec in 'windows-latest win32 zip'; do
             read -r runner platform ext <<< "$spec"
             dir="artifacts/rcm-desktop-$runner"
             shopt -s nullglob
