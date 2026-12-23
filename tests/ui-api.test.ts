@@ -13,6 +13,7 @@ import { planUiStartup, validateUiPort } from '../src/cli/ui.js'
 import { listWorkspaceSummaries } from '../src/cli/workspace.js'
 import { createRealUiAdapter } from '../src/ui/adapters.js'
 import { createManualClient, listManualClients } from '../src/auth/client-registry.js'
+import { assertWindowsPrivatePaths } from '../src/platform/windows-acl.js'
 import { createFixtureUiAdapter, FIXTURE_EXISTING_ORIGIN } from '../src/ui/fixtures.js'
 import { OperationTracker } from '../src/ui/operations.js'
 import { startUiServer, type RunningUiServer } from '../src/ui/server.js'
@@ -564,10 +565,20 @@ test('CLI rcm ui startup plan respects root / --no-open / non-root interactive r
   assert.ok(noOpenPlan.lines.some((l) => l.includes('FIXTURE DEMO MODE')))
 })
 
-test('operator can change access without rotating credentials, via authenticated CSRF-protected POST only', async () => {
+test('operator can change access without rotating credentials, via authenticated CSRF-protected POST only', async t => {
   const { root, layout } = await makeTempLayout('rcm-client-access-ui-', process.platform === 'win32' ? os.tmpdir() : '/tmp')
   let ui: RunningUiServer | undefined
   try {
+    if (process.platform === 'win32') {
+      // The temporary root is empty: establish the same private ACL as native setup.
+      // Hosted administrator runners cannot exercise the non-elevated Windows OAuth path.
+      try { assertWindowsPrivatePaths([root], true) }
+      catch (error) {
+        if (!(error instanceof Error) || error.message !== 'Run as a non-elevated Windows user.') throw error
+        t.diagnostic('Elevated Windows runner: ACL rejection tested; access mutation round trip requires a non-elevated runner.')
+        return
+      }
+    }
     await fs.mkdir(layout.clientsDir, { recursive: true, mode: 0o700 })
     const id = await createManualClient(layout.clientsDir, 'Test', 'https://example.test/oauth', path.join(root, 'client.json'))
     const before = (await listManualClients(layout.clientsDir))[0]
