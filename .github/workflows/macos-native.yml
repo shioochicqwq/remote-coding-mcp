@@ -1,0 +1,36 @@
+name: macOS native (manual)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  desktop-native:
+    # Independent macOS verification; never blocks the Linux/Windows Release.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npm run build
+      - run: node --test dist/tests/cross-platform.test.js dist/tests/desktop-platform-policy.test.js dist/tests/desktop-native.test.js dist/tests/windows-oauth-native.test.js dist/tests/quick-connect.test.js dist/tests/connection-preflight.test.js dist/tests/ui-frontend.test.js dist/tests/ui-api.test.js dist/tests/quick-controller.test.js
+      - run: node dist/tests/verify-mcp-compat.js
+      - name: Build portable desktop archive
+        run: npm run build:desktop
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rcm-desktop-${{ matrix.os }}
+          path: release-artifacts/*
+          if-no-files-found: error

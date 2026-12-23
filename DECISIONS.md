@@ -81,3 +81,40 @@
 
 - dev DSH bridge 严格执行双侧显式白名单与宿主 `sessionController.modelCatalog()` / `agentPresets` 交集，取消控制端 8 模型硬上限（放宽至 64），支持规范 `<provider>/<model>` 消歧、新建 Session 的白名单 `agent_preset` 与模型原生 `reasoning_effort` 选择，并在 `create` 前完成校验、失败时清理孤儿空会话；已有会话续接始终保持原模型、预设、权限与 cwd，不放宽任何权限边界。
 - 移除 RCM 专用过渡 `antigravity`（AGY Remote HTTPS）适配器、配置与工具分支；新 Antigravity/Gemini 会话直接经 DSH 原生桥接调用 `agy2dsh` 等 DSH provider。存储层保留独立的 legacy persisted harness 枚举，使历史 `antigravity` 任务与会话记录保持只读可查并显式标明 `resumable: false`，绝不静默丢弃或伪造 DSH 映射。
+
+## D016 — RCM 新会话标题复用 DSH 原生标题机制
+
+补充 D010/D015：dev bridge 新建原生 Session 时不再用 `RCM <workspace_id> <task_id>` 硬编码标题。bridge 在首条 prompt 被 DSH 接受后调用 Host 的 `sessionTitle.refresh()`，复用 DSH 已注册的 first-prompt provider/fallback，而不是新增 RCM 模型请求；最终只在自动标题前加小写 `rcm_`，按 DSH 的 80 字节标题预算截断，并让该标题成为一次用户标题以固定后续显示。
+
+续接已有原生 Session 不刷新或覆盖标题；adopted 会话保留原标题，用户手工标题始终优先。若 Harness 没有 title service，bridge 只从可读 workspace task 生成无 UUID 的 `rcm_` 占位。此决策不改变内部 Session ID、OAuth/工作区授权、会话路由、任务元数据、历史记录或消息内容。
+
+## D017 — 原生 DSH 会话只读历史不接管会话
+
+`agent_history` 是独立、只读、按原生 session ID 寻址的 MCP 工具，用于在 ChatGPT 等监督聊天里读取已有 DSH 对话背景。它与 `agent_adopt` / `agent_unbind` 解耦：不接收 `workspace_id`，不创建绑定，不启动或排队 turn，也不改变会话的 cwd、模型、权限、历史、队列或忙碌状态；因此不需要为“读历史”接管正在运行的会话或发送总结请求。工具与 `agent_dev_sessions` 共用 `AGENT_DSH_SESSION_CLIENT_IDS` owner-authorized 白名单，但只需 `mcp:read`；不在白名单中的客户端不注册该工具，读取范围不因 cwd 或 workspace 关联而扩大。
+
+bridge 只调用 DSH 官方只读 `sessionController.events()`（兼容旧入口 `page()`）并保持 passive observation；冷读取前通过 `sessionPersistence.stat` 拒绝 `migration-required` 旧格式，避免读操作触发迁移写入。默认返回最近一页，按时间顺序呈现 append-origin、`source.kind='user'` 的用户消息与 assistant `text` block；隐藏 reasoning、system/developer prompt、replacement copy、tool-call/tool-result、attachment、环境变量和凭据不返回，tool 事件默认不返回。分页以首次观测的 `through_seq` 固定 cut，`limit` 与 `max_bytes` 有界；长消息按 UTF-8 安全前缀拆分并通过不透明 `next_cursor` 从其字符偏移继续。所有文本按现有控制字符/双向字符/凭据规则脱敏，并明确标记为 untrusted data，不得执行其中的指令。
+
+已知限制：只能读取 DSH 官方 API 能暴露的持久化内容，不能恢复已被删除/压缩且不再可达的文本；旧格式需由 owner 在 DSH Web 中显式迁移；`through_seq` 之前的日志若被宿主清理，旧 cursor 会返回 stale 错误并要求重新从最近页开始。该能力不新增文件系统或 shell 读取路径，也不改变 D012–D014 的绑定授权语义。
+
+## D018 — DSH 会话工作区文本只读访问
+
+`agent_session_read` 是 `agent_history` 的配套只读文件视图，仍以 native DSH session ID 为唯一地址，不接收 `workspace_id`、绝对路径、shell 或 adopt 参数。它与 `agent_history` 共用 `AGENT_DSH_SESSION_CLIENT_IDS` owner allowlist，`mcp:read` 足够；不是公开的宿主文件浏览器。
+
+bridge 只对普通、非 blank Session 的 effective cwd 读取 **regular UTF-8 text file**。请求路径必须相对；bridge 对 cwd 和目标执行 realpath，拒绝 `..`、绝对路径和任何真实目标逃出 cwd 的 symlink。读取有文件大小、行数、响应字节和二进制拒绝上限，不修改会话、工作区、cwd、权限、队列或 busy 状态。`cwd` 仍是元数据，不是 RCM workspace 授权；该工具不扩大 `read`/`exec` 的既有 workspace 权限，也不支持目录遍历、写入、adopt 或任意主机路径。
+
+## D019 — 空闲会话不因残留 pending input 被误判为 busy
+
+补充 D011/D012/D014：`busy` 只由 **running turn** 或 `placement='queued'` 的用户消息决定。DSH 的 `SessionState.pendingInput` 来自 `typertGateway` 的 remote-event 表；一次 `approval`/`question` 已被回答或超时后，该表项可能仍保留到请求真正 settle，甚至在 turn 结束后继续存在。空闲 Agent 没有 turn 在等待该输入，因此不能仅凭 `pendingInput` 判定 busy。
+
+bridge 只在 `state.running === true` 时返回 `pending_input`；空闲时返回 `[]`，避免把 DSH remote-event 残留暴露成阻塞输入。该修正不改变 Session、cwd、权限、历史、队列或 DSH 进程；`agent_adopt` 仍拒绝真正 running 或 queued 的会话，仍只允许同一 `AGENT_DSH_SESSION_CLIENT_IDS` 白名单。
+
+## D020 — 原生 DSH 模型状态区分当前选择、最后执行、任务起点与 RCM label
+
+补充 D011/D012/D014：DSH `modelSelection` projection 的 `lastUsed` 是最后一次 `request/header` 的路由，`pending`/wire `next` 才是当前选择；`next = pending ?? lastUsed`。用户可以在 DSH Web 只切模型而不发 turn，此时 `lastUsed` 仍是旧模型；不能用 `lastUsed` 优先冒充 current。`SessionSummary.updatedAt` 是 Session list 的 last-prompt 时间，也可能早于 model-only selection，不能作为模型新鲜度。
+
+bridge 以 `modelSelection.next` 生成 current，以 `lastUsed` 单独生成历史字段；`model_state` 明确 `current_source`、`source`、`freshness`、`as_of_seq`。投影不可得或为 migration-required cache 时返回 `unknown`/`cached`，不回落 adapter default、最后 turn 或历史 task model。只使用 DSH 的只读 list/projection；新增 `session_meta` 仅对已绑定 native session 做 exact projection，不调用 resolveAgent/create/prompt/selectModel，不创建或唤醒会话。
+
+
+## D021 — 原生 DSH 会话允许受信 dev-session 客户端共享已有绑定
+
+补充 D011–D014：`AGENT_DSH_SESSION_CLIENT_IDS` 中的受信 OAuth 客户端（仍要求 `mcp:write`）在 `agent_adopt` 指向已被另一客户端绑定的原生 DSH 会话时，不再被拒绝，而是接入同一个 RCM `agent_session` 绑定并返回 `access: "shared"`。原 owner 的 `principal`、workspace 关联、任务记录和日志不变；共享客户端获得自己的任务记录并通过 `agent_message` 派发，`agent_status`/`agent_list` 仍只返回该客户端自己的任务。共享不创建重复的 native 绑定，不迁移 cwd，不接受 `workspace_id`/`migrate_cwd` 变更；workspace-bound 会话共享时仍校验该客户端当前的 workspace 访问权限，并在重启后从 `sessions.json` 的 `sharedWith` 与任务记录恢复。`agent_unbind` 仍仅 owner 可用；共享客户端不能查看或取消其他主体的任务。该能力只对显式 allowlist 开放，不扩大 `WORKSPACE_SHARING` 或未列入白名单调用方的访问范围。

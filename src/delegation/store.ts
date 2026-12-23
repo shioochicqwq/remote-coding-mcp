@@ -40,6 +40,18 @@ const binding = z.enum(['workspace', 'native'])
 const nativePermissions = z.object({
   preset: z.string().max(80).optional(), sandbox: z.string().max(80).optional(), approval: z.string().max(80).optional(),
 })
+const nativeModel = z.object({
+  provider: z.string().max(80), model: z.string().max(120), reasoningEffort: z.string().max(32).optional(),
+})
+const nativeModelState = z.object({
+  current: nativeModel.nullable(),
+  current_source: z.enum(['pending_selection', 'last_used_request', 'legacy_last_used', 'unknown']),
+  last_used: nativeModel.nullable(),
+  source: z.enum(['dsh_projection', 'dsh_projection_cache', 'dsh_session_list', 'dsh_session_list_cache',
+    'dsh_session_list_legacy', 'legacy_bridge', 'legacy_adoption', 'unknown']),
+  freshness: z.enum(['live', 'cached', 'unknown']),
+  as_of_seq: z.number().nullable(),
+})
 const record = z.object({
   id: z.string().regex(TASK_ID), sessionId: z.string().regex(SESSION_ID),
   binding: binding.optional(), workspaceId: z.string().regex(WORKSPACE_ID).optional(), cwd: z.string().max(4096).optional(),
@@ -51,6 +63,7 @@ const record = z.object({
   exitCode: z.number().nullable(), signal: z.string().nullable(), finalReport: z.string().optional(), failure: z.string().optional(),
   failureCode: z.string().max(128).optional(), failureStatus: z.number().int().min(100).max(599).optional(),
   nativeSessionId: z.string().regex(NATIVE_ID).optional(), requestKey: digest.optional(), fingerprint: digest,
+  nativeModel: nativeModel.optional(), nativeModelState: nativeModelState.optional(),
   events: z.array(event).max(128), outputCapped: z.boolean(),
   changes: z.object({ before: snapshot.optional(), after: snapshot.optional() }).optional(),
 })
@@ -60,13 +73,18 @@ export type SnapshotDto = z.infer<typeof snapshot>
 
 const agentSession = z.object({
   id: z.string().regex(SESSION_ID), principal: z.string().min(1).max(256),
+  sharedWith: z.array(z.string().min(1).max(256)).max(64).refine(
+    (clients) => new Set(clients).size === clients.length,
+    { message: 'Duplicate shared Agent session client.' },
+  ).optional(),
   binding: binding.optional(), workspaceId: z.string().regex(WORKSPACE_ID).optional(), cwd: z.string().max(4096).optional(),
   originalCwd: z.string().max(4096).optional(),
   harness: persistedHarness, model: z.string().min(1).max(256),
   agentPreset: z.string().max(64).optional(), reasoningEffort: z.string().max(32).optional(),
   isolation: z.enum(['rcm_linux_bubblewrap', 'rcm_full_access_worker', 'existing_dev_harness']),
   nativeId: z.string().regex(NATIVE_ID),
-  nativeModel: z.object({ provider: z.string().max(80), model: z.string().max(120), reasoningEffort: z.string().max(32).optional() }).optional(),
+  nativeModel: nativeModel.optional(), nativeModelState: nativeModelState.optional(),
+  modelLabelSource: z.enum(['new_session_selection', 'native_selection_at_adoption', 'native_unknown', 'legacy_default']).optional(),
   nativePermissions: nativePermissions.optional(),
   nativeAgentPreset: z.string().max(64).optional(),
   createdAt: z.number(), updatedAt: z.number(),

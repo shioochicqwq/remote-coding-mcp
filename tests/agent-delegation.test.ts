@@ -16,14 +16,18 @@ const owner = 'fixture-owner'
 const nativeId = 'session-12345678-abcd-abcd-abcd-000000000001'
 const otherNativeId = 'session-12345678-abcd-abcd-abcd-000000000009'
 
-async function fixture(t: TestContext, adapter: AgentAdapter) {
+async function fixture(t: TestContext, adapter: AgentAdapter, options: {
+  devSessionClientIds?: string[]
+  workspaceSharing?: 'all' | 'explicit'
+} = {}) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'rcm-agent-manager-'))
   t.after(() => fs.rm(root, { recursive: true, force: true }))
   const config = loadConfig({ dataDir: path.join(root, 'control'), workspaceDir: path.join(root, 'workspaces'),
     oauthClientRegistry: '', githubToken: 'fixture-private-github-key', authMode: 'oauth21', deploymentProfile: 'development',
-    allowedRepos: ['demo/repo'], maxConcurrentJobs: 2, maxJobTimeoutMs: 12000, workspaceSharing: 'explicit',
+    allowedRepos: ['demo/repo'], maxConcurrentJobs: 2, maxJobTimeoutMs: 12000,
+    workspaceSharing: options.workspaceSharing ?? 'explicit',
     agentDevBridge: { socketPath: '/run/rcm-fixture/dev-bridge.sock', models: ['fixture'], defaultModel: 'fixture' },
-    devSessionClientIds: [owner] })
+    devSessionClientIds: options.devSessionClientIds ?? [owner] })
   const store = new StateStore(config.dataDir)
   await store.init()
   const workspaces = new WorkspaceManager(config, store)
@@ -135,7 +139,15 @@ test('existing native sessions are explicitly bound, persisted and resumed witho
       adopted.push(nativeSessionId)
       return { nativeSessionId, binding: 'workspace' as const, cwd: '/fixture/checkout',
         originalCwd: '/srv/native-project',
-        model: { provider: 'fixture-provider', model: 'fixture-chat' } }
+        model: { provider: 'fixture-provider', model: 'fixture-chat' },
+        modelState: {
+          current: { provider: 'fixture-provider', model: 'fixture-chat' },
+          current_source: 'pending_selection' as const,
+          last_used: { provider: 'fixture-provider', model: 'fixture-old' },
+          source: 'dsh_projection' as const,
+          freshness: 'live' as const,
+          as_of_seq: 42,
+        } }
     },
     async run({ prompt, nativeSessionId, emit }) {
       assert.equal(nativeSessionId, bareNativeId)
@@ -156,8 +168,15 @@ test('existing native sessions are explicitly bound, persisted and resumed witho
   assert.equal(first.binding, 'workspace')
   assert.equal(first.migrated, true)
   assert.equal(first.original_cwd, '/srv/native-project')
-  assert.equal(first.model_label, 'fixture')
+  assert.equal(first.model_label, 'native:fixture-provider/fixture-chat')
+  assert.equal(first.model_label_source, 'native_selection_at_adoption')
+  assert.equal(first.model_label_matches_native, true)
   assert.deepEqual(first.native_model, { provider: 'fixture-provider', model: 'fixture-chat' })
+  assert.deepEqual(first.native_model_state.current, { provider: 'fixture-provider', model: 'fixture-chat' })
+  assert.deepEqual(first.native_model_state.last_used, { provider: 'fixture-provider', model: 'fixture-old' })
+  assert.equal(first.native_model_state.source, 'dsh_projection')
+  assert.equal(first.native_model_state.freshness, 'live')
+  assert.equal(first.native_model_state.current_source, 'pending_selection')
   assert.equal(first.model_changed, false)
   const repeat = await manager.adopt(owner, { workspaceId: workspace, nativeSessionId: bareNativeId, migrateCwd: true })
   assert.equal(repeat.session_id, first.session_id)
@@ -166,6 +185,8 @@ test('existing native sessions are explicitly bound, persisted and resumed witho
   const turn = await manager.message(owner, first.session_id, 'after restart survives')
   const firstStatus = await eventually(() => manager.status(owner, turn.task_id), item => item.status === 'completed')
   assert.deepEqual(firstStatus.native_model, { provider: 'fixture-provider', model: 'fixture-chat' })
+  assert.equal(firstStatus.model_label, 'native:fixture-provider/fixture-chat')
+  assert.deepEqual(firstStatus.native_model_at_task_start, { provider: 'fixture-provider', model: 'fixture-chat' })
   assert.deepEqual(resumed, ['after restart survives'])
   await manager.close()
   manager = await setup.start()
@@ -173,6 +194,149 @@ test('existing native sessions are explicitly bound, persisted and resumed witho
   await eventually(() => manager.status(owner, resumedTurn.task_id), item => item.status === 'completed')
   assert.deepEqual(resumed, ['after restart survives', 'resumed from durable binding'])
   assert.ok(!JSON.stringify(await manager.list(owner, workspace)).includes(bareNativeId))
+})
+
+test('native model state separates current, last-used, task-start, and RCM label after a Web switch', async t => {
+  const bareNativeId = '39969991-725f-4200-b2bc-02cc42899271'
+  let switched = false
+  const setup = await fixture(t, {
+    id: 'dsh', isolation: 'existing_dev_harness', models: ['fixture'], defaultModel: 'fixture',
+    async adoptSession({ nativeSessionId, migrateCwd }) {
+      assert.equal(nativeSessionId, bareNativeId)
+      assert.equal(migrateCwd, false)
+      return { nativeSessionId, binding: 'native' as const, cwd: '/srv/native-project',
+        originalCwd: '/srv/native-project',
+        model: { provider: 'deepseek-official', model: 'deepseek-flash' },
+        modelState: {
+          current: { provider: 'deepseek-official', model: 'deepseek-flash' },
+          current_source: 'last_used_request' as const,
+          last_used: { provider: 'deepseek-official', model: 'deepseek-flash' },
+          source: 'dsh_projection' as const,
+          freshness: 'live' as const,
+          as_of_seq: 10,
+        } }
+    },
+    async inspectSessions(ids) {
+      return new Map(ids.map(id => [id, {
+        nativeSessionId: id,
+        found: true,
+        modelState: switched ? {
+          current: { provider: 'magpie', model: 'gpt-6.3-astra', reasoningEffort: 'high' },
+          current_source: 'pending_selection' as const,
+          last_used: { provider: 'deepseek-official', model: 'deepseek-flash' },
+          source: 'dsh_projection' as const,
+          freshness: 'live' as const,
+          as_of_seq: 99,
+        } : {
+          current: { provider: 'deepseek-official', model: 'deepseek-flash' },
+          current_source: 'last_used_request' as const,
+          last_used: { provider: 'deepseek-official', model: 'deepseek-flash' },
+          source: 'dsh_projection' as const,
+          freshness: 'live' as const,
+          as_of_seq: 10,
+        },
+      }]))
+    },
+    async run({ prompt, nativeSessionId, emit }) {
+      assert.equal(nativeSessionId, bareNativeId)
+      await emit({ kind: 'session', nativeSessionId: bareNativeId })
+      return { exitCode: 0, finalReport: `continued ${prompt}` }
+    },
+  })
+  let manager = await setup.start()
+  t.after(async () => { await manager.close() })
+  const adopted = await manager.adopt(owner, { nativeSessionId: bareNativeId })
+  assert.equal(adopted.model_label, 'native:deepseek-official/deepseek-flash')
+  assert.equal(adopted.model_label_source, 'native_selection_at_adoption')
+  assert.equal(adopted.native_model_state.last_used?.model, 'deepseek-flash')
+
+  switched = true
+  const refreshed = await manager.adopt(owner, { nativeSessionId: bareNativeId })
+  assert.equal(refreshed.model_label, 'native:deepseek-official/deepseek-flash')
+  assert.equal(refreshed.model_label_matches_native, false)
+  assert.deepEqual(refreshed.native_model, { provider: 'magpie', model: 'gpt-6.3-astra', reasoningEffort: 'high' })
+  assert.equal(refreshed.native_model_state.current_source, 'pending_selection')
+  assert.equal(refreshed.native_model_state.last_used?.model, 'deepseek-flash')
+  assert.equal(refreshed.native_model_state.freshness, 'live')
+  assert.equal(refreshed.native_model_state.as_of_seq, 99)
+
+  const turn = await manager.message(owner, adopted.session_id, 'after web model switch')
+  const status = await eventually(() => manager.status(owner, turn.task_id), item => item.status === 'completed')
+  assert.equal(status.model_label, 'native:deepseek-official/deepseek-flash')
+  assert.deepEqual(status.native_model, { provider: 'magpie', model: 'gpt-6.3-astra', reasoningEffort: 'high' })
+  assert.deepEqual(status.native_model_at_task_start, { provider: 'magpie', model: 'gpt-6.3-astra', reasoningEffort: 'high' })
+
+  const listed = await manager.list(owner)
+  const session = listed.sessions.find(item => item.session_id === adopted.session_id)!
+  assert.equal(session.model_label, 'native:deepseek-official/deepseek-flash')
+  assert.deepEqual(session.native_model, { provider: 'magpie', model: 'gpt-6.3-astra', reasoningEffort: 'high' })
+  assert.equal(session.native_model_state.current_source, 'pending_selection')
+})
+
+test('allowlisted dev-session clients can share an existing workspace-bound native conversation', async t => {
+  const sharedNativeId = 'session-12345678-abcd-abcd-abcd-000000000021'
+  const runs: Array<{ principal: string; workspaceId?: string; prompt: string }> = []
+  const setup = await fixture(t, {
+    id: 'dsh', isolation: 'existing_dev_harness', models: ['fixture'], defaultModel: 'fixture',
+    async adoptSession() { throw new Error('existing binding should be shared before adapter adoption') },
+    async run({ principal, workspace, nativeSessionId, prompt, emit }) {
+      assert.equal(nativeSessionId, prompt === 'owner initial' ? undefined : sharedNativeId)
+      assert.ok(workspace)
+      runs.push({ principal, workspaceId: workspace.id, prompt })
+      await emit({ kind: 'session', nativeSessionId: sharedNativeId })
+      return { exitCode: 0, finalReport: `completed ${prompt}` }
+    },
+  }, { devSessionClientIds: [owner, 'other'] })
+  const workspace = await setup.setupWorkspace('a')
+  let manager = await setup.start()
+  t.after(async () => { await manager.close() })
+
+  const initial = await manager.submit(owner, { workspaceId: workspace, prompt: 'owner initial' })
+  await eventually(() => manager.status(owner, initial.task_id), item => item.status === 'completed')
+  const owned = await manager.adopt(owner, { workspaceId: workspace, nativeSessionId: sharedNativeId })
+  assert.equal(owned.session_id, initial.session_id)
+  assert.equal(owned.access, 'owner')
+
+  const shared = await manager.adopt('other', { nativeSessionId: sharedNativeId })
+  assert.equal(shared.session_id, owned.session_id)
+  assert.equal(shared.access, 'shared')
+  assert.equal(shared.binding, 'workspace')
+  assert.equal(shared.workspace_id, workspace)
+  assert.equal(shared.workspace_association, workspace)
+  assert.equal(shared.adopted_existing_session, true)
+  assert.equal(shared.model_changed, false)
+  await assert.rejects(manager.adopt('other', { nativeSessionId: sharedNativeId, workspaceId: workspace }), /Owned workspace not found/)
+  await assert.rejects(manager.adopt('third', { nativeSessionId: sharedNativeId }), /not authorized/)
+
+  const sharedTurn = await manager.message('other', shared.session_id, 'shared turn')
+  const sharedStatus = await eventually(() => manager.status('other', sharedTurn.task_id), item => item.status === 'completed')
+  assert.equal(sharedStatus.session_id, owned.session_id)
+  assert.equal(sharedStatus.workspace_id, workspace)
+  assert.deepEqual(runs.at(-1), { principal: 'other', workspaceId: workspace, prompt: 'shared turn' })
+  await assert.rejects(manager.status('other', initial.task_id), /not found/)
+  await assert.rejects(manager.status(owner, sharedTurn.task_id), /not found/)
+  await assert.rejects(manager.unbind('other', shared.session_id), /not found/)
+
+  const otherList = await manager.list('other', workspace)
+  assert.ok(otherList.tasks.some(task => task.task_id === sharedTurn.task_id))
+  assert.ok(!otherList.tasks.some(task => task.task_id === initial.task_id))
+  assert.ok(otherList.sessions.some(session => session.session_id === owned.session_id && session.access === 'shared'))
+  const ownerList = await manager.list(owner, workspace)
+  assert.ok(ownerList.tasks.some(task => task.task_id === initial.task_id))
+  assert.ok(!ownerList.tasks.some(task => task.task_id === sharedTurn.task_id))
+  assert.ok(ownerList.sessions.some(session => session.session_id === owned.session_id && session.access === 'owner'))
+
+  // Both principals survive a manager restart from the persisted shared binding.
+  await manager.close()
+  manager = await setup.start()
+  const ownerAfterRestart = await manager.message(owner, owned.session_id, 'owner after restart')
+  await eventually(() => manager.status(owner, ownerAfterRestart.task_id), item => item.status === 'completed')
+  const sharedAfterRestart = await manager.message('other', shared.session_id, 'shared after restart')
+  await eventually(() => manager.status('other', sharedAfterRestart.task_id), item => item.status === 'completed')
+  assert.deepEqual(runs.slice(-2).map(run => ({ principal: run.principal, prompt: run.prompt })), [
+    { principal: owner, prompt: 'owner after restart' },
+    { principal: 'other', prompt: 'shared after restart' },
+  ])
 })
 
 test('native sessions bind without a Git workspace, preserve cwd, and can be unbound without deleting history or tasks', async t => {

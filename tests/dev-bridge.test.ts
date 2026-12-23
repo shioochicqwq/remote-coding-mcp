@@ -4,7 +4,7 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
-import { adoptDevSession, createDevBridgeAgentAdapter, intersectDevCatalog, listDevSessions, queryDevCatalog, releaseDevSession } from '../src/delegation/dev-bridge.js'
+import { adoptDevSession, createDevBridgeAgentAdapter, inspectDevSessions, intersectDevCatalog, listDevSessions, queryDevCatalog, releaseDevSession } from '../src/delegation/dev-bridge.js'
 import { assertSafeStartup, loadConfig, type ServerConfig } from '../src/config.js'
 import type { WorkspaceManager } from '../src/workspace/manager.js'
 
@@ -83,6 +83,7 @@ test('dev DSH bridge maps session, progress, tool, approval and final result', a
     assert.equal(line.taskId, taskId)
     assert.equal(line.workspaceId, workspaceId)
     assert.equal(line.prompt, 'fixture prompt')
+    assert.equal(line.titleHint, 'Fixture workspace task')
     socket.write(JSON.stringify({ type: 'session', sessionId }) + '\n')
     socket.write(JSON.stringify({ type: 'progress', text: 'running' }) + '\n')
     socket.write(JSON.stringify({ type: 'tool', name: 'bash', status: 'started' }) + '\n')
@@ -92,7 +93,8 @@ test('dev DSH bridge maps session, progress, tool, approval and final result', a
     const adapter = createDevBridgeAgentAdapter(await config(socketPath), {} as WorkspaceManager)!
     const events: Array<{ kind: string }> = []
     const outcome = await adapter.run({
-      taskId, principal: 'fixture-client', workspace: { id: workspaceId, checkoutDir: '/fixture/checkout' } as any,
+      taskId, principal: 'fixture-client',
+      workspace: { id: workspaceId, checkoutDir: '/fixture/checkout', task: 'Fixture workspace task' } as any,
       sessionDirectory: '/fixture/session', model: 'fixture-model', prompt: 'fixture prompt', signal: new AbortController().signal,
       emit: event => { events.push(event); return Promise.resolve() },
     })
@@ -145,6 +147,14 @@ test('dev DSH session listing is paginated and client filters legacy flat respon
       parent_session_id: undefined, format_status: undefined, permission_preset: 'danger-full-access',
       title: 'Fixture title',
       model: { provider: 'fixture', model: 'fixture' },
+      model_state: {
+        current: { provider: 'fixture', model: 'fixture' },
+        current_source: 'unknown',
+        last_used: null,
+        source: 'legacy_bridge',
+        freshness: 'unknown',
+        as_of_seq: null,
+      },
     })
     assert.ok(!JSON.stringify(page).includes('must not be returned'))
   })
@@ -163,6 +173,57 @@ test('dev DSH session listing is paginated and client filters legacy flat respon
   })
 })
 
+test('dev DSH model state distinguishes current, last-used, source and freshness', async () => {
+  await withServer((line, socket) => {
+    assert.equal(line.type, 'list')
+    socket.end(JSON.stringify({ type: 'sessions', paged: true, total: 1, offset: 0, count: 1, next_offset: null,
+      sessions: [{
+        session_id: bareSessionId, cwd: '/srv/fixture-project', updated_at: 123, running: false,
+        agent_available: true, busy: false, queued_user_messages: 0, pending_input: [], blank: false,
+        model: { provider: 'magpie', model: 'gpt-6.3-astra', reasoning_effort: 'high' },
+        model_state: {
+          current: { provider: 'magpie', model: 'gpt-6.3-astra', reasoning_effort: 'high' },
+          current_source: 'pending_selection', last_used: { provider: 'deepseek-official', model: 'deepseek-flash' },
+          source: 'dsh_session_list', freshness: 'live', as_of_seq: 7089,
+        },
+      }] }) + '\n')
+  }, async socketPath => {
+    const page = await listDevSessions(socketPath)
+    const session = page.sessions[0]
+    assert.deepEqual(session.model, { provider: 'magpie', model: 'gpt-6.3-astra', reasoning_effort: 'high' })
+    assert.equal(session.model_state?.current_source, 'pending_selection')
+    assert.deepEqual(session.model_state?.last_used, { provider: 'deepseek-official', model: 'deepseek-flash' })
+    assert.equal(session.model_state?.source, 'dsh_session_list')
+    assert.equal(session.model_state?.freshness, 'live')
+    assert.equal(session.model_state?.as_of_seq, 7089)
+  })
+
+  await withServer((line, socket) => {
+    assert.equal(line.type, 'session_meta')
+    assert.deepEqual(line.sessionIds, [bareSessionId])
+    socket.end(JSON.stringify({ type: 'session_meta', sessions: [{
+      session_id: bareSessionId, found: true,
+      model_state: {
+        current: { provider: 'magpie', model: 'gpt-6.3-astra', reasoning_effort: 'high' },
+        current_source: 'pending_selection', last_used: { provider: 'deepseek-official', model: 'deepseek-flash' },
+        source: 'dsh_projection', freshness: 'live', as_of_seq: 7089,
+      },
+      permission_preset: 'danger-full-access', agent_preset: 'standard',
+    }] }) + '\n')
+  }, async socketPath => {
+    const inspected = await inspectDevSessions(socketPath, [bareSessionId])
+    const meta = inspected.get(bareSessionId)!
+    assert.equal(meta.found, true)
+    assert.equal(meta.model_state.current?.model, 'gpt-6.3-astra')
+    assert.equal(meta.model_state.current_source, 'pending_selection')
+    assert.equal(meta.model_state.last_used?.model, 'deepseek-flash')
+    assert.equal(meta.model_state.source, 'dsh_projection')
+    assert.equal(meta.model_state.freshness, 'live')
+    assert.equal(meta.permission_preset, 'danger-full-access')
+    assert.equal(meta.agent_preset, 'standard')
+  })
+})
+
 test('dev DSH bridge binds a native session without changing cwd and supports explicit migration', async () => {
   await withServer((line, socket) => {
     assert.equal(line.type, 'adopt')
@@ -172,12 +233,25 @@ test('dev DSH bridge binds a native session without changing cwd and supports ex
     socket.end(JSON.stringify({ type: 'session', sessionId: bareSessionId, adopted: true, binding: 'native',
       cwd: '/srv/native-project', originalCwd: '/srv/native-project',
       model: { provider: 'fixture-provider', model: 'fixture-chat' },
+      model_state: {
+        current: { provider: 'fixture-provider', model: 'fixture-chat' },
+        current_source: 'pending_selection', last_used: { provider: 'fixture-provider', model: 'fixture-old' },
+        source: 'dsh_projection', freshness: 'live', as_of_seq: 42,
+      },
       permissions: { preset: 'danger-full-access', sandbox: 'danger-full-access', approval: 'never' } }) + '\n')
   }, async socketPath => {
     const adopted = await adoptDevSession(socketPath, undefined, bareSessionId)
     assert.deepEqual(adopted, { nativeSessionId: bareSessionId, binding: 'native',
       cwd: '/srv/native-project', originalCwd: '/srv/native-project',
       model: { provider: 'fixture-provider', model: 'fixture-chat' },
+      modelState: {
+        current: { provider: 'fixture-provider', model: 'fixture-chat' },
+        current_source: 'pending_selection',
+        last_used: { provider: 'fixture-provider', model: 'fixture-old' },
+        source: 'dsh_projection',
+        freshness: 'live',
+        as_of_seq: 42,
+      },
       permissions: { preset: 'danger-full-access', sandbox: 'danger-full-access', approval: 'never' } })
     await assert.rejects(adoptDevSession(socketPath, undefined, 'not a session id'), /Invalid native DSH session ID/)
   })
